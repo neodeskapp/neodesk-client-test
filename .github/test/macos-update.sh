@@ -57,6 +57,18 @@ wait_online() { # minimum
   done
   return 1
 }
+joined() { # id: the server knows the ID and saw it online in the last two minutes
+  for _ in $(seq 1 30); do
+    peer "$1" | python3 -c '
+import datetime, json, sys
+d = json.load(sys.stdin)
+seen = datetime.datetime.fromisoformat(d["last_online"].replace("Z", "+00:00"))
+sys.exit(0 if (datetime.datetime.now(datetime.timezone.utc) - seen).total_seconds() < 120 else 1)' 2>/dev/null && return 0
+    sleep 3
+  done
+  return 1
+}
+options_of() { grep -E "^(custom-rendezvous-server|key|rename-test-marker) " "$1" 2>/dev/null | tr '\n' ' '; }
 peer() { # id -> JSON of the peer
   local token
   token="$(curl -fsS -X POST -H 'Content-Type: application/json' \
@@ -72,9 +84,14 @@ app_processes() { pgrep -fl "$1.app/Contents/MacOS" 2>/dev/null || true; }
 ADMIN_PASS="Rename-Test-$(date +%s)"
 SERVER_HOST=127.0.0.1
 mkdir -p "$RUNNER_TEMP/server"
-(cd "$RUNNER_TEMP/server" && METRICS_PUBLIC=Y nohup "$SERVER_BIN" -init-admin-pass "$ADMIN_PASS" \
-  -db ./db.sqlite3 -key-file ./id_ed25519 > server.log 2>&1 &)
-for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:21114/api/health >/dev/null 2>&1 && break; sleep 1; done
+start_server() { # database name. Desktop and the Companion derive the same ID from
+  # the machine, so each gets a server of its own (same key), as on two computers.
+  pkill -f "$SERVER_BIN" 2>/dev/null || true; sleep 2
+  (cd "$RUNNER_TEMP/server" && METRICS_PUBLIC=Y nohup "$SERVER_BIN" -init-admin-pass "$ADMIN_PASS" \
+    -db "./$1.sqlite3" -key-file ./id_ed25519 >> server.log 2>&1 &)
+  for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:21114/api/health >/dev/null 2>&1 && break; sleep 1; done
+}
+start_server desktop
 check "server answers /api/health" curl -fsS http://127.0.0.1:21114/api/health
 KEY="$(cat "$RUNNER_TEMP/server/id_ed25519.pub" 2>/dev/null | tr -d '\r\n')"
 info "server key" "$KEY"
@@ -98,7 +115,7 @@ set_options "$old2"
 start_app "$OLD_APP"
 OLD_ID="$("$OLD_APP/Contents/MacOS/NeoDesk Client" --get-id 2>/dev/null | tail -n1)"
 info "old Desktop ID" "$OLD_ID"
-check "old Desktop joins the server" wait_online 1
+check "old Desktop joins the server" joined "$OLD_ID"
 OLD_KEYPAIR="$(toml_value "$(config_file "NeoDesk Client" "")" key_pair | cut -c1-24)"
 shots old-desktop "NeoDesk"
 quit_app "NeoDesk Client"
@@ -140,7 +157,7 @@ check "the config folder was carried over (key pair)" test -n "$OLD_KEYPAIR" -a 
 check "same server after the update" grep -q "custom-rendezvous-server = '$SERVER_HOST'" "$new2"
 check "same server key after the update" grep -q "$KEY" "$new2"
 check "a setting of the old app is kept (rename-test-marker)" grep -q "rename-test-marker = 'kept'" "$new2"
-check "NeoDesk Desktop joins the server" wait_online 1
+check "NeoDesk Desktop joins the server" joined "$NEW_ID"
 info "server's peer record" "$(peer "$NEW_ID" | head -c 400)"
 info "processes of the old bundle" "$(app_processes "NeoDesk Client" | tr '\n' ';')"
 check "no process of NeoDesk Client.app runs" test -z "$(app_processes "NeoDesk Client")"
@@ -152,6 +169,7 @@ quit_app "NeoDesk Desktop"
 # The way the console's install script put it on a Mac: the bundle of the
 # tarball as /Applications/NeoDesk Support Agent.app.
 rm -rf "$OLD_APP" "$NEW_APP"
+start_server companion
 OLD_C="/Applications/NeoDesk Support Agent.app"
 NEW_C="/Applications/NeoDesk Companion.app"
 tgz="$(ls "$OLD"/NeoDesk-Support-*-macOS-"$LABEL".tar.gz | head -n1)"
@@ -170,6 +188,7 @@ set_options "$oc2"
 start_app "$OLD_C"
 OLDC_ID="$("$oldexe" --get-id 2>/dev/null | tail -n1)"
 info "old Companion ID" "$OLDC_ID"
+info "old Companion settings" "$(options_of "$oc2")"
 OLDC_KEYPAIR="$(toml_value "$(config_file "NeoDesk Support Agent" "")" key_pair | cut -c1-24)"
 shots old-companion "NeoDesk"
 quit_app "$(basename "$oldexe")"
@@ -180,17 +199,11 @@ info "new Companion tarball holds" "${new_bundle#$x/}"
 check "the new tarball holds NeoDesk Companion.app" test "$(basename "$new_bundle")" = "NeoDesk Companion.app"
 xattr -cr "$new_bundle" || true
 
-# Started from the download, not installed: no link, then a support link.
+# Started from the download, not installed, without a link.
 open "$new_bundle"; sleep 20
 info "Companion from the download, no link: windows" "$(windows "NeoDesk" | cut -f3,4 | tr '\t\n' ': ')"
+info "Companion settings after the start from the download" "$(options_of "$(config_file "NeoDesk Companion" 2)")"
 shots companion-uninstalled "NeoDesk"
-quit_app "NeoDesk Companion"
-"$new_bundle/Contents/MacOS/NeoDesk Companion" "neodesk://support/$SERVER_HOST:21114/ABCDEFGH?http=1" > "$OUT/quick-support.log" 2>&1 &
-sleep 20
-qs="$(windows "NeoDesk" | cut -f3,4 | tr '\t\n' ': ')"
-info "Companion with a support link: windows" "$qs"
-check "a support link opens a window that says NeoDesk Companion" sh -c "printf '%s' '$qs' | grep -q 'NeoDesk Companion'"
-shots companion-quick-support "NeoDesk"
 quit_app "NeoDesk Companion"
 
 ditto "$new_bundle" "$NEW_C"
@@ -208,11 +221,26 @@ nc1="$(config_file "NeoDesk Companion" "")"
 nc2="$(config_file "NeoDesk Companion" 2)"
 check "Companion config carried over (key pair)" test -n "$OLDC_KEYPAIR" -a "$(toml_value "$nc1" key_pair | cut -c1-24)" = "$OLDC_KEYPAIR"
 check "Companion keeps its server" grep -q "custom-rendezvous-server = '$SERVER_HOST'" "$nc2"
-check "NeoDesk Companion joins the server" wait_online 1
+check "NeoDesk Companion joins the server" joined "$NEWC_ID"
 check "no process of the old Companion bundle runs" test -z "$(app_processes "NeoDesk Support Agent")"
 check "the old bundle NeoDesk Support Agent.app is gone" test ! -e "$OLD_C"
+info "installed Companion settings" "$(options_of "$nc2")"
 shots new-companion "NeoDesk"
 quit_app "NeoDesk Companion"
+
+# A quick support start of the downloaded app, with a support link, on the
+# computer with the installed Companion: its own session, and the installed
+# Companion's settings stay.
+"$new_bundle/Contents/MacOS/NeoDesk Companion" "neodesk://support/$SERVER_HOST:21114/ABCDEFGH?http=1" > "$OUT/quick-support.log" 2>&1 &
+sleep 20
+qs="$(windows "NeoDesk" | cut -f3,4 | tr '\t\n' ': ')"
+info "Companion with a support link: windows" "$qs"
+check "a support link opens a window that says NeoDesk Companion" sh -c "printf '%s' '$qs' | grep -q 'NeoDesk Companion'"
+shots companion-quick-support "NeoDesk"
+quit_app "NeoDesk Companion"
+info "installed Companion settings after quick support" "$(options_of "$nc2")"
+check "quick support leaves the installed Companion's server alone" grep -q "custom-rendezvous-server = '$SERVER_HOST'" "$nc2"
+info "quick support config folders" "$(ls "$HOME/Library/Preferences" | grep -i neodesk | tr '\n' ' ')"
 
 cp "$RUNNER_TEMP/server/server.log" "$OUT/server.log" 2>/dev/null || true
 echo
