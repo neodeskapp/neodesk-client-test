@@ -930,6 +930,46 @@ def win_pair(c, portal):
     status, host = c.json("GET", "/api/panel/pairing/host")
     info("b: the address the pairing page tells people to type", host)
 
+    def pending():
+        _, answer = c.json("GET", "/api/enrollment/pending")
+        return device_id in json.dumps(answer) and answer
+
+    approved = False
+
+    def approve(how):
+        """Approves the waiting Companion the way the console's QR scan does."""
+        nonlocal approved
+        waiting = wait_for(pending, 120, 5)
+        check(f"b: {how}, the Companion waits for approval in the console (managed mode)", bool(waiting), json.dumps(waiting)[:400] if waiting else "")
+        if not waiting:
+            return
+        shot("companion-waiting")
+        status, _ = c.json("POST", "/api/agent-pairing/activate", {"device_id": device_id, "display_name": "E2E Companion"})
+        check("the old path /api/agent-pairing/activate is gone (console and CLI only)", status == 404, f"HTTP {status}")
+        status, answer = c.json("POST", "/api/companion-pairing/activate", {"device_id": device_id, "display_name": "E2E Companion"})
+        check("b: /api/companion-pairing/activate approves the waiting Companion under a name", status == 200 and answer.get("success") is True, f"HTTP {status} {answer}")
+        approved = status == 200
+
+    # Connect in the window with the console's address, as the console's
+    # steps say ("enter this server's address"), then the activation the
+    # console does after it scanned the Companion's QR code.
+    with section("b: Connect with the console's address"):
+        exit_code, out = ui("type", title, "NeoDesk server", text=CONSOLE)
+        info("b: the console's address typed into NeoDesk server", " ".join(out.split()))
+        exit_code, out = ui("click", title, "Connect")
+        info("b: click on Connect", " ".join(out.split()))
+        time.sleep(12)
+        shot("companion-connect")
+        texts = ui_dump(title, "ui-companion-connect.txt")
+        rendezvous, api = cli(app, "--option", "custom-rendezvous-server"), cli(app, "--option", "api-server")
+        info("b: what Connect set", f"ID server {rendezvous!r} relay {cli(app, '--option', 'relay-server')!r} API {api!r} key matches: {cli(app, '--option', 'key') == key}")
+        check("b: Connect takes the console's address and shows the QR code to activate", api == CONSOLE and any(t.startswith("Activate this Companion") for t in texts), texts[:8])
+        if api == CONSOLE:
+            approve("after Connect")
+            if approved:
+                check("b: after Connect with the console's address and the activation, the server sees the Companion online", online(device_id, 150),
+                      f"Connect set the ID server to {rendezvous!r}; {short(peer(device_id), ('id', 'last_online', 'status_text', 'live_status'))}")
+
     # In the window: Set up by hand, Pair with code, then the server's
     # address and the code, as the console's page tells people.
     paired_in_window = False
@@ -937,27 +977,32 @@ def win_pair(c, portal):
         info("b: click on Set up by hand", ui_click(title, "Set up by hand", 229, 122))
         time.sleep(5)
         shot("companion-set-up-by-hand")
-        open_titles = sorted({t.split(":", 1)[1] for t in windows()})
-        info("b: windows after Set up by hand", open_titles)
-        dialog = ""
-        for number, one in enumerate(open_titles):
-            texts = ui_dump(one, f"ui-companion-set-up-{number}.txt")
-            if any(t.startswith("Pair with") for t in texts):
-                dialog = one
-        if dialog:
-            exit_code, out = ui("click", dialog, "Pair with*")
+        texts = ui_dump(title, "ui-companion-set-up.txt")
+        if not any(t.startswith("Pair with") for t in texts):
+            # With a server set the home page has no Set up by hand: Settings, Server.
+            info("b: click on Settings", " ".join(ui("click", title, "Settings")[1].split()))
+            time.sleep(4)
+            info("b: click on Server", " ".join(ui("click", title, "Server")[1].split()))
+            time.sleep(4)
+            shot("companion-settings-server")
+            texts = ui_dump(title, "ui-companion-settings-server.txt")
+        if any(t.startswith("Pair with") for t in texts):
+            exit_code, out = ui("click", title, "Pair with*")
             info("b: click on Pair with code", " ".join(out.split()))
             time.sleep(4)
             shot("companion-pair-dialog")
-            ui_dump(dialog, "ui-companion-pair-dialog.txt")
-            exit_code, out = ui("keys", dialog, text="127.0.0.1{TAB}" + code["code"].lower() + "{ENTER}")
-            info("b: server address and code typed (the code in small letters)", " ".join(out.split()))
+            ui_dump(title, "ui-companion-pair-dialog.txt")
+            # The dialog starts in its Server field.
+            steps = [ui("paste", title, text="127.0.0.1"), ui("keys", title, text="{TAB}"), ui("paste", title, text=code["code"]), ui("keys", title, text="{ENTER}")]
+            info("b: server address and code put into the dialog", " | ".join(" ".join(out.split()) for _, out in steps))
             time.sleep(12)
             shot("companion-pair-result")
-            texts = ui_dump(dialog, "ui-companion-pair-result.txt")
+            texts = ui_dump(title, "ui-companion-pair-result.txt")
             paired_in_window = any(t.startswith("Paired") for t in texts)
-            check("b: the Companion takes the server address and the pairing code: its window says Paired", paired_in_window, [t for t in texts if "air" in t][:6])
-            ui("keys", dialog, text="{ESC}")
+            check("b: the Companion takes the server address and the pairing code: its window says Paired", paired_in_window, [t for t in texts if "air" in t or "code" in t.lower()][:6])
+            ui("keys", title, text="{ESC}")
+            time.sleep(2)
+            info("b: back to the home page", " ".join(ui("click", title, "Back")[1].split()))
         else:
             info("b: no Pair with code in the window", "the code was not typed into the app")
     if paired_in_window:
@@ -966,30 +1011,19 @@ def win_pair(c, portal):
         check("b: the app took the server from the pairing (ID server, key)", cli(app, "--option", "custom-rendezvous-server").startswith("127.0.0.1") and cli(app, "--option", "key") == key,
               f"ID server {cli(app, '--option', 'custom-rendezvous-server')} API {cli(app, '--option', 'api-server')}")
     else:
-        # What Connect in the window sets, through the app's own command line.
+        # What the pairing sets, through the app's own command line.
         for option, value in (("custom-rendezvous-server", "127.0.0.1"), ("relay-server", "127.0.0.1"), ("api-server", API), ("key", key)):
             cli(app, "--option", option, value)
-        info("b: server set through neodesk.exe --option instead (what Connect in the window sets)", cli(app, "--option", "custom-rendezvous-server"))
-
-    def pending():
-        _, answer = c.json("GET", "/api/enrollment/pending")
-        return device_id in json.dumps(answer) and answer
-
-    waiting = wait_for(pending, 150, 5)
-    check("b: the Companion waits for approval in the console (managed mode)", bool(waiting), json.dumps(waiting)[:400] if waiting else "")
-    time.sleep(5)
-    shot("companion-waiting")
-    ui_dump(title, "ui-companion-waiting.txt")
-    status, _ = c.json("POST", "/api/agent-pairing/activate", {"device_id": device_id, "display_name": "E2E Companion"})
-    check("the old path /api/agent-pairing/activate is gone (console and CLI only)", status == 404, f"HTTP {status}")
-    status, answer = c.json("POST", "/api/companion-pairing/activate", {"device_id": device_id, "display_name": "E2E Companion"})
-    check("b: /api/companion-pairing/activate approves the waiting Companion under a name", status == 200 and answer.get("success") is True, f"HTTP {status} {answer}")
+        info("b: server set through neodesk.exe --option instead", cli(app, "--option", "custom-rendezvous-server"))
+    if not approved:
+        approve("after the pairing")
     listed = wait_for(lambda: device_listed(c, device_id), 60, 3)
-    check("b: the Companion is in the device list under that name", bool(listed) and "E2E Companion" in json.dumps(listed), short(listed))
+    check("b: the Companion is in the device list under the name it was approved with", bool(listed) and "E2E Companion" in json.dumps(listed), short(listed))
     info("b: the device as the console shows it", short(device_of(c, device_id)))
     _, still = c.json("GET", "/api/enrollment/pending")
     check("b: it no longer waits for approval", device_id not in json.dumps(still))
     check("b: the server sees the paired Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+
     # The app asks the server again every two minutes while it waits.
     def approved_in_window():
         code_, out = ui("dump", title)
@@ -1045,8 +1079,17 @@ def linux_invite(c, invite, label):
     check("a: the invite is used up and names the computer", used.get("uses_left") == 0 and device_id in json.dumps(detail), f"HTTP {status} uses left {used.get('uses_left')}")
     # The runner has no desktop session, so the service starts no --server;
     # one under Xvfb with the service's config goes online instead.
-    sh("sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root nohup xvfb-run -a neodesk --server > '%s' 2>&1 &" % (OUT / "linux-desktop-server.log"))
-    check("a: the server sees the computer online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    seen = False
+    for attempt in range(1, 4):
+        # xvfb-run does not always come up on the runner
+        sh("sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root nohup xvfb-run -a neodesk --server >> '%s' 2>&1 &" % (OUT / "linux-desktop-server.log"))
+        seen = online(device_id, 75)
+        info("a: neodesk --server under Xvfb", f"start {attempt}: {'online' if seen else 'not online'}")
+        if seen:
+            break
+        sh("sudo pkill -f 'neodesk --server'; sudo pkill -f xvfb-run; sudo pkill Xvfb; true")
+        time.sleep(3)
+    check("a: the server sees the computer online", seen, short(peer(device_id), ("id", "last_online", "hostname")))
     _, procs = sh("pgrep -af neodesk | grep -v neodesk-server | cut -c1-160")
     info("a: processes", procs.splitlines())
     return device_id

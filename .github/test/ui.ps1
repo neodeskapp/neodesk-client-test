@@ -5,11 +5,14 @@
 #   ui.ps1 -Action click   -Title "NeoDesk Companion" -Name "Allow"
 #   ui.ps1 -Action type    -Title "NeoDesk Companion" -Name "NeoDesk server" -Text "http://127.0.0.1"
 #   ui.ps1 -Action clickat -Title "NeoDesk Companion" -X 0.5 -Y 582
-#   ui.ps1 -Action keys    -Title "NeoDesk Companion" -Text "{TAB}abc"
+#   ui.ps1 -Action keys    -Title "NeoDesk Companion" -Text "{TAB}{ENTER}"
+#   ui.ps1 -Action paste   -Title "NeoDesk Companion" -Text "abc"
 # -Title is the window's exact title; -Name the element's name, or a -like
 # pattern with *; -Index picks among several. clickat takes a place in the
 # window: below 1 a share of its width or height, else pixels from its
-# top left corner. Prints one line per element (dump) or what it did.
+# top left corner. type and paste put the text in through the clipboard:
+# typed letters do not all arrive in the Flutter fields. Prints one line
+# per element (dump) or what it did.
 param(
   [Parameter(Mandatory = $true)][string]$Action,
   [Parameter(Mandatory = $true)][string]$Title,
@@ -102,7 +105,12 @@ function Click-At([int]$px, [int]$py) {
   [NdUi]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
 }
 function Send-Text([string]$t) { [System.Windows.Forms.SendKeys]::SendWait($t) }
-function Escape-Keys([string]$t) { [regex]::Replace($t, '[+^%~(){}\[\]]', { param($m) "{$($m.Value)}" }) }
+function Paste-Text([string]$t) {
+  Set-Clipboard -Value $t
+  Start-Sleep -Milliseconds 200
+  [System.Windows.Forms.SendKeys]::SendWait('^v')
+  Start-Sleep -Milliseconds 300
+}
 
 $tops = @([NdUi]::Windows($Title))
 if ($tops.Count -eq 0) { Write-Output "NOWINDOW`t$Title"; exit 3 }
@@ -110,7 +118,7 @@ $top = $tops[0]
 $rect = New-Object NdUi+Rect
 [NdUi]::GetWindowRect($top, [ref]$rect) | Out-Null
 
-if ($Action -eq 'clickat' -or $Action -eq 'keys') {
+if ($Action -eq 'clickat' -or $Action -eq 'keys' -or $Action -eq 'paste') {
   [NdUi]::SetForegroundWindow($top) | Out-Null
   Start-Sleep -Milliseconds 400
   if ($Action -eq 'clickat') {
@@ -120,7 +128,8 @@ if ($Action -eq 'clickat' -or $Action -eq 'keys') {
     Click-At $px $py
     Write-Output "CLICKED`tat $px,$py`twindow $($rect.Left),$($rect.Top) ${w}x${h}"
   }
-  if ($Text) { Start-Sleep -Milliseconds 400; Send-Text $Text; Write-Output "KEYS`t$($Text.Length) characters" }
+  if ($Action -eq 'paste') { Paste-Text $Text; Write-Output "PASTED`t$($Text.Length) characters" }
+  elseif ($Text) { Start-Sleep -Milliseconds 400; Send-Text $Text; Write-Output "KEYS`t$($Text.Length) characters" }
   exit 0
 }
 
@@ -153,7 +162,7 @@ Click-At $px $py
 Write-Output "CLICKED`t$($f[0])`t$($f[1])`tat $px,$py"
 if ($Action -eq 'type') {
   Start-Sleep -Milliseconds 600
-  Send-Text (Escape-Keys $Text)
-  Write-Output "TYPED`t$($Text.Length) characters"
+  Paste-Text $Text
+  Write-Output "PASTED`t$($Text.Length) characters"
 }
 exit 0
