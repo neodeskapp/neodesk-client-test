@@ -12,6 +12,15 @@ check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then record PASS "$na
 info() { record INFO "$1" "${2:-}"; }
 online() { curl -fsS http://127.0.0.1:21114/api/health/detail 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("peers_online", 0))' 2>/dev/null || echo 0; }
 wait_online() { for _ in $(seq 1 45); do [ "$(online)" -ge "$1" ] && return 0; sleep 2; done; return 1; }
+# The runner has no desktop session, so the service starts no --server; one
+# under Xvfb with the service's (root's) config joins instead.
+join_once() { # name
+  sudo pkill -f 'neodesk --server' 2>/dev/null || true
+  sudo nohup xvfb-run -a neodesk --server > "$OUT/server-$1.log" 2>&1 &
+  if wait_online 1; then record PASS "$1 joins the server"; else record FAIL "$1 joins the server"; fi
+  sudo pkill -f 'neodesk --server' 2>/dev/null || true
+  sleep 3
+}
 
 mkdir -p "$RUNNER_TEMP/server"
 (cd "$RUNNER_TEMP/server" && METRICS_PUBLIC=Y nohup "$SERVER_BIN" -init-admin-pass "Rename-Test-$RANDOM" \
@@ -37,7 +46,7 @@ sleep 5
 OLD_ID="$(sudo neodesk --get-id | tail -n1)"
 info "old ID" "$OLD_ID"
 info "root config folders before" "$(sudo ls /root/.config | tr '\n' ' ')"
-if wait_online 1; then record PASS "old Desktop joins the server"; else record INFO "old Desktop joins the server" "no session on this runner: the service starts no --server"; fi
+join_once "old Desktop"
 
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$new_deb" > "$OUT/apt-new.log" 2>&1
 check "apt updates neodesk in place" sh -c "dpkg -s neodesk | grep -q '^Version: $(dpkg-deb -f "$new_deb" Version)'"
@@ -53,6 +62,7 @@ check "same server after the update" test "$(sudo neodesk --option custom-rendez
 check "a setting is kept (rename-test-marker)" test "$(sudo neodesk --option rename-test-marker | tail -n1)" = kept
 info "root config folders after" "$(sudo ls /root/.config | tr '\n' ' ')"
 check "the service's config moved to /root/.config/neodeskdesktop" sudo test -f "/root/.config/neodeskdesktop/NeoDesk Desktop2.toml"
+join_once "NeoDesk Desktop"
 sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq neodesk > "$OUT/apt-purge.log" 2>&1
 check "purge removes the old and new config folders" sudo sh -c '! test -e /root/.config/neodeskclient && ! test -e /root/.config/neodeskdesktop'
 
