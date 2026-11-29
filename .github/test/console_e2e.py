@@ -211,7 +211,9 @@ class Server:
         env.update(self.extra)
         self.out = self.log.open("ab")
         self.proc = subprocess.Popen(
-            [self.binary, "-init-admin-pass", ADMIN_PASS, "-db", "db.sqlite3", "-key-file", "id_ed25519"],
+            # The relay the server names is its public address, which a runner
+            # cannot reach itself: the one on this machine instead.
+            [self.binary, "-init-admin-pass", ADMIN_PASS, "-db", "db.sqlite3", "-key-file", "id_ed25519", "-relay-servers", "127.0.0.1"],
             cwd=SRV, env=env, stdout=self.out, stderr=subprocess.STDOUT,
         )
         up = wait_for(lambda: fetch(API + "/api/health", timeout=5)[0] == 200, 120, 1)
@@ -568,7 +570,7 @@ def device_listed(c, device_id):
     return next((d for d in devices if str(d.get("id")) == str(device_id)), None)
 
 
-def short(value, keys=("id", "hostname", "display_name", "note", "status", "online", "device_type", "platform", "version", "folder_id", "approved", "banned")):
+def short(value, keys=("id", "hostname", "display_name", "note", "status", "status_tier", "online", "device_type", "platform", "version", "folder_id", "approved", "banned")):
     if not isinstance(value, dict):
         return value
     return {k: value[k] for k in keys if k in value}
@@ -609,7 +611,7 @@ def shot(name):
            "$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); "
            f"$bmp.Save('{OUT / (name + '.png')}', [System.Drawing.Imaging.ImageFormat]::Png)", 60)
     else:
-        run(["import", "-display", ":99", "-window", "root", str(OUT / f"{name}.png")], 60)
+        run(["import", "-display", ":77", "-window", "root", str(OUT / f"{name}.png")], 60)
 
 
 def service(name):
@@ -632,25 +634,40 @@ def cli(folder, *args, timeout=60):
     return lines[-1] if lines else ""
 
 
-def ui(action, title, name="", text="", kind="", index=0):
+def ui(action, title, name="", text="", index=0, x=None, y=None):
     cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HERE / "ui.ps1"), "-Action", action, "-Title", title]
     if name:
         cmd += ["-Name", name]
     if text:
         cmd += ["-Text", text]
-    if kind:
-        cmd += ["-Type", kind]
     if index:
         cmd += ["-Index", str(index)]
+    if x is not None:
+        cmd += ["-X", str(x), "-Y", str(y)]
     return run(cmd, 90)
 
 
 def ui_dump(title, file):
+    """The window's elements as accessibility names them, kept as a file."""
     code, out = ui("dump", title)
     (OUT / file).write_text(out, encoding="utf-8")
-    names = [line.split("\t")[1] for line in out.splitlines() if line.count("\t") >= 2 and line.split("\t")[1]]
-    info(f"window {title!r} as accessibility sees it ({file})", f"exit {code}, {len(names)} named elements: {names[:40]}")
-    return out
+    names = []
+    for line in out.splitlines()[1:]:
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[1].strip() and parts[1] not in names:
+            names.append(parts[1].strip()[:80])
+    info(f"window {title!r} as accessibility reads it ({file})", f"{len(names)} texts: {names[:60]}")
+    return names
+
+
+def ui_click(title, name, x, y):
+    """Clicks the element of that name, or the place it has in the window
+    when accessibility does not name it."""
+    code, out = ui("click", title, name)
+    if code != 0:
+        code, out2 = ui("clickat", title, x=x, y=y)
+        out = out.strip() + " / " + out2
+    return " ".join(out.split())
 
 
 def kill_tree(pid):
@@ -722,7 +739,9 @@ def win_desktop(c, invite, label):
         check("f: NeoDesk Desktop --connect opens a session: the computer shows its connection window", bool(cm), cm)
         check("f: the remote window of NeoDesk Desktop is open", any(device_id in t for t in titles), titles)
         check("f: the server recorded the session for the device", json.dumps(after) != json.dumps(before), json.dumps(after)[:300])
-        ui_dump("NeoDesk Desktop", "ui-desktop-session.txt")
+        remote_title = next((t.split(":", 1)[1] for t in titles if device_id in t), "")
+        texts = ui_dump(remote_title, "ui-desktop-session.txt") if remote_title else []
+        check("f: the remote window shows no connection error", bool(cm) and not any("error" in t.lower() or "failed" in t.lower() for t in texts), texts[:8])
         kill_tree(viewer.pid)
         for line in processes():
             if "--connect" in line or "--cm" in line:
@@ -740,6 +759,7 @@ def win_desktop(c, invite, label):
         check("f: the Viewer asks for the device password", report.get("password_asked"))
         check("f: the Viewer shows the computer's screen", report.get("frame"), report.get("notes", [])[-3:])
         info("f: the device's connection sessions after the Viewer", json.dumps(after)[:700])
+        check("f: the server recorded the Viewer's session for the device", "panel-web-remote" in json.dumps(after) and json.dumps(after) != json.dumps(before))
         shot("viewer-desktop-target")
 
 
@@ -766,19 +786,16 @@ def win_quick_support(c, support, label):
     check("d: the quick support window says NeoDesk Companion", any(t.endswith(":NeoDesk Companion") for t in titles), titles)
     info("d: processes", processes())
     shot("quick-support-consent")
-    tree = ui_dump("NeoDesk Companion", "ui-quick-support.txt")
+    texts = ui_dump("NeoDesk Companion", "ui-quick-support.txt")
+    if texts:
+        check("d: the window asks for the helper by name and offers Allow and Decline", "Allow" in texts and "Decline" in texts and any("wants to see your screen" in t for t in texts), texts[:6])
     check("d: nothing is installed by the start", not (PF / "NeoDesk Companion").exists() and not service("NeoDesk Companion"),
           f"folder {(PF / 'NeoDesk Companion').exists()} service {service('NeoDesk Companion')!r}")
     _, page_state = fetch_json(f"{CONSOLE}/api/onboard/public/{code}/state")
     info("d: the link's page state", page_state)
 
     with section("d: the person allows, a helper connects"):
-        clicked = ""
-        for button in ("Allow", "Allow*", "*Allow*"):
-            exit_code, clicked = ui("click", "NeoDesk Companion", button, kind="Button")
-            if exit_code == 0:
-                break
-        info("d: click on Allow", clicked.strip())
+        info("d: click on Allow", ui_click("NeoDesk Companion", "Allow", 0.5, 582))
         allowed = wait_for(lambda: state().get("status") == "allowed" and state(), 60, 3)
         check("d: after Allow in the window the console shows the session as allowed", bool(allowed), short(state(), ("status", "device_id", "hostname", "platform", "consent_at", "password_ready")))
         shot("quick-support-allowed")
@@ -864,8 +881,9 @@ def win_silent_install(c):
 
 
 def win_pair(c, portal):
-    """b: a Companion installed by hand, set to this server, approved from
-    the console's pairing page."""
+    """b: a Companion installed by hand, paired with a code from the console
+    and approved there."""
+    title = "NeoDesk Companion"
     name, digest = companion_asset("windows", "x86_64", "msi")
     url = next((i["url"] for i in portal.get("installers", []) if i.get("url", "").endswith(name)), "")
     status, _, body = fetch(url) if url else (0, None, b"")
@@ -878,12 +896,12 @@ def win_pair(c, portal):
     time.sleep(8)
     device_id = cli(app, "--get-id")
     info("b: this computer's ID", device_id)
-    subprocess.Popen([str(app / "neodesk.exe")])
+    window = subprocess.Popen([str(app / "neodesk.exe")])
     time.sleep(15)
     titles = windows()
-    check("b: the Companion's window says NeoDesk Companion", any(t.endswith(":NeoDesk Companion") for t in titles), titles)
+    check("b: the Companion's window says NeoDesk Companion", any(t.endswith(":" + title) for t in titles), titles)
     shot("companion-before-pairing")
-    ui_dump("NeoDesk Companion", "ui-companion-before-pairing.txt")
+    ui_dump(title, "ui-companion-before-pairing.txt")
 
     key = server_key()
     for base, what in ((CONSOLE, "the console"), (API, "the API port")):
@@ -893,21 +911,47 @@ def win_pair(c, portal):
     check("b: the console makes a pairing code", status == 201 and bool(code.get("code")), f"HTTP {status} host {code.get('host')} expires in {code.get('expires_in')} fields {sorted(code)}")
     status, host = c.json("GET", "/api/panel/pairing/host")
     info("b: the address the pairing page tells people to type", host)
-    return device_id, app, code
 
-
-def win_pair_finish(c, device_id, app, code):
-    key = server_key()
-    paired = False
-    with section("b: pairing in the app's window"):
-        # The window's own fields, when accessibility finds them.
-        tree = (OUT / "ui-companion-before-pairing.txt").read_text(encoding="utf-8", errors="replace")
-        info("b: text fields and buttons of the window", [line.split("\t")[:2] for line in tree.splitlines() if line.startswith(("Edit", "Button"))][:20])
-    if not paired:
+    # In the window: Set up by hand, Pair with code, then the server's
+    # address and the code, as the console's page tells people.
+    paired_in_window = False
+    with section("b: the pairing code typed into the Companion"):
+        info("b: click on Set up by hand", ui_click(title, "Set up by hand", 229, 122))
+        time.sleep(5)
+        shot("companion-set-up-by-hand")
+        open_titles = sorted({t.split(":", 1)[1] for t in windows()})
+        info("b: windows after Set up by hand", open_titles)
+        dialog = ""
+        for number, one in enumerate(open_titles):
+            texts = ui_dump(one, f"ui-companion-set-up-{number}.txt")
+            if any(t.startswith("Pair with") for t in texts):
+                dialog = one
+        if dialog:
+            exit_code, out = ui("click", dialog, "Pair with*")
+            info("b: click on Pair with code", " ".join(out.split()))
+            time.sleep(4)
+            shot("companion-pair-dialog")
+            ui_dump(dialog, "ui-companion-pair-dialog.txt")
+            exit_code, out = ui("keys", dialog, text="127.0.0.1{TAB}" + code["code"] + "{ENTER}")
+            info("b: server address and code typed", " ".join(out.split()).replace(code["code"], "<code>"))
+            time.sleep(12)
+            shot("companion-pair-result")
+            texts = ui_dump(dialog, "ui-companion-pair-result.txt")
+            paired_in_window = any(t.startswith("Paired") for t in texts)
+            check("b: the Companion takes the server address and the pairing code: its window says Paired", paired_in_window, [t for t in texts if "air" in t][:6])
+            ui("keys", dialog, text="{ESC}")
+        else:
+            info("b: no Pair with code in the window", "the code was not typed into the app")
+    if paired_in_window:
+        status, codes = c.json("GET", "/api/panel/pairing/codes")
+        check("b: the code is used up", code["id"] not in json.dumps(codes), json.dumps(codes)[:200])
+        check("b: the app took the server from the pairing (ID server, key)", cli(app, "--option", "custom-rendezvous-server").startswith("127.0.0.1") and cli(app, "--option", "key") == key,
+              f"ID server {cli(app, '--option', 'custom-rendezvous-server')} API {cli(app, '--option', 'api-server')}")
+    else:
         # What Connect in the window sets, through the app's own command line.
         for option, value in (("custom-rendezvous-server", "127.0.0.1"), ("relay-server", "127.0.0.1"), ("api-server", API), ("key", key)):
             cli(app, "--option", option, value)
-        info("b: server set through neodesk.exe --option (as the window's Connect does)", cli(app, "--option", "custom-rendezvous-server"))
+        info("b: server set through neodesk.exe --option instead (what Connect in the window sets)", cli(app, "--option", "custom-rendezvous-server"))
 
     def pending():
         _, answer = c.json("GET", "/api/enrollment/pending")
@@ -917,7 +961,7 @@ def win_pair_finish(c, device_id, app, code):
     check("b: the Companion waits for approval in the console (managed mode)", bool(waiting), json.dumps(waiting)[:400] if waiting else "")
     time.sleep(5)
     shot("companion-waiting")
-    ui_dump("NeoDesk Companion", "ui-companion-waiting.txt")
+    ui_dump(title, "ui-companion-waiting.txt")
     status, _ = c.json("POST", "/api/agent-pairing/activate", {"device_id": device_id, "display_name": "E2E Companion"})
     check("the old path /api/agent-pairing/activate is gone (console and CLI only)", status == 404, f"HTTP {status}")
     status, answer = c.json("POST", "/api/companion-pairing/activate", {"device_id": device_id, "display_name": "E2E Companion"})
@@ -928,11 +972,16 @@ def win_pair_finish(c, device_id, app, code):
     _, still = c.json("GET", "/api/enrollment/pending")
     check("b: it no longer waits for approval", device_id not in json.dumps(still))
     check("b: the server sees the paired Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    # The window as a person finds it afterwards: opened again.
+    time.sleep(45)
+    kill_tree(window.pid)
+    time.sleep(3)
+    subprocess.Popen([str(app / "neodesk.exe")])
     time.sleep(20)
     shot("companion-paired")
-    ui_dump("NeoDesk Companion", "ui-companion-paired.txt")
-    status, codes = c.json("GET", "/api/panel/pairing/codes")
-    info("b: pairing codes still open", json.dumps(codes)[:300])
+    texts = ui_dump(title, "ui-companion-paired.txt")
+    if texts:
+        check("b: the Companion's window no longer waits for an administrator", not any("Waiting for an administrator" in t for t in texts), texts[:8])
 
 
 # --- Linux ---------------------------------------------------------------
@@ -952,12 +1001,15 @@ def linux_invite(c, invite, label):
     check("a: the invite's page gives the install command", command == f"curl -fsSL '{CONSOLE}/join/{code}/install.sh' | sudo sh", command)
     status, _, script = fetch(f"{CONSOLE}/join/{code}/install.sh")
     (OUT / "install.sh").write_bytes(script)
-    exit_code, out = sh(command, 900)
+    # The runner's sudo keeps the caller's environment (its home and config
+    # folder); a person's sudo does not, and neither does the service.
+    as_root = command.replace("| sudo sh", "| sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root sh")
+    exit_code, out = sh(as_root, 900)
     (OUT / "install-sh.log").write_text(out, encoding="utf-8")
     check("a: the install command installs NeoDesk Desktop and joins", exit_code == 0, f"exit {exit_code} {out.strip()[-500:]}")
     _, version = sh("dpkg-query -W -f '${Package} ${Version}' neodesk")
     check("a: the installed package is the release's NeoDesk Desktop", version.startswith("neodesk " + DESKTOP_TAG.split("-v", 1)[1].split("-")[0]), version)
-    _, entry = sh("grep '^Name=' /usr/share/applications/neodesk.desktop")
+    _, entry = sh("grep -m1 '^Name=' /usr/share/applications/neodesk.desktop")
     check("a: its launcher entry says NeoDesk Desktop", entry.strip() == "Name=NeoDesk Desktop", entry.strip())
     _, device_id = run(ROOT_ENV + ["neodesk", "--get-id"], 60)
     device_id = device_id.strip().splitlines()[-1] if device_id.strip() else ""
@@ -977,6 +1029,8 @@ def linux_invite(c, invite, label):
     # one under Xvfb with the service's config goes online instead.
     sh("sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root nohup xvfb-run -a neodesk --server > '%s' 2>&1 &" % (OUT / "linux-desktop-server.log"))
     check("a: the server sees the computer online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    _, procs = sh("pgrep -af neodesk | grep -v neodesk-server | cut -c1-160")
+    info("a: processes", procs.splitlines())
     return device_id
 
 
@@ -1001,9 +1055,9 @@ def linux_quick_support(c, support, label, page):
     check("d: the link's page gives the run command", command == f"curl -fsSL '{CONSOLE}/s/{code}/run.sh' | sh", command)
     status, _, script = fetch(f"{CONSOLE}/s/{code}/run.sh")
     (OUT / "run.sh").write_bytes(script)
-    sh("Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &")
+    sh("Xvfb :77 -screen 0 1280x800x24 >/dev/null 2>&1 &")
     time.sleep(3)
-    env = dict(os.environ, DISPLAY=":99")
+    env = dict(os.environ, DISPLAY=":77")
     log = (OUT / "run-sh.log").open("ab")
     app = subprocess.Popen(["bash", "-c", command], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
@@ -1015,7 +1069,7 @@ def linux_quick_support(c, support, label, page):
     info("d: the session once the app took the link", short(opened, ("status", "device_id", "hostname", "platform", "redeemed_at", "password_ready")))
     check("d: the run command starts a quick support session that registers with the server", bool(opened) and opened.get("status") in ("opened", "asking", "allowed"), short(state(), ("status", "redeemed_at")))
     time.sleep(8)
-    _, titles = sh("DISPLAY=:99 xdotool search --name '.' getwindowname %@ 2>/dev/null | sort -u")
+    _, titles = sh("DISPLAY=:77 xdotool search --name '.' getwindowname %@ 2>/dev/null | sort -u")
     check("d: the quick support window says NeoDesk Companion", "NeoDesk Companion" in titles.splitlines(), titles.splitlines()[:10])
     shot("linux-quick-support")
     _, procs = sh("pgrep -af neodesk | grep -v neodesk-server | cut -c1-200")
@@ -1113,8 +1167,7 @@ def main():
                     win_silent_install(c)
         elif PART == "win-pair":
             with section("b: pairing a Companion"):
-                device_id, app, code = win_pair(c, portal)
-                win_pair_finish(c, device_id, app, code)
+                win_pair(c, portal)
     finally:
         if WINDOWS:
             info("processes at the end", processes())

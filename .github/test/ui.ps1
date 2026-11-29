@@ -1,84 +1,159 @@
-# Reads and drives a window of the apps through Windows UI Automation (test
-# repo only): the Flutter windows answer it once something asks.
-#   ui.ps1 -Action dump  -Title "NeoDesk Companion"
-#   ui.ps1 -Action click -Title "NeoDesk Companion" -Name "Allow"
-#   ui.ps1 -Action type  -Title "NeoDesk Companion" -Name "Server address" -Text "127.0.0.1"
-# -Title is the window's exact title; -Name the element's name, or a
-# -like pattern with *. Prints one line per element (dump) or what it did.
+# Reads and drives a window of the apps (test repo only). The Flutter
+# windows answer Microsoft Active Accessibility once something asks, so
+# the elements come with their names and places.
+#   ui.ps1 -Action dump    -Title "NeoDesk Companion"
+#   ui.ps1 -Action click   -Title "NeoDesk Companion" -Name "Allow"
+#   ui.ps1 -Action type    -Title "NeoDesk Companion" -Name "NeoDesk server" -Text "http://127.0.0.1"
+#   ui.ps1 -Action clickat -Title "NeoDesk Companion" -X 0.5 -Y 582
+#   ui.ps1 -Action keys    -Title "NeoDesk Companion" -Text "{TAB}abc"
+# -Title is the window's exact title; -Name the element's name, or a -like
+# pattern with *; -Index picks among several. clickat takes a place in the
+# window: below 1 a share of its width or height, else pixels from its
+# top left corner. Prints one line per element (dump) or what it did.
 param(
   [Parameter(Mandatory = $true)][string]$Action,
   [Parameter(Mandatory = $true)][string]$Title,
   [string]$Name = '',
   [string]$Text = '',
-  [string]$Type = '',
-  [int]$Index = 0
+  [string]$Role = '',
+  [int]$Index = 0,
+  [double]$X = 0.5,
+  [double]$Y = 0.5
 )
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
-Add-Type @"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @"
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
-public static class NdInput {
+using System.Text;
+using Accessibility;
+public static class NdUi {
+  [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint id, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out object acc);
+  [DllImport("oleacc.dll")] static extern int AccessibleChildren(IAccessible parent, int start, int count, [Out] object[] children, out int obtained);
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+  [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+
+  public static List<IntPtr> Windows(string title) {
+    var found = new List<IntPtr>();
+    EnumWindows((h, l) => {
+      var sb = new StringBuilder(512);
+      GetWindowText(h, sb, 512);
+      if (IsWindowVisible(h) && sb.ToString() == title) found.Add(h);
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+
+  public static List<string> Dump(IntPtr top) {
+    var views = new List<IntPtr>();
+    EnumChildWindows(top, (h, l) => {
+      var sb = new StringBuilder(256);
+      GetClassName(h, sb, 256);
+      if (sb.ToString() == "FLUTTERVIEW") views.Add(h);
+      return true;
+    }, IntPtr.Zero);
+    var lines = new List<string>();
+    foreach (var view in views) {
+      Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+      object acc;
+      if (AccessibleObjectFromWindow(view, 0xFFFFFFFC, ref iid, out acc) == 0 && acc != null) Walk((IAccessible)acc, 0, lines);
+    }
+    return lines;
+  }
+
+  static void Walk(IAccessible a, int depth, List<string> lines) {
+    if (depth > 60 || lines.Count > 800) return;
+    string name = "", role = "", value = "";
+    int x = 0, y = 0, w = 0, h = 0;
+    try { name = a.get_accName(0); } catch { }
+    try { role = Convert.ToString(a.get_accRole(0)); } catch { }
+    try { value = a.get_accValue(0); } catch { }
+    try { a.accLocation(out x, out y, out w, out h, 0); } catch { }
+    lines.Add(role + "\t" + (name ?? "").Replace("\r", " ").Replace("\n", " ").Replace("\t", " ") + "\t" + x + "," + y + "," + w + "," + h + "\t" + (value ?? "").Replace("\n", " "));
+    int count = 0;
+    try { count = a.accChildCount; } catch { }
+    if (count <= 0) return;
+    var kids = new object[count];
+    int got = 0;
+    try { AccessibleChildren(a, 0, count, kids, out got); } catch { return; }
+    for (int i = 0; i < got; i++) {
+      var kid = kids[i] as IAccessible;
+      if (kid != null) Walk(kid, depth + 1, lines);
+    }
+  }
 }
 "@
-$auto = [System.Windows.Automation.AutomationElement]
-$scope = [System.Windows.Automation.TreeScope]
 
-function Find-Windows {
-  $cond = New-Object System.Windows.Automation.PropertyCondition($auto::NameProperty, $Title)
-  @($auto::RootElement.FindAll($scope::Children, $cond))
+function Click-At([int]$px, [int]$py) {
+  [NdUi]::SetCursorPos($px, $py) | Out-Null
+  Start-Sleep -Milliseconds 200
+  [NdUi]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 80
+  [NdUi]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
 }
-function Elements($window) {
-  @($window.FindAll($scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition))
-}
-function Line($e) {
-  $r = $e.Current.BoundingRectangle
-  $kind = $e.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
-  $box = if ($r.IsEmpty) { 'no box' } else { "$([int]$r.X),$([int]$r.Y) $([int]$r.Width)x$([int]$r.Height)" }
-  "$kind`t$($e.Current.Name -replace '\s+', ' ')`t$box`t$(if ($e.Current.IsEnabled) { 'enabled' } else { 'disabled' })"
-}
+function Send-Text([string]$t) { [System.Windows.Forms.SendKeys]::SendWait($t) }
+function Escape-Keys([string]$t) { [regex]::Replace($t, '[+^%~(){}\[\]]', { param($m) "{$($m.Value)}" }) }
 
-$windows = Find-Windows
-if ($windows.Count -eq 0) { Write-Output "NOWINDOW`t$Title"; exit 3 }
-# The first question turns the window's accessibility tree on; ask again
-# until it has elements.
-$all = @()
-for ($try = 0; $try -lt 8; $try++) {
-  $all = @(); foreach ($w in $windows) { $all += Elements $w }
-  if ($all.Count -gt 3) { break }
-  Start-Sleep -Milliseconds 1500
-  $windows = Find-Windows
-}
-if ($Action -eq 'dump') {
-  Write-Output "WINDOWS`t$($windows.Count)`tELEMENTS`t$($all.Count)"
-  foreach ($e in $all) { try { Write-Output (Line $e) } catch { } }
+$tops = @([NdUi]::Windows($Title))
+if ($tops.Count -eq 0) { Write-Output "NOWINDOW`t$Title"; exit 3 }
+$top = $tops[0]
+$rect = New-Object NdUi+Rect
+[NdUi]::GetWindowRect($top, [ref]$rect) | Out-Null
+
+if ($Action -eq 'clickat' -or $Action -eq 'keys') {
+  [NdUi]::SetForegroundWindow($top) | Out-Null
+  Start-Sleep -Milliseconds 400
+  if ($Action -eq 'clickat') {
+    $w = $rect.Right - $rect.Left; $h = $rect.Bottom - $rect.Top
+    $px = if ($X -lt 1) { $rect.Left + [int]($w * $X) } else { $rect.Left + [int]$X }
+    $py = if ($Y -lt 1) { $rect.Top + [int]($h * $Y) } else { $rect.Top + [int]$Y }
+    Click-At $px $py
+    Write-Output "CLICKED`tat $px,$py`twindow $($rect.Left),$($rect.Top) ${w}x${h}"
+  }
+  if ($Text) { Start-Sleep -Milliseconds 400; Send-Text $Text; Write-Output "KEYS`t$($Text.Length) characters" }
   exit 0
 }
 
-$hits = @($all | Where-Object {
-    try {
-      ($_.Current.Name -like $Name) -and (-not $Type -or $_.Current.ControlType.ProgrammaticName -eq "ControlType.$Type") -and -not $_.Current.BoundingRectangle.IsEmpty
-    } catch { $false }
+# The first question turns the window's accessibility tree on; ask again
+# until it has elements.
+$lines = @()
+for ($try = 0; $try -lt 8; $try++) {
+  $lines = @([NdUi]::Dump($top))
+  if ($lines.Count -gt 3) { break }
+  Start-Sleep -Milliseconds 1500
+}
+if ($Action -eq 'dump') {
+  Write-Output "WINDOW`t$($rect.Left),$($rect.Top),$($rect.Right - $rect.Left),$($rect.Bottom - $rect.Top)`tELEMENTS`t$($lines.Count)"
+  $lines | ForEach-Object { Write-Output $_ }
+  exit 0
+}
+
+$hits = @($lines | Where-Object {
+    $f = $_ -split "`t"
+    $box = $f[2] -split ','
+    ($f[1] -like $Name) -and (-not $Role -or $f[0] -eq $Role) -and ([int]$box[2] -gt 0) -and ([int]$box[3] -gt 0)
   })
-if ($hits.Count -le $Index) { Write-Output "NOELEMENT`t$Name`t$($hits.Count) of $($all.Count)"; exit 4 }
-$target = $hits[$Index]
-$r = $target.Current.BoundingRectangle
-$x = [int]($r.X + $r.Width / 2); $y = [int]($r.Y + $r.Height / 2)
-foreach ($w in $windows) { try { [NdInput]::SetForegroundWindow([IntPtr]$w.Current.NativeWindowHandle) | Out-Null } catch { } }
-Start-Sleep -Milliseconds 300
-[NdInput]::SetCursorPos($x, $y) | Out-Null
-Start-Sleep -Milliseconds 150
-[NdInput]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-Start-Sleep -Milliseconds 80
-[NdInput]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-Write-Output "CLICKED`t$(Line $target)`tat $x,$y"
+if ($hits.Count -le $Index) { Write-Output "NOELEMENT`t$Name`t$($hits.Count) of $($lines.Count)"; exit 4 }
+$f = $hits[$Index] -split "`t"
+$box = $f[2] -split ','
+$px = [int]$box[0] + [int]([int]$box[2] / 2); $py = [int]$box[1] + [int]([int]$box[3] / 2)
+[NdUi]::SetForegroundWindow($top) | Out-Null
+Start-Sleep -Milliseconds 400
+Click-At $px $py
+Write-Output "CLICKED`t$($f[0])`t$($f[1])`tat $px,$py"
 if ($Action -eq 'type') {
-  Start-Sleep -Milliseconds 500
-  $escaped = [regex]::Replace($Text, '[+^%~(){}\[\]]', { param($m) "{$($m.Value)}" })
-  [System.Windows.Forms.SendKeys]::SendWait($escaped)
+  Start-Sleep -Milliseconds 600
+  Send-Text (Escape-Keys $Text)
   Write-Output "TYPED`t$($Text.Length) characters"
 }
 exit 0
