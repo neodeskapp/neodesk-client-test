@@ -694,7 +694,7 @@ def code_limit_pause():
 # The window's "Waiting for an admin" line reads it.
 STANDING = "neodesk-device-standing"
 # An approval has to reach the app within this many seconds of Approve.
-APPROVED_WITHIN = 20
+APPROVED_WITHIN = 10
 # How long the timing waits, so slow apps still get a number.
 APPROVAL_WATCH = 240
 
