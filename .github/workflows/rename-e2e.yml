@@ -459,3 +459,37 @@ jobs:
         with:
           name: console-${{ matrix.part }}-${{ matrix.mode }}${{ matrix.n }}-results
           path: out
+
+  # The quick support window of a macOS build, as a screenshot: the app of
+  # desktop_run started from its disk image with a support link no server
+  # answers.
+  mac-shot:
+    if: contains(inputs.jobs, 'mac-shot')
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/test
+      - name: Start the app with a support link
+        run: |
+          set -uo pipefail
+          mkdir -p out
+          gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n neodesk-unsigned-macos-aarch64 -D new
+          dmg="$(find new -name '*.dmg' | head -n1)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$PWD/image" "$dmg" >/dev/null
+          app="$(ls -d image/*.app | head -n1)"
+          bin="$app/Contents/MacOS/$(basename "$app" .app)"
+          "$bin" "neodesk://support/127.0.0.1:9/ABCDEFGH?http=1" > out/app.log 2>&1 &
+          sleep 25
+          screencapture -x out/mac-quick-support-window.png
+          swift .github/test/windows.swift neodesk | tee out/windows.txt
+          id="$(swift .github/test/windows.swift neodesk | awk -F'	' '$5 == "layer=0" {print $1; exit}')"
+          if [ -n "$id" ]; then screencapture -x -o -l "$id" out/mac-quick-support-window-only.png; fi
+          pkill -f "$(basename "$app" .app)" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-shot
+          path: out
+
