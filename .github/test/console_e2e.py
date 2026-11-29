@@ -10,7 +10,7 @@ main (test repo only). One part per job:
                    helper's session, the silent install from the console
     win-pair       a Companion installed by hand, approved from the console
 
-MODE=upgrade makes the invite and the quick support link on the released
+E2E_MODE=upgrade makes the invite and the quick support link on the released
 server (SERVER_OLD) first and then uses them on the new one, on the same
 data folder.
 
@@ -18,8 +18,8 @@ The new server reads the releases of the test repository from
 fake_github.py on this machine: the job downloaded them with its own token,
 the server gets none.
 
-Env: PART, MODE, SERVER_NEW, SERVER_OLD, RELEASES (the folder fake_github.py
-serves), REPO (owner/name of the test repository), COMPANION_KEY and
+Env: E2E_PART, E2E_MODE, SERVER_NEW, SERVER_OLD, RELEASES (the folder fake_github.py
+serves), E2E_REPO (owner/name of the test repository), COMPANION_KEY and
 DESKTOP_KEY (the public halves of the test repository's release keys), OUT.
 """
 
@@ -41,13 +41,13 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
-PART = os.environ["PART"]
-MODE = os.environ.get("MODE", "fresh")
+PART = os.environ["E2E_PART"]
+MODE = os.environ.get("E2E_MODE", "fresh")
 OUT = Path(os.environ["OUT"])
 HERE = Path(__file__).resolve().parent
 WORK = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "console-e2e"
 RELEASES = Path(os.environ["RELEASES"])
-REPO = os.environ["REPO"]
+REPO = os.environ["E2E_REPO"]
 COMPANION_TAG = os.environ.get("COMPANION_TAG", "companion-v0.0.13")
 DESKTOP_TAG = os.environ.get("DESKTOP_TAG", "desktop-v1.6.0-rc.1")
 OLD_COMPANION_TAG = "support-v0.0.12"
@@ -165,7 +165,7 @@ class Console:
         return status == 200 and answer.get("success") is True
 
 
-def http(url, method="GET", body=None, headers=None, timeout=300):
+def fetch(url, method="GET", body=None, headers=None, timeout=300):
     """A request without a session: (status, headers, body)."""
     data = None
     headers = dict(headers or {})
@@ -180,8 +180,8 @@ def http(url, method="GET", body=None, headers=None, timeout=300):
         return err.code, err.headers, err.read()
 
 
-def http_json(url, **kw):
-    status, _, data = http(url, **kw)
+def fetch_json(url, **kw):
+    status, _, data = fetch(url, **kw)
     try:
         return status, json.loads(data.decode("utf-8", "replace"))
     except ValueError:
@@ -206,7 +206,7 @@ class Server:
 
     def start(self):
         SRV.mkdir(parents=True, exist_ok=True)
-        env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN", "NEODESK_GITHUB_TOKEN")}
+        env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN", "NEODESK_GITHUB_TOKEN", "COMPANION_KEY", "DESKTOP_KEY", "OUT", "RELEASES")}
         env.update({"DATA_DIR": str(SRV / "console"), "METRICS_PUBLIC": "Y"})
         env.update(self.extra)
         self.out = self.log.open("ab")
@@ -214,11 +214,13 @@ class Server:
             [self.binary, "-init-admin-pass", ADMIN_PASS, "-db", "db.sqlite3", "-key-file", "id_ed25519"],
             cwd=SRV, env=env, stdout=self.out, stderr=subprocess.STDOUT,
         )
-        up = wait_for(lambda: http(API + "/api/health", timeout=5)[0] == 200, 120, 1)
-        console = wait_for(lambda: http(CONSOLE + "/api/auth/login-page", timeout=5)[0] == 200, 120, 1)
+        up = wait_for(lambda: fetch(API + "/api/health", timeout=5)[0] == 200, 120, 1)
+        console = wait_for(lambda: fetch(CONSOLE + "/api/auth/login-page", timeout=5)[0] == 200, 120, 1)
         check(f"the {self.label} server answers on its API port and its console", bool(up and console))
         _, version = run([self.binary, "-version"], 30)
         info(f"{self.label} server", version.strip())
+        if not (up and console):
+            raise RuntimeError(f"the {self.label} server did not start")
 
     def stop(self):
         if not self.proc:
@@ -231,7 +233,7 @@ class Server:
             self.proc.wait(30)
         self.out.close()
         self.proc = None
-        wait_for(lambda: http(API + "/api/health", timeout=3)[0] != 200, 20, 1)
+        wait_for(lambda: fetch(API + "/api/health", timeout=3)[0] != 200, 20, 1)
         time.sleep(2)
 
 
@@ -241,13 +243,13 @@ def server_key():
 
 def api_token():
     """A token of the server's own API (port 21114), for its peer records."""
-    _, answer = http_json(API + "/api/auth/login", method="POST", body={"username": "admin", "password": ADMIN_PASS})
+    _, answer = fetch_json(API + "/api/auth/login", method="POST", body={"username": "admin", "password": ADMIN_PASS})
     return answer.get("token") or answer.get("access_token") or ""
 
 
 def peer(device_id):
     token = api_token()
-    status, answer = http_json(API + f"/api/peers/{device_id}", headers={"Authorization": f"Bearer {token}"})
+    status, answer = fetch_json(API + f"/api/peers/{device_id}", headers={"Authorization": f"Bearer {token}"})
     return answer if status == 200 else None
 
 
@@ -422,7 +424,7 @@ def old_server_phase(old_binary, want_release):
         made["invite"] = make_invite(c, "Old invite")
         made["support"] = make_support(c, "Old link person")
         for kind in ("invite", "support"):
-            status, page = http_json(f"{CONSOLE}/api/onboard/public/{made[kind]['code']}")
+            status, page = fetch_json(f"{CONSOLE}/api/onboard/public/{made[kind]['code']}")
             info(f"old server: the {kind} link's page", f"HTTP {status} kind {page.get('kind')} files {[d.get('file') for d in page.get('downloads', [])][:3]}")
         if want_release:
             status, answer = c.json("POST", "/api/agent-releases/sync", {}, timeout=900)
@@ -490,7 +492,7 @@ def import_new_release(c):
     for path, what in ((f"/downloads/companion/{COMPANION_TAG}/{name}", "the new download address"),
                        (f"/downloads/generic-agent/{COMPANION_TAG}/{name}", "the old download address /downloads/generic-agent/ (links people saved)"),
                        (f"/downloads/generic-agent/{OLD_COMPANION_TAG}/NeoDesk-Support-0.0.12-x64.exe", "the old address of an old release's file")):
-        status, _, body = http(CONSOLE + path)
+        status, _, body = fetch(CONSOLE + path)
         ok = status == 200 and (OLD_COMPANION_TAG in path or sha256(body) == digest)
         check(f"{what} serves the file", ok, f"HTTP {status} {len(body)} bytes {path}")
     return portal
@@ -500,8 +502,8 @@ def wait_for_releases(code_support, code_join):
     """A server that kept releases from before the restart serves them while
     it looks again; wait until the links name the test releases."""
     def fresh():
-        _, support = http_json(f"{CONSOLE}/api/onboard/public/{code_support}")
-        _, join = http_json(f"{CONSOLE}/api/onboard/public/{code_join}")
+        _, support = fetch_json(f"{CONSOLE}/api/onboard/public/{code_support}")
+        _, join = fetch_json(f"{CONSOLE}/api/onboard/public/{code_join}")
         s = {d.get("version") for d in support.get("downloads", []) if d.get("os") == "windows"}
         j = {d.get("version") for d in join.get("downloads", [])}
         return s == {COMPANION_TAG.split("-v", 1)[1]} and j == {DESKTOP_TAG.split("-v", 1)[1]}
@@ -510,7 +512,7 @@ def wait_for_releases(code_support, code_join):
 
 def support_page(code, label, systems=None):
     """d: what the quick support link hands out, file by file."""
-    status, page = http_json(f"{CONSOLE}/api/onboard/public/{code}")
+    status, page = fetch_json(f"{CONSOLE}/api/onboard/public/{code}")
     check(f"d: {label}'s page answers as a quick support link", status == 200 and page.get("kind") == "support", f"HTTP {status} {page.get('kind')} {page.get('release_error', '')}")
     files = {}
     version = COMPANION_TAG.split("-v", 1)[1]
@@ -518,7 +520,7 @@ def support_page(code, label, systems=None):
         system, arch, fmt = d.get("os"), d.get("arch"), d.get("format")
         if systems and system not in systems:
             continue
-        status, headers, body = http(CONSOLE + d["url"])
+        status, headers, body = fetch(CONSOLE + d["url"])
         name = file_name_of(headers)
         want_name, want_sha = companion_asset(system, arch, fmt)
         ok = (status == 200 and name == f"NeoDesk-QuickSupport-{FILE_HOST}-{code}.{fmt}" and want_sha
@@ -536,13 +538,13 @@ def support_page(code, label, systems=None):
 
 def invite_page(code, label, system, arch, fmt):
     """a: the invite's page and its package for this system."""
-    status, page = http_json(f"{CONSOLE}/api/onboard/public/{code}")
+    status, page = fetch_json(f"{CONSOLE}/api/onboard/public/{code}")
     check(f"a: {label}'s page answers as an invite", status == 200 and page.get("kind") == "join", f"HTTP {status} {page.get('kind')} {page.get('release_error', '')}")
     info(f"a: {label} offers", [f"{d.get('os')}/{d.get('arch')}/{d.get('format')} {d.get('version')}" for d in page.get("downloads", [])])
     for d in page.get("downloads", []):
         if (d.get("os"), d.get("arch"), d.get("format")) != (system, arch, fmt):
             continue
-        status, headers, body = http(CONSOLE + d["url"])
+        status, headers, body = fetch(CONSOLE + d["url"])
         name = file_name_of(headers)
         want_name, want_sha = desktop_asset(system, arch, fmt)
         check(f"a: {label} hands out NeoDesk Desktop for {system} {arch} under the setup name",
@@ -767,7 +769,7 @@ def win_quick_support(c, support, label):
     tree = ui_dump("NeoDesk Companion", "ui-quick-support.txt")
     check("d: nothing is installed by the start", not (PF / "NeoDesk Companion").exists() and not service("NeoDesk Companion"),
           f"folder {(PF / 'NeoDesk Companion').exists()} service {service('NeoDesk Companion')!r}")
-    _, page_state = http_json(f"{CONSOLE}/api/onboard/public/{code}/state")
+    _, page_state = fetch_json(f"{CONSOLE}/api/onboard/public/{code}/state")
     info("d: the link's page state", page_state)
 
     with section("d: the person allows, a helper connects"):
@@ -866,7 +868,7 @@ def win_pair(c, portal):
     the console's pairing page."""
     name, digest = companion_asset("windows", "x86_64", "msi")
     url = next((i["url"] for i in portal.get("installers", []) if i.get("url", "").endswith(name)), "")
-    status, _, body = http(url) if url else (0, None, b"")
+    status, _, body = fetch(url) if url else (0, None, b"")
     check("b: the console serves the Companion's MSI from the imported release", status == 200 and sha256(body) == digest, f"HTTP {status} {url}")
     msi = WORK / name
     msi.write_bytes(body)
@@ -885,7 +887,7 @@ def win_pair(c, portal):
 
     key = server_key()
     for base, what in ((CONSOLE, "the console"), (API, "the API port")):
-        status, answer = http_json(base + "/api/server-key")
+        status, answer = fetch_json(base + "/api/server-key")
         check(f"b: {what} answers /api/server-key, which the Companion's Connect reads", status == 200 and answer.get("key") == key, f"HTTP {status}")
     status, code = c.json("POST", "/api/panel/pairing/codes", {"label": "e2e companion"})
     check("b: the console makes a pairing code", status == 201 and bool(code.get("code")), f"HTTP {status} host {code.get('host')} expires in {code.get('expires_in')} fields {sorted(code)}")
@@ -948,7 +950,7 @@ def linux_invite(c, invite, label):
     page, name, body = invite_page(code, label, "linux", "x64", "deb")
     command = page.get("install_command", "")
     check("a: the invite's page gives the install command", command == f"curl -fsSL '{CONSOLE}/join/{code}/install.sh' | sudo sh", command)
-    status, _, script = http(f"{CONSOLE}/join/{code}/install.sh")
+    status, _, script = fetch(f"{CONSOLE}/join/{code}/install.sh")
     (OUT / "install.sh").write_bytes(script)
     exit_code, out = sh(command, 900)
     (OUT / "install-sh.log").write_text(out, encoding="utf-8")
@@ -997,7 +999,7 @@ def linux_quick_support(c, support, label, page):
     code, session_id = support["code"], support["session"]["id"]
     command = page.get("run_command", "")
     check("d: the link's page gives the run command", command == f"curl -fsSL '{CONSOLE}/s/{code}/run.sh' | sh", command)
-    status, _, script = http(f"{CONSOLE}/s/{code}/run.sh")
+    status, _, script = fetch(f"{CONSOLE}/s/{code}/run.sh")
     (OUT / "run.sh").write_bytes(script)
     sh("Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &")
     time.sleep(3)

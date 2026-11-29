@@ -391,9 +391,9 @@ jobs:
       - name: Console test
         shell: bash
         env:
-          PART: ${{ matrix.part }}
-          MODE: ${{ matrix.mode }}
-          REPO: ${{ github.repository }}
+          E2E_PART: ${{ matrix.part }}
+          E2E_MODE: ${{ matrix.mode }}
+          E2E_REPO: ${{ github.repository }}
           COMPANION_KEY: ${{ vars.NEODESK_SUPPORT_RELEASE_PUBLIC_KEY }}
           DESKTOP_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
           PYTHONUTF8: "1"
