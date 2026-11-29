@@ -117,6 +117,14 @@ check "bundle id stays sk.neode.neodesk" test "$(plist "$NEW_APP" CFBundleIdenti
 check "bundle name is NeoDesk Desktop" test "$(plist "$NEW_APP" CFBundleName)" = "NeoDesk Desktop"
 check "executable is NeoDesk Desktop" test -x "$NEW_APP/Contents/MacOS/NeoDesk Desktop"
 info "version" "$(plist "$NEW_APP" CFBundleShortVersionString)"
+# Privacy grants follow the code requirement: the bundle id and the signing
+# identity. An ad-hoc signature's requirement is its cdhash, which changes
+# with every build.
+info "old bundle signature" "$(codesign -dv "$OLD_APP" 2>&1 | grep -E 'Identifier|Signature|TeamIdentifier|Authority' | tr '
+' ' ')"
+info "new bundle signature" "$(codesign -dv "$NEW_APP" 2>&1 | grep -E 'Identifier|Signature|TeamIdentifier|Authority' | tr '
+' ' ')"
+info "new bundle requirement" "$(codesign -d -r- "$NEW_APP" 2>&1 | tail -n1)"
 owners="$(windows "NeoDesk" | cut -f3 | sort -u | tr '\n' ',')"
 info "window owners (menu bar names)" "$owners"
 check "menu bar name is NeoDesk Desktop" sh -c "printf '%s' '$owners' | grep -q 'NeoDesk Desktop'"
