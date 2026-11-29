@@ -193,9 +193,11 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
+      # hbb_common's tests build webrtc-util, which needs a newer Rust than
+      # the app's builds use.
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: "1.81"
+          toolchain: stable
       - name: Rust tests of hbb_common
         run: |
           set -o pipefail
