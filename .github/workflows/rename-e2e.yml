@@ -94,7 +94,7 @@ jobs:
           gh release download "${{ inputs.old_desktop }}" -R "$SRC" -D old -p "neodesk-*-macos-${{ matrix.arch }}.dmg"
           gh release download "${{ inputs.old_companion }}" -R "$SRC" -D old -p "*-macOS-${{ matrix.label }}.tar.gz" -p "*macos-${{ matrix.arch }}.tar.gz" || true
           gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n "neodesk-unsigned-macos-${{ matrix.arch }}" -D new-desktop
-          gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D new-companion || echo "::warning::no Companion bundle"
+          gh run download "${{ inputs.companion_run }}" -R "$SRC" -n "neodesk-unsigned-macos-${{ matrix.arch }}" -D new-companion
           find old new-desktop new-companion -type f | sort
       - name: Update test
         env:
@@ -107,7 +107,7 @@ jobs:
         run: |
           chmod +x server/neodesk-server-darwin-${{ matrix.goarch }}
           export SERVER_BIN="$PWD/server/neodesk-server-darwin-${{ matrix.goarch }}"
-          export NEW_COMPANION="$(find new-companion -name 'NeoDesk-Companion-*-macOS-${{ matrix.label }}.tar.gz' | head -n1)"
+          export NEW_COMPANION="$(find new-companion -name '*-app.tar.gz' | head -n1)"
           bash .github/test/macos-update.sh
       - uses: actions/upload-artifact@v4
         if: always()
@@ -131,8 +131,10 @@ jobs:
           gh release download "${{ inputs.old_companion }}" -R "$SRC" -D old -p "*-x64.msi" -p "*-x64.exe" -p "*windows-x86_64.msi"
           gh release download "${{ inputs.server_ref }}" -R neodeskapp/neodesk -D server -p "neodesk-server-windows-amd64.exe"
           gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n neodesk-windows-installers-x86_64 -D new-desktop
-          gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D new-companion-raw || echo "::warning::no Companion bundle"
-          mkdir -p new-companion new-companion-raw && find new-companion-raw -type f -exec cp {} new-companion/ \;
+          gh run download "${{ inputs.companion_run }}" -R "$SRC" -n neodesk-windows-installers-x86_64 -D new-companion-raw
+          mkdir -p new-companion
+          cp new-companion-raw/neodesk-*-x86_64.msi new-companion/NeoDesk-Companion-0.0.0-x64.msi
+          cp new-companion-raw/neodesk-*-x86_64.exe new-companion/NeoDesk-Companion-0.0.0-x64.exe
           find old new-desktop new-companion server -type f | sort
       - name: Update test
         shell: pwsh
