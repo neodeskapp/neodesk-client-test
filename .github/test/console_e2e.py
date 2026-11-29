@@ -961,6 +961,7 @@ def win_pair(c, portal):
         time.sleep(12)
         shot("companion-connect")
         texts = ui_dump(title, "ui-companion-connect.txt")
+        info("b: the window after Connect", [t for t in texts if "server" in t.lower() or "address" in t.lower() or "Activate" in t][:6])
         rendezvous, api = cli(app, "--option", "custom-rendezvous-server"), cli(app, "--option", "api-server")
         info("b: what Connect set", f"ID server {rendezvous!r} relay {cli(app, '--option', 'relay-server')!r} API {api!r} key matches: {cli(app, '--option', 'key') == key}")
         check("b: Connect takes the console's address and shows the QR code to activate", api == CONSOLE and any(t.startswith("Activate this Companion") for t in texts), texts[:8])
@@ -993,8 +994,8 @@ def win_pair(c, portal):
             shot("companion-pair-dialog")
             ui_dump(title, "ui-companion-pair-dialog.txt")
             # The dialog starts in its Server field.
-            steps = [ui("paste", title, text="127.0.0.1"), ui("keys", title, text="{TAB}"), ui("paste", title, text=code["code"]), ui("keys", title, text="{ENTER}")]
-            info("b: server address and code put into the dialog", " | ".join(" ".join(out.split()) for _, out in steps))
+            steps = [ui("text", title, text="127.0.0.1"), ui("keys", title, text="{TAB}"), ui("text", title, text=code["code"]), ui("keys", title, text="{ENTER}")]
+            info("b: server address and code typed into the dialog", " | ".join(" ".join(out.split()) for _, out in steps))
             time.sleep(12)
             shot("companion-pair-result")
             texts = ui_dump(title, "ui-companion-pair-result.txt")
@@ -1181,6 +1182,25 @@ def mac_quick_support(c, support, label):
     run(["hdiutil", "detach", str(mount), "-force"], 60)
 
 
+def keep_app_logs():
+    """The apps' own logs, next to the results."""
+    target = OUT / "app-logs"
+    try:
+        if WINDOWS:
+            roots = [Path(os.environ.get("APPDATA", "")), Path(os.environ.get("ProgramData", "")), Path(r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming")]
+            folders = [p for root in roots if root.is_dir() for p in root.glob("NeoDesk*") if (p / "log").is_dir()]
+            for folder in folders:
+                shutil.copytree(folder / "log", target / folder.parent.name / folder.name, dirs_exist_ok=True)
+        elif MAC:
+            for folder in Path.home().glob("Library/Logs/NeoDesk*"):
+                shutil.copytree(folder, target / folder.name, dirs_exist_ok=True)
+        else:
+            sh(f"mkdir -p '{target}/user' '{target}/root'; cp -r ~/.local/share/logs/. '{target}/user/' 2>/dev/null; "
+               f"sudo cp -r /root/.local/share/logs/. '{target}/root/' 2>/dev/null; sudo chown -R $(id -u) '{target}'; true")
+    except Exception as err:  # noqa: BLE001
+        info("app logs not kept", repr(err))
+
+
 # --- the run -------------------------------------------------------------
 
 def main():
@@ -1267,6 +1287,7 @@ def main():
             with section("b: pairing a Companion"):
                 win_pair(c, portal)
     finally:
+        keep_app_logs()
         if WINDOWS:
             info("processes at the end", processes())
         if server:

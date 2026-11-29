@@ -380,7 +380,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(inputs.console_matrix) }}
-    name: console ${{ matrix.part }} ${{ matrix.mode }}
+    name: console ${{ matrix.part }} ${{ matrix.mode }} ${{ matrix.n }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -456,5 +456,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: console-${{ matrix.part }}-${{ matrix.mode }}-results
+          name: console-${{ matrix.part }}-${{ matrix.mode }}${{ matrix.n }}-results
           path: out
