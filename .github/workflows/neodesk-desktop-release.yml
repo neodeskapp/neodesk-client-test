@@ -337,6 +337,8 @@ jobs:
         shell: bash
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          # TEST REPOSITORY ONLY: the throwaway key's public half.
+          RELEASE_SIGNING_PUBLIC_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
           PUBLISH: ${{ needs.prepare.outputs.publish }}
         run: |
           set -euo pipefail
