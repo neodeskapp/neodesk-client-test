@@ -56,6 +56,18 @@ function Msi($what, $file, $log, [string[]]$props = @()) {
   return $p.ExitCode
 }
 function Online { try { (Invoke-RestMethod http://127.0.0.1:21114/api/health/detail).peers_online } catch { 0 } }
+# Joined: the server knows the ID and saw it online in the last two minutes.
+function Joined($id) {
+  for ($i = 0; $i -lt 30; $i++) {
+    try {
+      $token = (Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri http://127.0.0.1:21114/api/auth/login -Body (@{ username = 'admin'; password = $adminPass } | ConvertTo-Json)).token
+      $peer = Invoke-RestMethod -Headers @{ Authorization = "Bearer $token" } -Uri "http://127.0.0.1:21114/api/peers/$id"
+      if (([datetime]::UtcNow - ([datetime]$peer.last_online).ToUniversalTime()).TotalSeconds -lt 120) { return $true }
+    } catch { }
+    Start-Sleep 3
+  }
+  return $false
+}
 function Wait-Online($min) { for ($i = 0; $i -lt 45; $i++) { if ((Online) -ge $min) { return $true }; Start-Sleep 2 }; return $false }
 function App($dir) { Join-Path $dir 'neodesk.exe' }
 function Run-Exe($file, $arguments, $seconds = 240) {
@@ -106,7 +118,7 @@ $oldId = Get-Id $oldDir
 Info 'old Desktop ID' $oldId
 Info 'old Desktop server option' (Opt $oldDir 'custom-rendezvous-server')
 Info 'old Desktop processes' ((Processes) -join ' | ')
-Check 'old Desktop joins the server' { Wait-Online 1 }
+Check 'old Desktop joins the server' { Joined $oldId }
 Info 'connections to 21116' ((Get-NetTCPConnection -RemotePort 21116 -ErrorAction SilentlyContinue | ForEach-Object { "$($_.OwningProcess):$($_.State)" }) -join ', ')
 Server-Logs
 Info 'uninstall entries before' ((Uninstall-Entries) -join '; ')
@@ -145,7 +157,7 @@ Check 'same server after the update' { (Opt $newDir 'custom-rendezvous-server') 
 Check 'same server key after the update' { (Opt $newDir 'key') -eq $key }
 Check 'a setting of the old app is kept (rename-test-marker)' { (Opt $newDir 'rename-test-marker') -eq 'kept' }
 Info 'NeoDesk Desktop processes' ((Processes) -join ' | ')
-Check 'NeoDesk Desktop joins the server' { Wait-Online 1 }
+Check 'NeoDesk Desktop joins the server' { Joined $newId }
 Check 'no process runs from the old folder' { -not (Windows-Of $oldDir) }
 Start-Process (App $newDir); Start-Sleep 15
 $w = Windows-Of $newDir
@@ -195,7 +207,7 @@ Set-Opt $oldCDir 'rename-test-marker' 'kept'
 Start-Sleep 5
 $oldCId = Get-Id $oldCDir
 Info 'old Companion ID' $oldCId
-Check 'old Companion joins the server' { Wait-Online 1 }
+Check 'old Companion joins the server' { Joined $oldCId }
 Shot 'old-companion'
 
 # The update the way the app's updater runs it: no properties.
@@ -218,7 +230,7 @@ Info 'new Companion ID' $newCId
 Check 'Companion keeps its ID' { $newCId -and $newCId -eq $oldCId }
 Check 'Companion keeps its server' { (Opt $newCDir 'custom-rendezvous-server') -like '127.0.0.1*' }
 Check 'Companion keeps a setting (rename-test-marker)' { (Opt $newCDir 'rename-test-marker') -eq 'kept' }
-Check 'NeoDesk Companion joins the server' { Wait-Online 1 }
+Check 'NeoDesk Companion joins the server' { Joined $newCId }
 Check 'no process runs from the old folder' { -not (Windows-Of $oldCDir) }
 Start-Process (App $newCDir); Start-Sleep 15
 $w = Windows-Of $newCDir
@@ -238,7 +250,7 @@ $file = Get-Content (Join-Path $newCDir 'neodesk-install.txt') -ErrorAction Sile
 Info 'install-time file of the silent install' ($file -join ' | ')
 Check 'the silent install writes companion=Y and the properties' { ($file -join "`n") -match 'companion=Y' -and ($file -join "`n") -match 'server=127.0.0.1:21116' }
 Check 'service NeoDesk Companion runs after the silent install' { (Get-Service 'NeoDesk Companion' -ErrorAction Stop).Status -eq 'Running' }
-Check 'the silent install joins the server' { Wait-Online 1 }
+Check 'the silent install joins the server' { Joined (Get-Id $newCDir) }
 $product = Product-Code 'NeoDesk Companion'
 if ($product) { Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -Wait }
 
