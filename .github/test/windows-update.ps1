@@ -218,6 +218,34 @@ Info 'install-time file of the silent install' ($file -join ' | ')
 Check 'the silent install writes companion=Y and the properties' { ($file -join "`n") -match 'companion=Y' -and ($file -join "`n") -match 'server=127.0.0.1:21116' }
 Check 'service NeoDesk Companion runs after the silent install' { (Get-Service 'NeoDesk Companion' -ErrorAction Stop).Status -eq 'Running' }
 Check 'the silent install joins the server' { Wait-Online 1 }
+$product = (Get-ItemProperty 'HKLM:\SOFTWARE\NeoDesk Companion\InstallState\NeoDesk Companion' -ErrorAction SilentlyContinue).MsiProductCode
+if ($product) { Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -Wait }
+
+# --- Desktop installed with its exe: NeoDesk Client 1.5.0 -> NeoDesk Desktop ---
+$oldExe = Get-ChildItem $env:OLD -Filter 'neodesk-*-windows-x86_64.exe' | Select-Object -First 1
+$newExe = Get-ChildItem $env:NEW_DESKTOP -Filter 'neodesk-*-x86_64.exe' | Select-Object -First 1
+Info 'old/new Desktop exe' "$($oldExe.Name) / $($newExe.Name)"
+Start-Process $oldExe.FullName -ArgumentList '--silent-install' -Wait; Start-Sleep 20
+Check 'exe install: old service NeoDesk Client runs' { (Get-Service 'NeoDesk Client' -ErrorAction Stop).Status -eq 'Running' }
+Set-Opt $oldDir 'custom-rendezvous-server' '127.0.0.1'
+Set-Opt $oldDir 'key' $key
+Set-Opt $oldDir 'rename-test-marker' 'exe-kept'
+$oldExeId = Get-Id $oldDir
+Info 'exe install: uninstall entries before' ((Uninstall-Entries) -join '; ')
+Start-Process $newExe.FullName -ArgumentList '--silent-install' -Wait; Start-Sleep 25
+Check 'exe update: service NeoDesk Desktop runs' { (Get-Service 'NeoDesk Desktop' -ErrorAction Stop).Status -eq 'Running' }
+Check 'exe update: the old service NeoDesk Client is gone' { -not (Get-Service 'NeoDesk Client' -ErrorAction SilentlyContinue) }
+Check 'exe update: the old folder is gone' { -not (Test-Path (App $oldDir)) }
+$entries = @(Uninstall-Entries)
+Info 'exe update: uninstall entries after' ($entries -join '; ')
+Check 'exe update: one NeoDesk entry, named NeoDesk Desktop' { $entries.Count -eq 1 -and $entries[0] -match '=NeoDesk Desktop' }
+Check 'exe update: Start menu has NeoDesk Desktop and not NeoDesk Client' { (Test-Path (Join-Path $startMenu 'NeoDesk Desktop')) -and -not (Test-Path (Join-Path $startMenu 'NeoDesk Client')) }
+Check 'exe update: same ID' { (Get-Id $newDir) -eq $oldExeId }
+Check 'exe update: same server' { (Opt $newDir 'custom-rendezvous-server') -eq '127.0.0.1' }
+Check 'exe update: setting kept' { (Opt $newDir 'rename-test-marker') -eq 'exe-kept' }
+Check 'exe update: no process from the old folder' { -not (Windows-Of $oldDir) }
+Shot 'exe-update-desktop'
+
 Copy-Item (Join-Path $srv '*.log') $env:OUT -ErrorAction SilentlyContinue
 
 Write-Host "== results"; Get-Content $results
