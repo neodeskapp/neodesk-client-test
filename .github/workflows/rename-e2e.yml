@@ -30,6 +30,12 @@ on:
       jobs:
         description: "Jobs to run: macos windows linux tests"
         default: "macos windows linux tests"
+      client_ref:
+        description: "tests: a branch of the source repository to test instead of this repository's code"
+        default: ""
+      flutter_tests:
+        description: "tests: the Flutter tests to run (default all)"
+        default: ""
 
 permissions:
   contents: read
@@ -197,6 +203,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          repository: ${{ inputs.client_ref != '' && inputs.source_repo || github.repository }}
+          ref: ${{ inputs.client_ref }}
           submodules: recursive
       # hbb_common's tests build webrtc-util, which needs a newer Rust than
       # the app's builds use.
@@ -204,12 +212,13 @@ jobs:
         with:
           toolchain: stable
       - name: Rust tests of hbb_common
+        if: inputs.flutter_tests == ''
         run: |
           set -o pipefail
           # The workspace's Cargo.lock, which pins what the app builds with
           cargo test -p hbb_common --lib 2>&1 | tee hbb_common-tests.txt
       - name: Rust tests of the std-only files
-        if: always()
+        if: always() && inputs.flutter_tests == ''
         run: |
           set -o pipefail
           for file in src/onboard/install_file.rs src/onboard/companion_policy.rs src/onboard/grants.rs src/onboard/device_key.rs src/hbbs_http/pairing_proof.rs src/tray_model.rs src/platform/marker_font.rs; do
@@ -230,7 +239,7 @@ jobs:
         run: |
           set -o pipefail
           flutter pub get
-          flutter test 2>&1 | tee ../flutter-tests.txt
+          flutter test ${{ inputs.flutter_tests }} 2>&1 | tee ../flutter-tests.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
