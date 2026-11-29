@@ -128,6 +128,9 @@ Msi 'new Desktop' $newMsi.FullName 'new-desktop.log' | Out-Null
 Start-Sleep 10
 $newDir = Join-Path $pf 'NeoDesk Desktop'
 Check 'NeoDesk Desktop installed in Program Files\NeoDesk Desktop' { Test-Path (App $newDir) }
+$vi = (Get-Item (App $newDir) -ErrorAction SilentlyContinue).VersionInfo
+Info 'Desktop neodesk.exe file properties' "$($vi.ProductName) / $($vi.FileDescription) / $($vi.ProductVersion)"
+Check 'the Desktop exe says NeoDesk Desktop in its properties' { $vi.ProductName -eq 'NeoDesk Desktop' }
 Check 'the old folder Program Files\NeoDesk Client is gone' { -not (Test-Path (App $oldDir)) } ((Get-ChildItem $oldDir -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ',')
 Check 'service NeoDesk Desktop runs' { (Get-Service 'NeoDesk Desktop' -ErrorAction Stop).Status -eq 'Running' }
 Check 'the old service NeoDesk Client is gone' { -not (Get-Service 'NeoDesk Client' -ErrorAction SilentlyContinue) }
@@ -215,6 +218,9 @@ Msi 'new Companion (update)' $newC.FullName 'new-companion.log' | Out-Null
 Start-Sleep 15
 $newCDir = Join-Path $pf 'NeoDesk Companion'
 Check 'NeoDesk Companion installed in Program Files\NeoDesk Companion' { Test-Path (App $newCDir) }
+$vi = (Get-Item (App $newCDir) -ErrorAction SilentlyContinue).VersionInfo
+Info 'Companion neodesk.exe file properties' "$($vi.ProductName) / $($vi.FileDescription) / $($vi.ProductVersion)"
+Check 'the Companion exe says NeoDesk Companion in its properties' { $vi.ProductName -eq 'NeoDesk Companion' }
 Check 'the old folder Program Files\NeoDesk Support Agent is gone' { -not (Test-Path $oldCDir) } ((Get-ChildItem $oldCDir -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ',')
 $file = Get-Content (Join-Path $newCDir 'neodesk-install.txt') -ErrorAction SilentlyContinue
 Info 'install-time file after the update' ($file -join ' | ')
