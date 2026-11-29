@@ -197,7 +197,10 @@ jobs:
         with:
           toolchain: "1.81"
       - name: Rust tests of hbb_common
-        run: cargo test --manifest-path libs/hbb_common/Cargo.toml 2>&1 | tee hbb_common-tests.txt
+        run: |
+          set -o pipefail
+          # The workspace's Cargo.lock, which pins what the app builds with
+          cargo test -p hbb_common --lib 2>&1 | tee hbb_common-tests.txt
       - name: Rust tests of the std-only files
         if: always()
         run: |
