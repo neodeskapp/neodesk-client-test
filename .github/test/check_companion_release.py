@@ -59,7 +59,9 @@ for asset in assets:
     check(f"{name}: SHA-256 and size", ok)
     seen.add((asset["platform"], asset["arch"], asset["format"]))
     custom = False
-    if name.endswith(".zip"):
+    if name.endswith(".dmg"):
+        custom = b"custom.txt" in data
+    elif name.endswith(".zip"):
         custom = any(n.lower().endswith("custom.txt") or n.endswith(".custom-txt-here") for n in zipfile.ZipFile(io.BytesIO(data)).namelist())
     elif name.endswith(".tar.gz"):
         custom = any(n.lower().endswith("custom.txt") or n.endswith(".custom-txt-here") for n in tarfile.open(fileobj=io.BytesIO(data)).getnames())
@@ -69,6 +71,7 @@ want = {(p, a, f) for p, a, f in [
     ("windows", "x86_64", "msi"), ("windows", "x86_64", "exe"), ("windows", "x86_64", "portable"),
     ("windows", "aarch64", "msi"), ("windows", "aarch64", "exe"), ("windows", "aarch64", "portable"),
     ("macos", "x86_64", "portable"), ("macos", "aarch64", "portable"),
+    ("macos", "x86_64", "dmg"), ("macos", "aarch64", "dmg"),
     ("linux", "x86_64", "portable"), ("linux", "aarch64", "portable")]}
 check("every target the console offers is in the manifest", want <= seen, str(sorted(want - seen)))
 sys.exit(1 if failed else 0)
