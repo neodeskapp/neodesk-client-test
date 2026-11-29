@@ -184,6 +184,15 @@ Info 'quick support windows' ($qsw -join '; ')
 Check 'the Companion started as a quick support file says NeoDesk Companion' { ($qsw -join ' ') -match 'NeoDesk Companion' }
 Shot 'companion-quick-support'
 Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$env:RUNNER_TEMP*" -or $_.ProcessName -like 'NeoDesk-QuickSupport*' } | Stop-Process -Force -ErrorAction SilentlyContinue
+# The same with the Companion's name in the file, which the app takes too.
+$qs2 = Join-Path $env:RUNNER_TEMP 'NeoDesk-Companion-127.0.0.1_21114_http-ABCDEFGH.exe'
+Copy-Item $cExe.FullName $qs2
+$p = Start-Process $qs2 -PassThru; Start-Sleep 25
+$qsw2 = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -and ($_.ProcessName -like 'neodesk*' -or $_.ProcessName -like 'NeoDesk-Companion*') } | ForEach-Object { "$($_.ProcessName):$($_.MainWindowTitle)" }
+Info 'quick support windows (NeoDesk-Companion-<host>-<code>.exe)' ($qsw2 -join '; ')
+Check 'NeoDesk-Companion-<host>-<code>.exe starts quick support' { ($qsw2 -join ' ') -match 'NeoDesk Companion' }
+Shot 'companion-quick-support-companion-name'
+Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'NeoDesk-Companion*' } | Stop-Process -Force -ErrorAction SilentlyContinue
 $cName = Join-Path $env:RUNNER_TEMP $cExe.Name
 Copy-Item $cExe.FullName $cName
 $p = Start-Process $cName -PassThru; Start-Sleep 25
