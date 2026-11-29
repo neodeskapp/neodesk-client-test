@@ -225,6 +225,7 @@ check "NeoDesk Companion joins the server" joined "$NEWC_ID"
 check "no process of the old Companion bundle runs" test -z "$(app_processes "NeoDesk Support Agent")"
 check "the old bundle NeoDesk Support Agent.app is gone" test ! -e "$OLD_C"
 info "installed Companion settings" "$(options_of "$nc2")"
+info "Companion config folder before quick support" "$(ls -la "$(dirname "$nc2")" 2>&1 | tr '\n' ';')"
 shots new-companion "NeoDesk"
 quit_app "NeoDesk Companion"
 
@@ -239,6 +240,10 @@ check "a support link opens a window that says NeoDesk Companion" sh -c "printf 
 shots companion-quick-support "NeoDesk"
 quit_app "NeoDesk Companion"
 info "installed Companion settings after quick support" "$(options_of "$nc2")"
+info "Companion config folder after quick support" "$(ls -la "$(dirname "$nc2")" 2>&1 | tr '\n' ';')"
+info "Companion2.toml after quick support" "$(head -c 600 "$nc2" 2>&1 | tr '\n' ';')"
+info "Quick Support config folder" "$(ls -la "$HOME/Library/Preferences/sk.neode.NeoDesk-Quick-Support" 2>&1 | tr '\n' ';')"
+cp -R "$(dirname "$nc2")" "$OUT/companion-config-after-quick-support" 2>/dev/null || true
 check "quick support leaves the installed Companion's server alone" grep -q "custom-rendezvous-server = '$SERVER_HOST'" "$nc2"
 info "quick support config folders" "$(ls "$HOME/Library/Preferences" | grep -i neodesk | tr '\n' ' ')"
 
