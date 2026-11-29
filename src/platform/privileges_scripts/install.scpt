@@ -1,4 +1,4 @@
-on run {daemon_file, agent_file, user}
+on run {daemon_file, agent_file, user, cleanup}
 
   set prefs_dir to "/Users/" & user & "/Library/Preferences/sk.neode.RustDesk/"
   set prefs_toml to quoted form of (prefs_dir & "RustDesk.toml")
@@ -15,7 +15,8 @@ on run {daemon_file, agent_file, user}
 
   set sh5 to "launchctl bootout system/sk.neode.neodesk_service 2>/dev/null || launchctl unload -w /Library/LaunchDaemons/sk.neode.neodesk_service.plist 2>/dev/null || true; launchctl bootstrap system /Library/LaunchDaemons/sk.neode.neodesk_service.plist 2>/dev/null || launchctl load -w /Library/LaunchDaemons/sk.neode.neodesk_service.plist;"
 
-  set sh to sh1 & sh2 & sh3 & sh4 & sh5
+  -- The bundles of the app's names before the rename, removed as root
+  set sh to sh1 & sh2 & sh3 & sh4 & cleanup & sh5
 
   do shell script sh with prompt "RustDesk wants to install daemon and agent" with administrator privileges
 end run

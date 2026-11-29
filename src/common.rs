@@ -2595,9 +2595,12 @@ pub fn load_embedded_support_client() -> bool {
 pub fn load_custom_client() {
     load_signed_client_config();
     // The Companion's install-time file next to the app, after the signed
-    // config, whose settings win (onboard/companion.rs)
+    // config, whose settings win (onboard/companion.rs). A quick support
+    // process started from the Companion's folder is not the Companion.
     #[cfg(windows)]
-    crate::onboard::companion::load_install_file();
+    if !crate::onboard::is_quick_support() {
+        crate::onboard::companion::load_install_file();
+    }
 }
 
 fn load_signed_client_config() {
@@ -2754,7 +2757,12 @@ fn apply_custom_client_map(data: &[u8]) {
 
     if let Some(app_name) = data.remove("app-name") {
         if let Some(app_name) = app_name.as_str() {
-            *config::APP_NAME.write().unwrap() = app_name.to_owned();
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            crate::onboard::take_config_app_name(app_name);
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                *config::APP_NAME.write().unwrap() = app_name.to_owned();
+            }
         }
     }
 
@@ -2802,6 +2810,8 @@ fn apply_custom_client_map(data: &[u8]) {
                 .insert(k, v.to_owned());
         };
     }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    crate::onboard::keep_quick_support_mode();
 }
 
 #[inline]

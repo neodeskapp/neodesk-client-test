@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Writes the AUR package neodesk-bin of a NeoDesk Desktop release.
+
+    python3 packaging/aur/make_pkgbuild.py --tag desktop-v1.5.0 --out aur
+
+The files land in <out>/neodesk-bin/: PKGBUILD, neodesk-bin.install and
+.SRCINFO, which is what the AUR git repository of the package holds. The
+package repacks the release's Debian packages (x86_64 and aarch64) and
+takes their SHA-256 from the release's SHA256SUMS, which must carry a good
+SHA256SUMS.sig from the release key.
+
+Only stable releases go to the AUR: a pkgver can't carry the -rc.N of a
+release candidate the way the download names do.
+
+Check the result on Arch Linux, as a user that isn't root:
+
+    makepkg --printsrcinfo | diff - .SRCINFO
+    makepkg -sf && namcap PKGBUILD neodesk-bin-*.pkg.tar.zst
+"""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from release import DEFAULT_REPO, download, stable_release, verify_sums, write  # noqa: E402
+
+PKGNAME = "neodesk-bin"
+MAINTAINER = "NeoDesk <security@neode.sk>"
+PKGDESC = "Remote desktop client for your own NeoDesk or RustDesk server"
+URL = "https://neode.sk"
+ARCHES = ("x86_64", "aarch64")
+LICENSES = ("AGPL-3.0-only", "MIT")
+# Linked libraries, plus what the client loads or runs at runtime (the
+# Depends of the Debian package): alsa-lib, curl, gst-plugin-pipewire, libva,
+# systemd-libs and xdotool.
+DEPENDS = (
+    "alsa-lib",
+    "curl",
+    "dbus",
+    "glib2",
+    "gst-plugin-pipewire",
+    "gst-plugins-base-libs",
+    "gstreamer",
+    "gtk3",
+    "hicolor-icon-theme",
+    "libpulse",
+    "libva",
+    "libx11",
+    "libxcb",
+    "libxfixes",
+    "libxtst",
+    "systemd-libs",
+    "xdotool",
+)
+MAKEDEPENDS = ("patchelf",)
+OPTDEPENDS = (
+    "libayatana-appindicator: tray icon",
+    "libdrm: DRM screen capture",
+    "libglvnd: DRM screen capture",
+)
+OPTIONS = ("!strip", "!debug")
+
+INSTALL = """\
+post_install() {
+  echo "==> NeoDesk needs its service to accept connections to this computer."
+  echo "==> To start it now and on every boot: sudo systemctl enable --now neodesk"
+}
+
+post_upgrade() {
+  systemctl -q is-enabled neodesk.service 2>/dev/null || post_install
+  # The pacman hook 30-systemd-restart-marked restarts marked services.
+  ! systemctl -q is-active neodesk.service 2>/dev/null \\
+    || systemctl set-property neodesk.service Markers=needs-restart
+}
+
+pre_remove() {
+  if systemctl -q is-active neodesk.service 2>/dev/null; then
+    echo "==> The NeoDesk service keeps running until you stop it: sudo systemctl disable --now neodesk"
+  fi
+}
+"""
+
+
+def quoted(items):
+    return " ".join(f"'{i}'" for i in items)
+
+
+def source_name(arch):
+    return "neodesk-${pkgver}-linux-%s.deb" % arch
+
+
+def pkgbuild(version, repo, sums):
+    url_base = f"https://github.com/{repo}/releases/download/desktop-v${{pkgver}}"
+    lines = [
+        f"# Maintainer: {MAINTAINER}",
+        "# Written by packaging/aur/make_pkgbuild.py in neodeskapp/neodesk-client",
+        "",
+        f"pkgname={PKGNAME}",
+        f"pkgver={version}",
+        "pkgrel=1",
+        f'pkgdesc="{PKGDESC}"',
+        f"arch=({quoted(ARCHES)})",
+        f'url="{URL}"',
+        f"license=({quoted(LICENSES)})",
+        "depends=(",
+        *[f"  '{d}'" for d in DEPENDS],
+        ")",
+        "optdepends=(",
+        *[f"  '{d}'" for d in OPTDEPENDS],
+        ")",
+        f"makedepends=({quoted(MAKEDEPENDS)})",
+        "provides=('neodesk')",
+        "conflicts=('neodesk')",
+        f"options=({quoted(OPTIONS)})",
+        f"install={PKGNAME}.install",
+    ]
+    for arch in ARCHES:
+        name = source_name(arch)
+        lines.append(f'source_{arch}=("{name}::{url_base}/{name}")')
+    for arch in ARCHES:
+        lines.append(f"sha256sums_{arch}=('{sums[arch]}')")
+    lines += [
+        "",
+        "package() {",
+        '  bsdtar -xf data.tar.xz -C "${pkgdir}"',
+        '  install -d "${pkgdir}/usr/bin"',
+        '  ln -s /usr/share/neodesk/neodesk "${pkgdir}/usr/bin/neodesk"',
+        '  install -Dm644 "${pkgdir}/usr/share/neodesk/files/systemd/neodesk.service" \\',
+        '    "${pkgdir}/usr/lib/systemd/system/neodesk.service"',
+        '  install -Dm644 "${pkgdir}/usr/lib/neodesk/LICENSE.libdrmtap" \\',
+        '    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE.libdrmtap"',
+        "  # The Flutter plugins carry a RUNPATH of the build machine; their",
+        "  # libraries are next to them.",
+        '  for f in "${pkgdir}"/usr/share/neodesk/lib/*.so; do',
+        '    case "$(patchelf --print-rpath "${f}")" in',
+        "      /*) patchelf --set-rpath '$ORIGIN' \"${f}\" ;;",
+        "    esac",
+        "  done",
+        "  # Empty in the Debian package",
+        '  find "${pkgdir}/usr/share" -depth -type d -empty -delete',
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def srcinfo(version, repo, sums):
+    """The .SRCINFO that makepkg --printsrcinfo prints for the PKGBUILD."""
+    url_base = f"https://github.com/{repo}/releases/download/desktop-v{version}"
+    lines = [
+        f"pkgbase = {PKGNAME}",
+        f"\tpkgdesc = {PKGDESC}",
+        f"\tpkgver = {version}",
+        "\tpkgrel = 1",
+        f"\turl = {URL}",
+        f"\tinstall = {PKGNAME}.install",
+        *[f"\tarch = {a}" for a in ARCHES],
+        *[f"\tlicense = {li}" for li in LICENSES],
+        *[f"\tmakedepends = {d}" for d in MAKEDEPENDS],
+        *[f"\tdepends = {d}" for d in DEPENDS],
+        *[f"\toptdepends = {d}" for d in OPTDEPENDS],
+        "\tprovides = neodesk",
+        "\tconflicts = neodesk",
+        *[f"\toptions = {o}" for o in OPTIONS],
+    ]
+    for arch in ARCHES:
+        name = source_name(arch).replace("${pkgver}", version)
+        lines.append(f"\tsource_{arch} = {name}::{url_base}/{name}")
+        lines.append(f"\tsha256sums_{arch} = {sums[arch]}")
+    lines += ["", f"pkgname = {PKGNAME}"]
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--tag", required=True)
+    p.add_argument("--repo", default=DEFAULT_REPO)
+    p.add_argument("--out", required=True)
+    p.add_argument("--download-dir", default="")
+    args = p.parse_args()
+
+    _, version = stable_release(args.tag, args.repo, False, "the AUR")
+    d = args.download_dir or os.path.join(args.out, "download")
+    debs = {arch: f"neodesk-{version}-linux-{arch}.deb" for arch in ARCHES}
+    download(args.tag, args.repo, d)
+    all_sums = verify_sums(d, debs.values())
+    sums = {arch: all_sums[name] for arch, name in debs.items()}
+
+    folder = os.path.join(args.out, PKGNAME)
+    write(os.path.join(folder, "PKGBUILD"), pkgbuild(version, args.repo, sums))
+    write(os.path.join(folder, f"{PKGNAME}.install"), INSTALL)
+    write(os.path.join(folder, ".SRCINFO"), srcinfo(version, args.repo, sums))
+    print(folder)
+
+
+if __name__ == "__main__":
+    main()

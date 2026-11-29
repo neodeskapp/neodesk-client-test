@@ -23,7 +23,7 @@ Widget _home() => HomeLayout(
         status: HomeStatus(NdStatusKind.wait, ''),
         onNewPassword: () async {},
         // A notice that can't tell its height before layout, like the
-        // pairing QR code of a Support Agent without a server.
+        // pairing QR code of a Companion without a server.
         notices: [
           LayoutBuilder(builder: (context, box) => const SizedBox(height: 240)),
         ],

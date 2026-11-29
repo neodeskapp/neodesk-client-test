@@ -121,6 +121,8 @@ Patch dialog sequence:
             <ProgressText Action="RemoveInstallConfig.SetParam" Message="!(loc.ProgressTextRemoveAppFiles)" />
             <ProgressText Action="CarryInstallConfig" Message="!(loc.ProgressTextWriteRegistryValues)" />
             <ProgressText Action="CarryInstallConfig.SetParam" Message="!(loc.ProgressTextWriteRegistryValues)" />
+            <ProgressText Action="TryStopDeleteLegacyService" Message="!(loc.ProgressTextRemoveExistingProducts)" />
+            <ProgressText Action="TryStopDeleteLegacyService.SetParam" Message="!(loc.ProgressTextRemoveExistingProducts)" />
             <ProgressText Action="CreateStartService" Message="!(loc.ProgressTextStartService)" />
             <ProgressText Action="CreateStartService.SetParam" Message="!(loc.ProgressTextStartService)" />
             <ProgressText Action="CustomActionHello" Message="!(loc.ProgressTextFinish)" />

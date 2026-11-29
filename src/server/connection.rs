@@ -473,6 +473,12 @@ pub struct Connection {
     nd_caller: Option<crate::onboard::Helper>,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     nd_caller_asked: bool,
+    // Unattended access on the Companion (A279): the caller let in without
+    // Allow, and whether the server was asked
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    nd_unattended: Option<crate::onboard::Unattended>,
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    nd_unattended_asked: bool,
     // When the connection window last heard that this peer's input arrived (ms)
     nd_input_told_ms: AtomicI64,
 }
@@ -683,6 +689,10 @@ impl Connection {
             nd_caller: None,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             nd_caller_asked: false,
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            nd_unattended: None,
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            nd_unattended_asked: false,
             nd_input_told_ms: AtomicI64::new(0),
         };
         let addr = hbb_common::try_into_v4(addr);
@@ -2411,15 +2421,38 @@ impl Connection {
     /// reports whether it did. A connection that did not come through the
     /// relay has nothing the server could vouch for.
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-    async fn nd_ask_for_caller(&mut self) -> bool {
+    async fn nd_ask_for_caller(&mut self, password: &[u8], secret: &str) -> bool {
         if !self.nd_caller_asked {
-            self.nd_caller_asked = true;
-            if let Some(relay_session) = self.nd_relay_uuid.clone() {
-                self.nd_caller =
-                    crate::onboard::vouched_caller(&Config::get_id(), &relay_session).await;
+            // Only a login with the caller secret of its relay response
+            if let Some(check) = crate::onboard::caller_check_of(
+                self.stream.is_secured(),
+                password,
+                secret,
+                self.nd_relay_uuid.as_deref(),
+                false,
+            ) {
+                self.nd_caller_asked = true;
+                self.nd_caller = crate::onboard::vouched_caller(&Config::get_id(), &check).await;
             }
         }
         self.nd_caller.is_some()
+    }
+
+    /// Unattended access on the Companion (A279): asks the server once per
+    /// connection, for a login without a password, whether it vouches for
+    /// the caller of this connection's relay session, and lets the device's
+    /// rule decide (onboard/unattended.rs, unattended_may_let_in). True
+    /// when the caller gets in without the person's Allow.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    async fn nd_unattended_let_in(&mut self, check: &crate::onboard::CallerCheck) -> bool {
+        if !self.nd_unattended_asked {
+            self.nd_unattended_asked = true;
+            self.nd_unattended = crate::onboard::unattended_caller(check).await;
+            if let Some(unattended) = &self.nd_unattended {
+                self.nd_caller = Some(unattended.helper.clone());
+            }
+        }
+        self.nd_unattended.is_some()
     }
 
     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
@@ -2446,6 +2479,24 @@ impl Connection {
         };
         #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         let (vouched, avatar) = (false, self.lr.avatar.clone());
+        // Unattended access (A279): how the server vouched, and for the
+        // notification at the start the company of the server's branding
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        let (vouched_via, unattended) = match &self.nd_unattended {
+            Some(caller) => (
+                caller.via.clone(),
+                authorized.then(crate::onboard::branding_company),
+            ),
+            None => (String::new(), None),
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        let (vouched_via, unattended) = (String::new(), None);
+        // ask_always on the full client: Allow whatever its approve mode
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let ask_always = crate::onboard::full_client_approval()
+            == crate::onboard::companion_policy::FullClientApproval::AskAlways;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let ask_always = false;
         // The quick support window says a request waits for the person
         // (L553), by name only for a caller the server vouched for
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2473,6 +2524,9 @@ impl Connection {
             privacy_mode: self.privacy_mode,
             from_switch: self.from_switch,
             vouched,
+            vouched_via,
+            unattended,
+            ask_always,
         });
     }
 
@@ -3137,11 +3191,93 @@ impl Connection {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let is_logon = || crate::platform::is_prelogin();
 
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             let allow_logon_screen_password =
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
+            // The Companion takes no permanent password, on the logon screen
+            // neither (A279)
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let allow_logon_screen_password = {
+                let option_on =
+                    crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y";
+                crate::onboard::logon_screen_password_allowed(option_on, option_on && is_logon())
+            };
 
-            if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
+            // Unattended access on the Companion (A279): a relayed caller the
+            // server vouches for gets in without Allow when the device's rule
+            // allows it now, also on the logon screen and a locked computer;
+            // every other caller is asked as before
+            // (onboard caller_check_of decides which login is asked about: no
+            // password, through the relay, with the caller secret)
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            if let Some(check) = crate::onboard::caller_check_of(
+                self.stream.is_secured(),
+                &lr.password,
+                &lr.nd_caller_secret,
+                self.nd_relay_uuid.as_deref(),
+                should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username),
+            ) {
+                if self.nd_unattended_let_in(&check).await {
+                    self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
+                    self.require_2fa.take();
+                    if !self.send_logon_response_and_keep_alive().await {
+                        return false;
+                    }
+                    self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
+                    return true;
+                }
+            } else if !self.nd_unattended_asked {
+                // An older caller without the secret: say why it needs Allow
+                self.nd_unattended_asked = crate::onboard::note_login_without_secret(
+                    self.stream.is_secured(),
+                    !lr.password.is_empty(),
+                    &lr.nd_caller_secret,
+                    self.nd_relay_uuid.as_deref(),
+                );
+            }
+
+            // The full client under the organization's ask_always: no
+            // password lets anyone in (the permanent one, the logon screen
+            // one, a recent session's), and the person allows every session
+            // (onboard policy_login decides)
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            match crate::onboard::policy_login(!lr.password.is_empty()) {
+                Some(crate::onboard::PolicyLogin::RefusePassword) => {
+                    self.send_login_error(crate::onboard::POLICY_PASSWORD_REFUSED)
+                        .await;
+                    sleep(1.).await;
+                    return false;
+                }
+                Some(crate::onboard::PolicyLogin::AskPerson) => {
+                    if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
+                        if let Some(keep_alive) =
+                            self.prepare_terminal_login_for_authorization().await
+                        {
+                            return keep_alive;
+                        }
+                    }
+                    self.try_start_cm(lr.my_id, lr.my_name, false);
+                    if hbb_common::get_version_number(&lr.version)
+                        >= hbb_common::get_version_number("1.2.0")
+                    {
+                        self.send_login_error(crate::client::LOGIN_MSG_NO_PASSWORD_ACCESS)
+                            .await;
+                    }
+                    return true;
+                }
+                None => {}
+            }
+
+            // The Companion outside a Get help session lets in by click only,
+            // whatever the option says, so the caller waits for Allow
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let click_only = crate::onboard::click_only();
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let click_only = false;
+
+            if ((click_only || password::approve_mode() == ApproveMode::Click)
+                && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
             {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -3176,7 +3312,7 @@ impl Connection {
                 // caller the server vouches for (A271); the caller's own ID
                 // and name prove nothing
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-                if self.nd_ask_for_caller().await {
+                if self.nd_ask_for_caller(&lr.password, &lr.nd_caller_secret).await {
                     self.try_start_cm(lr.my_id, lr.my_name, false);
                     if hbb_common::get_version_number(&lr.version)
                         >= hbb_common::get_version_number("1.2.0")

@@ -2,6 +2,7 @@
 // https://github.com/servo/core-foundation-rs
 // https://github.com/rust-windowing/winit
 
+mod renamed_bundle;
 mod update_temp;
 mod verified_dmg;
 
@@ -227,16 +228,33 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
     let daemon = format!("{}_service.plist", crate::get_full_name());
     let agent = format!("{}_server.plist", crate::get_full_name());
     let agent_plist_file = format!("/Library/LaunchAgents/{}", agent);
+    let daemon_plist_file = format!("/Library/LaunchDaemons/{}", daemon);
+    let own_bundle = renamed_bundle::bundle_of(&crate::get_app_name());
     if !prompt {
         // in macos 13, there is new way to check if they are running or enabled, https://developer.apple.com/documentation/servicemanagement/updating-helper-executables-from-earlier-versions-of-macos#Respond-to-changes-in-System-Settings
-        if !std::path::Path::new(&format!("/Library/LaunchDaemons/{}", daemon)).exists() {
+        let (Ok(daemon_body), Ok(agent_body)) = (
+            std::fs::read_to_string(&daemon_plist_file),
+            std::fs::read_to_string(&agent_plist_file),
+        ) else {
             return false;
-        }
-        if !std::path::Path::new(&agent_plist_file).exists() {
-            return false;
-        }
-        return true;
+        };
+        // The jobs of the app's bundle before the rename (the same labels)
+        // are not this app's: the install writes them for this bundle
+        return renamed_bundle::plists_start(&[daemon_body.as_str(), agent_body.as_str()], &own_bundle);
     }
+    // What the install removes as root: the bundle of the app's old name and
+    // a bundle of an old name the jobs start (renamed_bundle.rs)
+    let started = std::fs::read_to_string(&daemon_plist_file)
+        .ok()
+        .and_then(|body| renamed_bundle::plist_bundle(&body));
+    let old_bundles = renamed_bundle::renamed_bundles(
+        &crate::get_app_name(),
+        hbb_common::config::app_rename::old_app_name(&crate::get_app_name()),
+        started.as_deref(),
+    );
+    let cleanup = get_bundle_id()
+        .map(|bundle_id| renamed_bundle::root_cleanup_script(&old_bundles, &bundle_id))
+        .unwrap_or_default();
 
     let Some(install_script) = PRIVILEGES_SCRIPTS_DIR.get_file("install.scpt") else {
         return false;
@@ -266,6 +284,7 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
             .arg(daemon_plist_body)
             .arg(agent_plist_body)
             .arg(&get_active_username())
+            .arg(&cleanup)
             .status()
         {
             Err(e) => {
@@ -276,6 +295,14 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
                 log::info!("Agent file {} installed: {}", agent_plist_file, installed);
                 if installed {
                     log::info!("launch server");
+                    // An agent of the old bundle still loaded under the same
+                    // label goes first
+                    let uid = unsafe { hbb_common::libc::getuid() };
+                    let label = agent.trim_end_matches(".plist").to_owned();
+                    std::process::Command::new("launchctl")
+                        .args(&["bootout", &format!("gui/{uid}/{label}")])
+                        .status()
+                        .ok();
                     std::process::Command::new("launchctl")
                         .args(&["load", "-w", &agent_plist_file])
                         .status()
@@ -2125,6 +2152,60 @@ impl WakeLock {
             .as_mut()
             .map(|h| h.set_display(display))
             .ok_or(anyhow!("no AwakeHandle"))?
+    }
+}
+
+/// On the first start of the renamed app from /Applications: ends this
+/// person's processes of the bundle of the app's old name and removes that
+/// bundle when the person may (renamed_bundle.rs). A bundle only root may
+/// remove (one the old app's updater installed) stays until the daemon
+/// install, which the home page then offers, removes it.
+pub fn retire_renamed_bundles() {
+    let app_name = crate::get_app_name();
+    let own_bundle = renamed_bundle::bundle_of(&app_name);
+    let runs_installed = std::env::current_exe()
+        .map(|exe| exe.starts_with(&own_bundle))
+        .unwrap_or(false);
+    let Some(bundle_id) = get_bundle_id() else {
+        return;
+    };
+    if !runs_installed {
+        return;
+    }
+    let old_name = hbb_common::config::app_rename::old_app_name(&app_name);
+    let started = std::fs::read_to_string(format!(
+        "/Library/LaunchDaemons/{}_service.plist",
+        crate::get_full_name()
+    ))
+    .ok()
+    .and_then(|body| renamed_bundle::plist_bundle(&body));
+    for bundle in renamed_bundle::renamed_bundles(&app_name, old_name, None) {
+        let path = Path::new(&bundle);
+        if !path.is_dir() {
+            continue;
+        }
+        // The old daemon runs from it: the daemon install restarts the jobs
+        // from this bundle and removes the old one as root
+        if started.as_deref() == Some(bundle.as_str()) {
+            log::info!("{bundle} runs the launchd jobs, the daemon install removes it");
+            continue;
+        }
+        if read_bundle_plist_value(path, "CFBundleIdentifier").ok().as_deref()
+            != Some(bundle_id.as_str())
+        {
+            continue;
+        }
+        let pattern = format!("{bundle}/Contents/MacOS/");
+        let uid = unsafe { hbb_common::libc::getuid() }.to_string();
+        Command::new("/usr/bin/pkill")
+            .args(["-U", uid.as_str(), "-f", pattern.as_str()])
+            .status()
+            .ok();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => log::info!("Removed {bundle}, the app's bundle before the rename"),
+            Err(err) => log::info!("{bundle} stays until the daemon install: {err}"),
+        }
     }
 }
 

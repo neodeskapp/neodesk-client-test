@@ -382,6 +382,21 @@ pub enum Data {
         /// name as the server gave it.
         #[serde(default)]
         vouched: bool,
+        /// How the server vouched for an unattended caller on the Companion
+        /// (A279): "console" for the browser viewer, "desktop" for a
+        /// signed-in app; empty otherwise.
+        #[serde(default)]
+        vouched_via: String,
+        /// The caller got in without Allow (unattended access, A279): the
+        /// company of the server's branding for the notification at the
+        /// start, empty when there is none. None for every other login.
+        #[serde(default)]
+        unattended: Option<String>,
+        /// The organization's policy asks the person for every session
+        /// (ask_always on the full client): the window offers Allow
+        /// whatever the approve mode.
+        #[serde(default)]
+        ask_always: bool,
     },
     ChatMessage {
         text: String,

@@ -30,8 +30,10 @@ mod link;
 pub mod companion;
 pub(crate) mod companion_policy;
 mod support;
+pub(crate) mod unattended;
 
-pub use caller::Helper;
+pub use caller::{caller_check_of, CallerCheck, Helper};
+pub use unattended::Unattended;
 
 use std::{
     sync::{
@@ -517,12 +519,47 @@ fn enter_quick_support_mode() {
     FULL_APP_NAME.get_or_init(crate::get_app_name);
     std::env::set_var(QUICK_SUPPORT_ENV, "1");
     *config::APP_NAME.write().unwrap() = QUICK_SUPPORT_APP_NAME.to_owned();
-    let mut hard = config::HARD_SETTINGS.write().unwrap();
-    hard.insert("conn-type".to_owned(), "incoming".to_owned());
-    hard.insert("disable-installation".to_owned(), "Y".to_owned());
-    drop(hard);
+    keep_quick_support_settings(&mut config::HARD_SETTINGS.write().unwrap());
     QUICK_SUPPORT.store(true, Ordering::Relaxed);
     use_own_id();
+}
+
+/// The hard settings of a quick support process: incoming only, nothing
+/// installed.
+fn keep_quick_support_settings(hard: &mut std::collections::HashMap<String, String>) {
+    hard.insert("conn-type".to_owned(), "incoming".to_owned());
+    hard.insert("disable-installation".to_owned(), "Y".to_owned());
+}
+
+/// Takes the app name of a signed client config (custom.txt, the config
+/// compiled in, the generic Companion's). The UI loads that config again
+/// once the process runs; in a quick support process the name only becomes
+/// the app's own name (for the offer's install) and the process keeps the
+/// name of quick support's config folder, so it never reads or writes the
+/// config of an app installed on this computer.
+pub(crate) fn take_config_app_name(name: &str) {
+    take_config_app_name_in(name, is_quick_support(), &config::APP_NAME, &FULL_APP_NAME);
+}
+
+/// After a signed client config was loaded again: a quick support process
+/// keeps its own hard settings over the config's.
+pub(crate) fn keep_quick_support_mode() {
+    if is_quick_support() {
+        keep_quick_support_settings(&mut config::HARD_SETTINGS.write().unwrap());
+    }
+}
+
+fn take_config_app_name_in(
+    name: &str,
+    quick: bool,
+    app_name: &std::sync::RwLock<String>,
+    full: &std::sync::OnceLock<String>,
+) {
+    if quick {
+        full.get_or_init(|| name.to_owned());
+    } else {
+        *app_name.write().unwrap() = name.to_owned();
+    }
 }
 
 /// Gives the quick support config an ID of its own. The ID a client derives
@@ -639,7 +676,29 @@ fn local_state_json() -> String {
     value["offerCompanion"] = Value::Bool(can_offer_companion());
     value["companionInstalling"] = Value::Bool(COMPANION_INSTALLING.load(Ordering::Relaxed));
     value["hasServer"] = Value::Bool(has_server());
+    value["unattended"] = unattended_line();
     value.to_string()
+}
+
+/// The home window's line about unattended access (A279), in the process
+/// that holds the Companion's policy; null elsewhere.
+fn unattended_line() -> Value {
+    if !is_companion() {
+        return Value::Null;
+    }
+    let local_offset = chrono::Local::now().offset().local_minus_utc();
+    unattended::home_line_json(
+        &companion::unattended_policy(),
+        hbb_common::get_time() / 1000,
+        local_offset,
+    )
+}
+
+/// Whether every connection to this computer has to come through the relay:
+/// on the Companion, so that each caller has a relay session the server can
+/// vouch for (A279).
+pub fn relay_only() -> bool {
+    is_companion()
 }
 
 /// True when this client already has an ID server.
@@ -1341,17 +1400,98 @@ pub(crate) fn quick_support_options() -> [(&'static str, &'static str); 3] {
 /// The helper behind a connection that came through the relay session
 /// `relay_session` without a password, when the server vouches for it
 /// (A271); None for every other caller, and outside quick support.
-pub async fn vouched_caller(device_id: &str, relay_session: &str) -> Option<Helper> {
+pub async fn vouched_caller(device_id: &str, check: &CallerCheck) -> Option<Helper> {
     if !in_support_session() {
         return None;
     }
-    caller::vouched_caller(device_id, relay_session).await
+    caller::vouched_caller(device_id, check).await
 }
 
 /// Whether the connection manager's Allow may let a connection in: in
 /// quick support only one the server vouched for.
 pub fn click_may_let_in(vouched: bool) -> bool {
     caller::click_may_let_in(in_support_session(), vouched)
+}
+
+/// The caller of a relayed login on the Companion that gets in without the
+/// person's Allow: the server vouched for it and the device's rule allows
+/// it now (A279, [`unattended`]). None keeps the Allow prompt.
+pub async fn unattended_caller(check: &CallerCheck) -> Option<Unattended> {
+    unattended::unattended_caller(check).await
+}
+
+/// Whether a login is let in by click only, whatever the approve mode
+/// option says: on the Companion outside a Get help session.
+pub fn click_only() -> bool {
+    companion_policy::click_only(is_companion(), in_support_session())
+}
+
+/// Logs once that a relayed login without a password wasn't asked about
+/// because it carries no caller secret, where this process would have asked
+/// (the Companion, a Get help session, the full client with unattended
+/// access). True when it logged.
+pub fn note_login_without_secret(
+    secured: bool,
+    password_given: bool,
+    secret: &str,
+    relay_session: Option<&str>,
+) -> bool {
+    let would_ask = is_companion()
+        || in_support_session()
+        || full_client_approval() == companion_policy::FullClientApproval::Vouched;
+    if !would_ask
+        || !companion_policy::lacks_only_the_secret(secured, password_given, secret, relay_session)
+    {
+        return false;
+    }
+    log::info!("The caller's login carries no caller secret (an older app?): the server is not asked about it, and it needs Allow");
+    true
+}
+
+/// Whether this process refuses a peer connection that ended its
+/// handshake without encryption: the Companion and a Get help session do.
+pub fn refuses_unencrypted(secured: bool) -> bool {
+    companion_policy::unencrypted_refused(secured, is_companion(), in_support_session())
+}
+
+/// The organization's say about session approval on the full desktop
+/// client; the Companion and quick support keep their own ways.
+pub fn full_client_approval() -> companion_policy::FullClientApproval {
+    if is_companion() || is_quick_support() {
+        return companion_policy::FullClientApproval::AsToday;
+    }
+    unattended::full_client_approval_of(&companion::unattended_policy())
+}
+
+/// What the organization's policy does with a login on the full client
+/// before its own approve mode (ask_always); None leaves it to the client's
+/// settings.
+pub fn policy_login(password_given: bool) -> Option<companion_policy::PolicyLogin> {
+    companion_policy::policy_login(full_client_approval(), password_given)
+}
+
+pub use companion_policy::PolicyLogin;
+
+/// What the caller hears when ask_always refuses its password.
+pub const POLICY_PASSWORD_REFUSED: &str = "The organization of this computer requires the person at the computer to allow each session. Connect without a password and wait for them to accept.";
+
+/// Whether the logon screen fallback may take a permanent password: never
+/// on the Companion, which has none (A279).
+pub fn logon_screen_password_allowed(option_on: bool, on_logon_screen: bool) -> bool {
+    companion_policy::logon_screen_password_allowed(option_on, on_logon_screen, is_companion())
+}
+
+/// The notification at the start of an unattended session, shown by the
+/// connection manager in the signed-in person's session.
+pub fn show_unattended_notice(name: &str, company: &str) {
+    unattended::show_notice(name, company);
+}
+
+/// The branding's company name, as the process that syncs it has it.
+pub fn branding_company() -> String {
+    hbb_common::config::LocalConfig::get_option(config::keys::OPTION_BRANDING_COMPANY_NAME)
+        .trim()
+        .to_owned()
 }
 
 /// The connections of this process that wait for the person to accept in

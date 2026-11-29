@@ -373,19 +373,19 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('Connect NeoDesk Support',
+          Text(translate('nd-companion-connect-title'),
               style: theme.textTheme.titleSmall),
           const SizedBox(height: 6),
-          const Text(
-            'Enter the public NeoDesk address. The server will provide the remaining configuration after activation.',
-            style: TextStyle(fontSize: 11),
+          Text(
+            translate('nd-companion-connect-body'),
+            style: const TextStyle(fontSize: 11),
           ),
           const SizedBox(height: 8),
           TextField(
             controller: _genericServerController,
             keyboardType: TextInputType.url,
-            decoration: const InputDecoration(
-              labelText: 'NeoDesk server',
+            decoration: InputDecoration(
+              labelText: translate('nd-companion-server-label'),
               hintText: 'https://support.example.com',
               isDense: true,
             ),
@@ -401,7 +401,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                       height: 16,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : const Text('Connect'),
+                  : Text(translate('Connect')),
             ),
           ),
           if (_genericSetupMessage.isNotEmpty) ...[
@@ -438,9 +438,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       ),
       child: Column(
         children: [
-          const Text('Activate this agent from the NeoDesk panel',
+          Text(translate('nd-companion-activate-qr'),
               textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
           const SizedBox(height: 8),
           QrImageView(data: payload, size: 170, backgroundColor: context.nd.white),
           const SizedBox(height: 4),

@@ -152,6 +152,17 @@ set_target_properties(${BINARY_NAME}
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# The plugins link libflutter_linux_gtk.so from flutter/ephemeral, so CMake would
+# give them that folder of the build machine as RUNPATH, and install(FILES)
+# below copies them as they are. In the bundle they sit next to it in lib/.
+foreach(plugin ${FLUTTER_PLUGIN_LIST} ${FLUTTER_FFI_PLUGIN_LIST})
+  if(TARGET ${plugin}_plugin)
+    set_target_properties(${plugin}_plugin PROPERTIES
+      BUILD_WITH_INSTALL_RPATH ON
+      INSTALL_RPATH "$ORIGIN")
+  endif()
+endforeach(plugin)
+
 
 # === Installation ===
 # By default, "installing" just makes a relocatable bundle in the build

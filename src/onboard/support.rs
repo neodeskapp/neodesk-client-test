@@ -66,6 +66,20 @@ pub trait SupportHost {
     /// The console redeemed the code: what the app keeps of the answer
     /// besides the state (the offer to stay after the session).
     fn redeemed(&self, _console: &Console, _redeemed: &Redeemed) {}
+    /// The company name the rest of the app shows (the server's branding),
+    /// when this app has one.
+    fn company(&self) -> Option<String> {
+        None
+    }
+}
+
+/// The company the quick support screens name: the one the rest of the app
+/// shows (`own`, the server's branding) when there is one, else the redeem
+/// answer's `company`.
+pub(super) fn shown_company(own: Option<String>, redeemed: &str) -> Option<String> {
+    own.map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty())
+        .or_else(|| Some(redeemed.trim().to_owned()).filter(|c| !c.is_empty()))
 }
 
 /// How often the session is polled and commands are looked at.
@@ -329,7 +343,7 @@ pub fn run(
     host.redeemed(&console, &redeemed);
     state.update(|s| {
         s.supporter_name = Some(redeemed.supporter.clone());
-        s.company = Some(redeemed.company.clone()).filter(|c| !c.is_empty());
+        s.company = shown_company(host.company(), &redeemed.company);
     });
     let end_here = |reason: Option<&OnboardError>| {
         state.update(|s| {
@@ -502,6 +516,16 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The quick support screens name the company the rest of the app names
+    /// (the server's branding) when the app has it, else the redeem answer's.
+    #[test]
+    fn quick_support_names_the_company_of_the_branding_first() {
+        assert_eq!(shown_company(Some("Lab Support GmbH".into()), "NeoDesk").as_deref(), Some("Lab Support GmbH"));
+        assert_eq!(shown_company(Some("  ".into()), "NeoDesk").as_deref(), Some("NeoDesk"));
+        assert_eq!(shown_company(None, "Fernhill IT").as_deref(), Some("Fernhill IT"));
+        assert_eq!(shown_company(None, " "), None);
+    }
 
     fn answer(status: u16, body: Value) -> Answer {
         Answer { status, body }

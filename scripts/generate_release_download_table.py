@@ -56,7 +56,10 @@ COMPANION_ROWS = {
         ("exe", "pkg-windows-exe", "Program", "Starts the Companion without installing it."),
         ("portable", "pkg-windows-portable", "Portable", "Runs without installing."),
     ),
-    "macos": (("portable", "pkg-macos-portable", "Portable", "Runs without installing."),),
+    "macos": (
+        ("dmg", "pkg-macos-dmg", "Disk image", "Open it and drag NeoDesk Companion to Applications."),
+        ("portable", "pkg-macos-portable", "Portable", "Runs without installing."),
+    ),
     "linux": (("portable", "pkg-linux-portable", "Portable", "Runs without installing."),),
 }
 
@@ -133,7 +136,7 @@ def _classify_desktop(name: str) -> tuple[str, str, str] | None:
 
 _COMPANION_PLATFORMS = {None: "windows", "macOS-": "macos", "Linux-": "linux"}
 _COMPANION_ARCHES = {"x64": "x86_64", "arm64": "aarch64"}
-_COMPANION_KINDS = {"zip": "portable", "tar.gz": "portable", "msi": "msi", "exe": "exe"}
+_COMPANION_KINDS = {"zip": "portable", "tar.gz": "portable", "msi": "msi", "exe": "exe", "dmg": "dmg"}
 
 # The Companion's packages: NeoDesk-Companion-<version>-x64.msi on Windows
 # and NeoDesk-Companion-<version>-macOS-arm64.tar.gz or -Linux-x64.tar.gz
@@ -142,7 +145,7 @@ _COMPANION_KINDS = {"zip": "portable", "tar.gz": "portable", "msi": "msi", "exe"
 # before it neodesk-support-generic-<platform>-<arch>.<ext>.
 COMPANION_ASSET = re.compile(
     r"^NeoDesk-(Companion|Support)-(\d+\.\d+\.\d+(?:-(?!macOS-|Linux-)[0-9A-Za-z.]+)?)"
-    r"-(macOS-|Linux-)?(x64|arm64)\.(zip|tar\.gz|msi|exe)$"
+    r"-(macOS-|Linux-)?(x64|arm64)\.(zip|tar\.gz|msi|exe|dmg)$"
 )
 
 
@@ -150,7 +153,7 @@ def companion_asset_name(version: str, platform: str, arch: str, kind: str) -> s
     """The published name of a Companion package (the inverse of classify_companion)."""
     label = {"x86_64": "x64", "aarch64": "arm64"}[arch]
     system = {"windows": "", "macos": "macOS-", "linux": "Linux-"}[platform]
-    ext = {"msi": "msi", "exe": "exe"}.get(kind) or ("zip" if platform == "windows" else "tar.gz")
+    ext = {"msi": "msi", "exe": "exe", "dmg": "dmg"}.get(kind) or ("zip" if platform == "windows" else "tar.gz")
     return f"NeoDesk-Companion-{version}-{system}{label}.{ext}"
 
 

@@ -963,7 +963,29 @@ def macos_app_name():
     raise Exception(f"PRODUCT_NAME not found in {xcconfig}")
 
 
+def companion_build():
+    """A NeoDesk Companion build: the generic one or one with an embedded config."""
+    return bool(os.environ.get('NEODESK_GENERIC_SUPPORT') or os.environ.get('NEODESK_SUPPORT_CONFIG_B64'))
+
+
+def name_macos_bundle(name):
+    """Names the Xcode product (the bundle, its executable and the menu bar
+    name) `name`. The project builds "NeoDesk Desktop"; a Companion build,
+    in CI or the console's local builder, makes "NeoDesk Companion.app"."""
+    current = macos_app_name()
+    if current == name:
+        return
+    root = XCODE_APP_INFO.parents[2]
+    for relative in ('Runner/Configs/AppInfo.xcconfig', 'Runner.xcodeproj/project.pbxproj',
+                     'Runner.xcodeproj/xcshareddata/xcschemes/Runner.xcscheme'):
+        path = root / relative
+        path.write_text(path.read_text(encoding='utf-8').replace(current, name), encoding='utf-8')
+    print(f'macOS bundle: {name}.app')
+
+
 def build_flutter_dmg(version, features):
+    if companion_build():
+        name_macos_bundle('NeoDesk Companion')
     if not skip_cargo:
         # set minimum osx build target, now is 10.14, which is the same as the flutter xcode project
         system2(

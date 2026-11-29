@@ -286,6 +286,13 @@ require(".github/actions/sign-windows/action.yml", sign_action, "--name")
 flutter_build = read(".github/workflows/flutter-build.yml")
 require(".github/workflows/flutter-build.yml", flutter_build, "description: ${{ env.WINDOWS_SIGNING_DESCRIPTION }}")
 
+# A signed build signs the app before it is packed and uploaded; signing
+# after the upload left the release with the unsigned dmg.
+mac_upload = flutter_build.find("name: neodesk-unsigned-macos-${{ matrix.job.arch }}")
+mac_sign = flutter_build.find("name: Codesign the app")
+if mac_upload < 0 or mac_sign < 0 or mac_sign > mac_upload or "codesign" in flutter_build[mac_upload:flutter_build.find("build-rustdesk-linux:")]:
+    failures.append(".github/workflows/flutter-build.yml: the macOS app is signed after its artifact is uploaded")
+
 mac_xcconfig = read("flutter/macos/Runner/Configs/AppInfo.xcconfig")
 require("flutter/macos/Runner/Configs/AppInfo.xcconfig", mac_xcconfig, "PRODUCT_NAME = NeoDesk Desktop")
 # The bundle is "<app name>.app" in the project too (the target's settings win
@@ -432,15 +439,24 @@ for needle in ('Name="STARTMENUSHORTCUTS"', 'Name="DESKTOPSHORTCUTS"', 'Name="PR
     if shortcut_props.count(needle) < 4:
         failures.append(f"res/msi/Package/Fragments/ShortcutProperties.wxs: {needle} is not read from the old name's key")
 require("res/msi/Package/Package.wxs", read("res/msi/Package/Package.wxs"), "LEGACY_APP_WINDOWS_INSTALLER=&quot;#0&quot;")
-require("res/msi/Package/Components/RustDesk.wxs", msi_components, '<Custom Action="CarryInstallConfig" Before="RemoveExistingProducts"')
+require("res/msi/Package/Components/RustDesk.wxs", msi_components, '<Custom Action="CarryInstallConfig" After="RemoveExistingProducts"')
+# Windows refuses an MSI whose script has anything between InstallInitialize
+# and RemoveExistingProducts (error 2613, update fails with 1603).
+for match in re.finditer(r'<Custom Action="([^"]+)" Before="RemoveExistingProducts"', msi_components):
+    failures.append(f"res/msi/Package/Components/RustDesk.wxs: {match.group(1)} runs before RemoveExistingProducts (error 2613)")
 install_config = read("res/msi/CustomActions/InstallConfig.cpp")
 require("res/msi/CustomActions/InstallConfig.cpp", install_config, 'L"companion=Y\\n"')
 require("res/msi/CustomActions/CustomActions.def", read("res/msi/CustomActions/CustomActions.def"), "CarryInstallConfig")
+# The old name's service goes once the old product is removed: the old app
+# registers it again during that removal (seen on the Windows runner).
+require("res/msi/Package/Components/RustDesk.wxs", msi_components, 'Property="TryStopDeleteLegacyService" Value="$(var.LegacyProduct)"')
+require("res/msi/Package/Components/RustDesk.wxs", msi_components, '<Custom Action="TryStopDeleteLegacyService" After="CarryInstallConfig"')
 
 # Release workflows under the new names. Consoles of 3.6.0 dispatch
 # support-build.yml by name, so it stays, under the old artifact names.
 companion_release = read(".github/workflows/neodesk-companion-release.yml")
 for needle in ('- "companion-v*"', "NeoDesk-Companion-${version}-", "scripts/write_companion_manifest.py",
+               'cp "$dmg" "out/NeoDesk-Companion-${version}-macOS-$(label "$arch").dmg"',
                "title=NeoDesk Companion ${version}", "generic-support: true", "--product companion"):
     require(".github/workflows/neodesk-companion-release.yml", companion_release, needle)
 companion_tags = re.search(r"\n  push:\n    tags:\n((?:      - .*\n)+)", companion_release)
@@ -469,6 +485,20 @@ for relative in ("res/neodesk.desktop", "res/neodesk-link.desktop", "res/neodesk
                  "flutter/windows/runner/Runner.rc", "flutter/macos/Runner/Configs/AppInfo.xcconfig"):
     if "NeoDesk Client" in read(relative):
         failures.append(f"{relative}: still says NeoDesk Client")
+
+# Chocolatey's uninstall finds the app by its name in Apps & features.
+choco_spec = importlib.util.spec_from_file_location("neodesk_choco", ROOT / "packaging/chocolatey/make_package.py")
+choco = importlib.util.module_from_spec(choco_spec)
+sys.path.insert(0, str(ROOT / "packaging"))
+try:
+    choco_spec.loader.exec_module(choco)
+    for version, name in (("1.5.0", "NeoDesk Client"), ("1.6.0", "NeoDesk Desktop"), ("2.0.1", "NeoDesk Desktop")):
+        if choco.software_name(version) != name:
+            failures.append(f"packaging/chocolatey/make_package.py: {version} uninstalls '{choco.software_name(version)}', not '{name}'")
+except Exception as err:
+    failures.append(f"packaging/chocolatey/make_package.py: {type(err).__name__}: {err}")
+finally:
+    sys.path.pop(0)
 
 if failures:
     print("\n".join(failures), file=sys.stderr)

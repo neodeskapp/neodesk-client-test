@@ -19,35 +19,18 @@ Windows, the Windows Installer COM object. Check the result with
 """
 
 import argparse
-import base64
-import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-REPO_ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from release import DEFAULT_REPO, download, run, sha256, stable_release, verify_sums, write  # noqa: E402
+
 IDENTIFIER = "NeoDesk.NeoDesk"
 MANIFEST_VERSION = "1.28.0"
 ARCHES = {"x86_64": "x64", "aarch64": "arm64"}
-
-
-def run(*cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit(f"failed: {' '.join(cmd)}\n{r.stdout}{r.stderr}")
-    return r.stdout
-
-
-def sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def msi_properties(path):
@@ -78,58 +61,19 @@ def msi_properties(path):
     sys.exit("need msiinfo (apt install msitools) to read the MSI packages")
 
 
-def release_public_key():
-    text = open(os.path.join(REPO_ROOT, "scripts/collect_desktop_dist.sh"), encoding="utf-8").read()
-    return re.search(r'^RELEASE_PUBLIC_KEY="([A-Za-z0-9+/=]+)"', text, re.M).group(1)
-
-
-def verify_sums(d, names):
-    sums_path, sig_path = os.path.join(d, "SHA256SUMS"), os.path.join(d, "SHA256SUMS.sig")
-    der = bytes.fromhex("302a300506032b6570032100") + base64.b64decode(release_public_key())
-    pem = os.path.join(d, "release-key.pem")
-    with open(pem, "w") as f:
-        f.write("-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(der).decode() + "\n-----END PUBLIC KEY-----\n")
-    with open(os.path.join(d, "sig.bin"), "wb") as f:
-        f.write(base64.b64decode(open(sig_path).read().strip()))
-    r = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", pem, "-rawin",
-                        "-in", sums_path, "-sigfile", os.path.join(d, "sig.bin")],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit("SHA256SUMS.sig does not verify with the release key")
-    sums = {}
-    for line in open(sums_path, encoding="utf-8"):
-        digest, name = line.split(None, 1)
-        sums[name.strip().lstrip("*")] = digest
-    for n in names:
-        if sums.get(n) != sha256(os.path.join(d, n)):
-            sys.exit(f"{n} does not match SHA256SUMS")
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--tag", required=True)
-    p.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "neodeskapp/neodesk-client"))
+    p.add_argument("--repo", default=DEFAULT_REPO)
     p.add_argument("--out", required=True)
     p.add_argument("--download-dir", default="")
     p.add_argument("--allow-prerelease", action="store_true")
     args = p.parse_args()
 
-    info = json.loads(run("gh", "release", "view", args.tag, "-R", args.repo, "--json",
-                          "tagName,isPrerelease,isDraft,publishedAt"))
-    version = args.tag[len("desktop-v"):] if args.tag.startswith("desktop-v") else ""
-    if not re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", version) or info["isDraft"]:
-        sys.exit(f"{args.tag} is not a published desktop-v<version> release")
-    if (info["isPrerelease"] or "-" in version) and not args.allow_prerelease:
-        sys.exit(f"{args.tag} is a pre-release; winget gets stable releases only")
-
+    info, version = stable_release(args.tag, args.repo, args.allow_prerelease, "winget")
     d = args.download_dir or os.path.join(args.out, "download")
-    os.makedirs(d, exist_ok=True)
     msis = {arch: f"neodesk-{version}-windows-{arch}.msi" for arch in ARCHES}
-    cmd = ["gh", "release", "download", args.tag, "-R", args.repo, "-D", d, "--skip-existing",
-           "-p", "SHA256SUMS", "-p", "SHA256SUMS.sig"]
-    for n in msis.values():
-        cmd += ["-p", n]
-    run(*cmd)
+    download(args.tag, args.repo, d, msis.values())
     verify_sums(d, msis.values())
 
     base = f"https://github.com/{args.repo}/releases/download/{args.tag}"
@@ -152,7 +96,6 @@ def main():
             f"    UpgradeCode: '{props['UpgradeCode']}'\n")
 
     folder = os.path.join(args.out, "manifests", "n", *IDENTIFIER.split("."), version)
-    os.makedirs(folder, exist_ok=True)
     head = "# Written by packaging/winget/make_manifests.py in neodeskapp/neodesk-client\n"
     schema = "# yaml-language-server: $schema=https://aka.ms/winget-manifest.{}.%s.schema.json\n\n" % MANIFEST_VERSION
     common = f"PackageIdentifier: {IDENTIFIER}\nPackageVersion: {version}\n"
@@ -169,7 +112,7 @@ def main():
         + "Publisher: NeoDesk\n"
         + "PublisherUrl: https://neode.sk\n"
         + "PublisherSupportUrl: https://github.com/neodeskapp/neodesk-client/issues\n"
-        + "PrivacyUrl: https://neode.sk/docs/project/privacy/\n"
+        + "PrivacyUrl: https://docs.neode.sk/project/privacy/\n"
         + "Author: NeoDesk contributors\n"
         + "PackageName: NeoDesk Desktop\n"
         + "PackageUrl: https://neode.sk\n"
@@ -185,8 +128,7 @@ def main():
         + f"ManifestType: defaultLocale\nManifestVersion: {MANIFEST_VERSION}\n",
     }
     for name, text in files.items():
-        with open(os.path.join(folder, name), "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+        write(os.path.join(folder, name), text)
     print(folder)
 
 

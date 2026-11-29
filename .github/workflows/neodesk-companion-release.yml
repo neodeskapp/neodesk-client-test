@@ -3,7 +3,7 @@
 # A companion-v<version> tag builds the Companion for all six desktop targets
 # and publishes a GitHub Release "NeoDesk Companion <version>" with
 # NeoDesk-Companion-<version>-<x64|arm64>.<msi|exe|zip>,
-# NeoDesk-Companion-<version>-macOS-<x64|arm64>.tar.gz,
+# NeoDesk-Companion-<version>-macOS-<x64|arm64>.<dmg|tar.gz>,
 # NeoDesk-Companion-<version>-Linux-<x64|arm64>.tar.gz, manifest.json (sku
 # neodesk-companion), its signature manifest.sig and SHA256SUMS. The console
 # imports the newest such release. The Companion continues the Support
@@ -201,6 +201,15 @@ jobs:
             test -d "stage/macos-${arch}/NeoDesk Companion.app"
             ! find "stage/macos-${arch}" \( -iname custom.txt -o -name .custom-txt-here \) -print -quit | grep -q .
             tar -C stage -czf "out/NeoDesk-Companion-${version}-macOS-$(label "$arch").tar.gz" "macos-${arch}"
+            # The dmg the build made from the same bundle: the quick support
+            # link hands it out on macOS.
+            local dmg
+            dmg="$(find "$source" -maxdepth 1 -type f -name '*.dmg' -print -quit)"
+            test -n "$dmg"
+            7z l "$dmg" > "stage/dmg-${arch}.txt"
+            grep -q "NeoDesk Companion.app/Contents/MacOS/NeoDesk Companion" "stage/dmg-${arch}.txt"
+            ! grep -qiE 'custom\.txt|\.custom-txt-here' "stage/dmg-${arch}.txt"
+            cp "$dmg" "out/NeoDesk-Companion-${version}-macOS-$(label "$arch").dmg"
           }
 
           package_linux() {

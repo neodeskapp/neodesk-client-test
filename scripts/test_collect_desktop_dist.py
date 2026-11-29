@@ -350,6 +350,7 @@ COMPANION_PACKAGES = {
     "NeoDesk-Companion-0.0.13-x64.exe": ("windows", "x86_64", "exe"),
     "NeoDesk-Companion-0.0.13-arm64.zip": ("windows", "aarch64", "portable"),
     "NeoDesk-Companion-0.0.13-macOS-arm64.tar.gz": ("macos", "aarch64", "portable"),
+    "NeoDesk-Companion-0.0.13-macOS-x64.dmg": ("macos", "x86_64", "dmg"),
     "NeoDesk-Companion-0.0.13-Linux-x64.tar.gz": ("linux", "x86_64", "portable"),
 }
 # Names of the Support Agent's releases, which the table still reads.
@@ -383,6 +384,7 @@ def check_companion_table(tmp: Path) -> None:
     for name, want in {**COMPANION_PACKAGES, **SUPPORT_PACKAGES}.items():
         expect(classify_companion(name) == want, f"{name} is read as {classify_companion(name)}, not {want}")
     for name in ("NeoDesk-Companion-x64.msi", "NeoDesk-Companion-0.0.13-x86_64.msi", "NeoDesk-Desktop-0.0.13-x64.msi",
+                 "NeoDesk-Companion-0.0.13-Linux-x64.dmg.part",
                  "neodesk-companion-generic-windows-x86_64.msi", "manifest.json"):
         expect(classify_companion(name) is None, f"{name} is taken for a Companion package")
     for name, (platform, arch, kind) in COMPANION_PACKAGES.items():

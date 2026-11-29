@@ -242,6 +242,21 @@ jobs:
           ls -laR dist > dist-layout.txt
           head -n 200 dist-layout.txt
 
+      # The build checks each package as it makes it; this covers the portable
+      # archives too, which are cut from the debs here.
+      - name: Check the Linux packages load libraries from their own folders only
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/test_check_linux_runpath.py
+          shopt -s nullglob
+          packages=(dist/clean/neodesk-*-linux-*.deb dist/clean/neodesk-*-linux-*-portable.tar.gz)
+          if [ "${#packages[@]}" -eq 0 ]; then
+            echo "No Linux packages in this run"
+            exit 0
+          fi
+          python3 scripts/check_linux_runpath.py "${packages[@]}"
+
       - name: Pack generator templates (clean binaries only)
         shell: bash
         env:

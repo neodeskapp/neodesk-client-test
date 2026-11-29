@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>sk.neode.neodesk</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <name>NeoDesk Desktop</name>
+  <summary>Remote desktop for your own server</summary>
+  <developer id="sk.neode">
+    <name translate="no">NeoDesk</name>
+  </developer>
+  <description>
+    <p>
+      NeoDesk is the desktop client for NeoDesk, the remote desktop server you run yourself.
+      It connects only through your own server: until an invite, a pairing code or its settings
+      give it a server, it connects to no server at all.
+    </p>
+    <ul>
+      <li>Join your server with an invite code or a pairing code from the NeoDesk console</li>
+      <li>Connect to another computer by its ID, or from your recent computers, favourites, the local network or your address book</li>
+      <li>Control the other computer with keyboard and mouse, transfer files, chat, and open a terminal or a TCP tunnel to it</li>
+      <li>Let your support team connect to this computer with its ID and a one-time password</li>
+      <li>Sign in with your account on the server to get your address book and the contacts your organization shares</li>
+    </ul>
+    <p>
+      You need a NeoDesk server to use it. NeoDesk is a fork of RustDesk and is not affiliated with the RustDesk project.
+    </p>
+  </description>
+  <launchable type="desktop-id">sk.neode.neodesk.desktop</launchable>
+  <url type="homepage">https://neode.sk</url>
+  <url type="help">https://docs.neode.sk</url>
+  <url type="bugtracker">https://github.com/neodeskapp/neodesk-client/issues</url>
+  <url type="vcs-browser">https://github.com/neodeskapp/neodesk-client</url>
+  <url type="contact">https://github.com/neodeskapp/neodesk/discussions</url>
+  <categories>
+    <category>Network</category>
+    <category>RemoteAccess</category>
+  </categories>
+  <keywords>
+    <keyword>remote desktop</keyword>
+    <keyword>remote control</keyword>
+    <keyword>remote support</keyword>
+    <keyword>screen sharing</keyword>
+  </keywords>
+  <branding>
+    <color type="primary" scheme_preference="light">#e4e7e7</color>
+    <color type="primary" scheme_preference="dark">#141616</color>
+  </branding>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Setting up NeoDesk with an invite from your IT support</caption>
+      <image>https://img.rath.li/neodeskapp/neodesk-client/flathub/setup-light-bb5b8336.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>General settings</caption>
+      <image>https://img.rath.li/neodeskapp/neodesk-client/flathub/settings-light-27177a0b.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>General settings in the dark appearance</caption>
+      <image>https://img.rath.li/neodeskapp/neodesk-client/flathub/settings-dark-9e41b1fe.png</image>
+    </screenshot>
+  </screenshots>
+  <requires>
+    <display_length compare="ge">768</display_length>
+    <internet>always</internet>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+    <content_attribute id="social-audio">intense</content_attribute>
+  </content_rating>
+  <releases>
+    <release version="1.5.0" date="2026-11-29" type="stable">
+      <url type="details">https://github.com/neodeskapp/neodesk-client/releases/tag/desktop-v1.5.0</url>
+      <description>
+        <p>The first stable release of the NeoDesk client.</p>
+        <ul>
+          <li>Joins your server with an invite from the console and never falls back to a public server</li>
+          <li>The person at the computer can chat with your support team</li>
+        </ul>
+      </description>
+    </release>
+  </releases>
+</component>

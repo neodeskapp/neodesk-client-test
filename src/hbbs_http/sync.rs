@@ -125,7 +125,7 @@ async fn start_hbbs_sync_async() {
                     crate::hbbs_http::neodesk::sync_client_branding().await;
                     crate::hbbs_http::neodesk::sync_device_enrollment().await;
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    crate::hbbs_http::neodesk::sync_companion_policy().await;
+                    crate::hbbs_http::neodesk::sync_device_policy().await;
                     continue;
                 }
                 if config::option2bool("stop-service", &Config::get_option("stop-service")) {
@@ -432,7 +432,7 @@ async fn start_hbbs_sync_async() {
                 crate::hbbs_http::neodesk::sync_client_branding().await;
                 crate::hbbs_http::neodesk::sync_device_enrollment().await;
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                crate::hbbs_http::neodesk::sync_companion_policy().await;
+                crate::hbbs_http::neodesk::sync_device_policy().await;
             }
         }
     }
@@ -575,7 +575,7 @@ fn strategy_option_locked(key: &str) -> bool {
     if matches!(key, "conn-type" | "remote-connection-mode") {
         return true;
     }
-    // Incoming-only Companion: never accept server/network flips that would leave incoming-only fleet.
+    // Support Agent: never accept server/network flips that would leave incoming-only fleet.
     if config::is_incoming_only() {
         matches!(
             key,

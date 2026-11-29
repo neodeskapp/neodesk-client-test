@@ -28,7 +28,7 @@
         "bsdtar -Oxf neodesk.deb data.tar.xz | bsdtar -xf -",
         "cp -r usr/* /app/",
         "mkdir -p /app/bin /app/share/metainfo && ln -s /app/share/neodesk/neodesk /app/bin/neodesk",
-        "install -Dm644 com.rustdesk.RustDesk.metainfo.xml /app/share/metainfo/sk.neode.neodesk.metainfo.xml"
+        "install -Dm644 sk.neode.neodesk.metainfo.xml /app/share/metainfo/sk.neode.neodesk.metainfo.xml"
       ],
       "sources": [
         {
@@ -37,7 +37,7 @@
         },
         {
           "type": "file",
-          "path": "com.rustdesk.RustDesk.metainfo.xml"
+          "path": "../packaging/flatpak/sk.neode.neodesk.metainfo.xml"
         }
       ]
     }

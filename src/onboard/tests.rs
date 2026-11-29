@@ -911,7 +911,11 @@ fn the_caller_check_takes_only_a_small_picture_from_the_server() {
 fn the_caller_check_asks_the_console_with_the_session_token() {
     let (me, relay) = ("123456789", "6f1c2a9e-relay");
     let good = FakeConsole::start(move |request| {
-        if request.path == caller::PATH && request.bearer() == Some("tok") && request.body["session"] == relay {
+        if request.path == caller::PATH
+            && request.bearer() == Some("tok")
+            && request.body["session"] == relay
+            && request.body["secret"] == "s3cr3t"
+        {
             (200, vouched(me, relay, "Olga Operator"))
         } else {
             (409, json!({"success": false, "error": "not_vouched", "reason": "session_not_open"}))
@@ -923,26 +927,31 @@ fn the_caller_check_asks_the_console_with_the_session_token() {
     };
     let wait = Duration::from_secs(5);
     assert_eq!(
-        block_on(caller::ask(&channel(&good, "tok"), me, relay, wait)).map(|h| h.name).as_deref(),
+        block_on(caller::ask(&channel(&good, "tok"), me, relay, "s3cr3t", wait)).map(|h| h.name).as_deref(),
         Some("Olga Operator")
     );
     let sent = good.requests_to(caller::PATH);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].method, "POST");
-    assert_eq!(sent[0].body, json!({"session": relay}));
+    assert_eq!(sent[0].body, json!({"session": relay, "secret": "s3cr3t"}));
     // Another token or another relay session: not vouched
-    assert_eq!(block_on(caller::ask(&channel(&good, "other"), me, relay, wait)), None);
-    assert_eq!(block_on(caller::ask(&channel(&good, "tok"), me, "forged", wait)), None);
+    assert_eq!(block_on(caller::ask(&channel(&good, "other"), me, relay, "s3cr3t", wait)), None);
+    assert_eq!(block_on(caller::ask(&channel(&good, "tok"), me, "forged", "s3cr3t", wait)), None);
+    assert_eq!(block_on(caller::ask(&channel(&good, "tok"), me, relay, "guessed", wait)), None);
+    // No secret: the console is not asked at all
+    let asked = good.requests_to(caller::PATH).len();
+    assert_eq!(block_on(caller::ask(&channel(&good, "tok"), me, relay, "", wait)), None);
+    assert_eq!(good.requests_to(caller::PATH).len(), asked);
 
     let old = FakeConsole::start(|_| (404, Value::Null));
-    assert_eq!(block_on(caller::ask(&channel(&old, "tok"), me, relay, wait)), None);
+    assert_eq!(block_on(caller::ask(&channel(&old, "tok"), me, relay, "s3cr3t", wait)), None);
 
     let slow = FakeConsole::start(move |_| {
         std::thread::sleep(Duration::from_millis(1500));
         (200, vouched(me, relay, "Olga Operator"))
     });
     let start = Instant::now();
-    assert_eq!(block_on(caller::ask(&channel(&slow, "tok"), me, relay, Duration::from_millis(300))), None);
+    assert_eq!(block_on(caller::ask(&channel(&slow, "tok"), me, relay, "s3cr3t", Duration::from_millis(300))), None);
     assert!(start.elapsed() < Duration::from_millis(1200), "{:?}", start.elapsed());
 }
 
@@ -965,7 +974,8 @@ fn the_caller_check_never_asks_a_console_on_plain_http() {
         token: "tok".to_owned(),
     }));
     caller::open(plain);
-    assert_eq!(block_on(caller::vouched_caller(me, relay)), None);
+    let check = caller::CallerCheck { session: relay.to_owned(), secret: "s3cr3t".to_owned() };
+    assert_eq!(block_on(caller::vouched_caller(me, &check)), None);
     caller::close();
     assert!(console.requests_to(caller::PATH).is_empty());
 }
@@ -1756,12 +1766,13 @@ fn the_start_mode_follows_the_file_name_and_the_config() {
             });
             assert_eq!(mode, by_config(config), "{exe} on another system with {config}");
         }
-        // A support link as the argument: the app's link and the console's
-        for link in [
-            "neodesk://support/desk.example.com/ABCDEF23",
-            "https://desk.example.com/s/ABCDEF23",
+        // A support link: the app's link as the only argument, the
+        // console's after --join
+        for args in [
+            vec!["neodesk://support/desk.example.com/ABCDEF23".to_owned()],
+            vec!["--join".to_owned(), "https://desk.example.com/s/ABCDEF23".to_owned()],
         ] {
-            let args = [link.to_owned()];
+            let link = args.join(" ");
             let (mode, _, _) = start_mode(&StartFacts {
                 exe: Some("neodesk"),
                 packed: None,
@@ -1895,4 +1906,319 @@ fn the_offer_installs_the_companion_with_the_sessions_admission() {
     .unwrap();
     super::AppHost.redeemed(&console, &redeemed);
     assert!(super::OFFER.lock().unwrap().is_none());
+}
+
+// ------------------------------------------------ unattended access (A279)
+
+use super::{
+    companion_policy::AccessPolicy,
+    unattended::{self, Login, OrgPolicy, Policy},
+};
+
+const UA_ME: &str = "123456789";
+const UA_RELAY: &str = "6f1c2a9e-relay";
+const UA_SECRET: &str = "q3Jx_9vT-2mYc8LwPz0aRk5NdE7uFhGsVbI4oA1eWnU";
+/// Monday 2026-11-16 09:00 UTC, 10:00 in Berlin.
+const UA_MONDAY_MORNING: i64 = 1_794_819_600;
+
+fn ua_login() -> Login<'static> {
+    Login {
+        companion: true,
+        support_session: false,
+        relay_session: Some(UA_RELAY),
+        secret: UA_SECRET,
+        https: true,
+        device_id: UA_ME,
+    }
+}
+
+fn ua_vouched(device_id: &str, session: &str) -> http::Answer {
+    caller_answer(
+        200,
+        json!({"success": true, "vouched": true, "device_id": device_id, "session": session,
+               "helper": "Olga Operator", "helper_username": "olga", "via": "desktop"}),
+    )
+}
+
+fn ua_policy(mode: &str, access: AccessPolicy) -> Policy {
+    Policy {
+        org: Some(OrgPolicy { mode: Some(mode.to_owned()), ..Default::default() }),
+        access: Some(Some(access)),
+    }
+}
+
+fn ua_office() -> AccessPolicy {
+    AccessPolicy {
+        unattended_enabled: true,
+        schedule_enabled: true,
+        schedule_days: ["mon", "tue", "wed", "thu", "fri"].map(String::from).to_vec(),
+        schedule_start: "08:00".into(),
+        schedule_end: "18:00".into(),
+        schedule_timezone: "Europe/Berlin".into(),
+        ..Default::default()
+    }
+}
+
+/// The decision for one case, as the connection gets it.
+fn ua_decide(login: &Login, answer: Option<&http::Answer>, policy: &Policy, now: i64) -> Result<String, &'static str> {
+    unattended::unattended_may_let_in(login, answer, policy, now).map(|u| u.helper.name)
+}
+
+/// A vouched caller under the device's rule gets in without Allow, with
+/// the server's name for the helper and how it vouched.
+#[test]
+fn unattended_access_lets_in_a_vouched_caller_the_rule_allows() {
+    let policy = ua_policy("attended", ua_office());
+    let answer = ua_vouched(UA_ME, UA_RELAY);
+    let caller = unattended::unattended_may_let_in(&ua_login(), Some(&answer), &policy, UA_MONDAY_MORNING).unwrap();
+    assert_eq!(caller.helper.name, "Olga Operator");
+    assert_eq!(caller.username, "olga");
+    assert_eq!(caller.via, "desktop");
+}
+
+/// Every caller the server does not vouch for, for this device and this
+/// relay session, keeps the Allow prompt.
+#[test]
+fn unattended_access_needs_the_servers_proof_for_this_connection() {
+    let policy = ua_policy("unattended", AccessPolicy::default());
+    let now = UA_MONDAY_MORNING;
+    let refused = |reason: &str| {
+        caller_answer(409, json!({"success": false, "error": "not_vouched", "reason": reason}))
+    };
+    for (why, answer, want) in [
+        ("no answer", None, "no_answer"),
+        ("another device", Some(ua_vouched("987654321", UA_RELAY)), "not_for_this_connection"),
+        ("another relay session", Some(ua_vouched(UA_ME, "other-relay")), "not_for_this_connection"),
+        ("too late", Some(refused("too_late")), "too_late"),
+        ("already used", Some(refused("already_used")), "already_used"),
+        ("the server's rule", Some(refused("outside_schedule")), "outside_schedule"),
+        ("an old server", Some(caller_answer(404, Value::Null)), "no_vouch"),
+        ("a 401 for a banned device", Some(caller_answer(401, json!({"error": "unauthorized"}))), "no_vouch"),
+        (
+            "vouched as text",
+            Some(caller_answer(200, json!({"success": true, "vouched": "true", "device_id": UA_ME,
+                "session": UA_RELAY, "helper": "Olga Operator", "helper_username": "olga"}))),
+            "not_for_this_connection",
+        ),
+    ] {
+        assert_eq!(ua_decide(&ua_login(), answer.as_ref(), &policy, now), Err(want), "{why}");
+    }
+    assert!(ua_decide(&ua_login(), Some(&ua_vouched(UA_ME, UA_RELAY)), &policy, now).is_ok());
+}
+
+/// A vouched caller still needs the device's own rule: ask_always, the
+/// schedule, the allowed operators and a policy it has not read yet each
+/// keep the Allow prompt.
+#[test]
+fn unattended_access_needs_the_devices_own_rule_too() {
+    let answer = ua_vouched(UA_ME, UA_RELAY);
+    let decide = |policy: &Policy, now| ua_decide(&ua_login(), Some(&answer), policy, now);
+    assert_eq!(decide(&ua_policy("ask_always", ua_office()), UA_MONDAY_MORNING), Err("ask_always"));
+    assert_eq!(
+        decide(&ua_policy("attended", AccessPolicy::default()), UA_MONDAY_MORNING),
+        Err("not_enabled")
+    );
+    // Saturday, and Monday 18:30 in Berlin
+    assert_eq!(
+        decide(&ua_policy("attended", ua_office()), UA_MONDAY_MORNING + 5 * 86_400),
+        Err("outside_schedule")
+    );
+    assert_eq!(
+        decide(&ua_policy("unattended", ua_office()), UA_MONDAY_MORNING + 8 * 3600 + 1800),
+        Err("outside_schedule")
+    );
+    let mut device_list = ua_office();
+    device_list.allowed_operators = vec!["anna".into()];
+    assert_eq!(decide(&ua_policy("attended", device_list), UA_MONDAY_MORNING), Err("operator_not_allowed"));
+    let mut org_list = ua_policy("unattended", AccessPolicy::default());
+    org_list.org.as_mut().unwrap().operators = vec!["anna".into()];
+    assert_eq!(decide(&org_list, UA_MONDAY_MORNING), Err("operator_not_allowed"));
+    org_list.org.as_mut().unwrap().operators = vec!["OLGA".into()];
+    assert_eq!(decide(&org_list, UA_MONDAY_MORNING), Err("operator_not_allowed"), "no case folding");
+    org_list.org.as_mut().unwrap().operators = vec![" olga ".into()];
+    assert!(decide(&org_list, UA_MONDAY_MORNING).is_ok());
+    // A policy of the wrong shape lets nobody in
+    let mut bad_org = ua_policy("unattended", AccessPolicy::default());
+    bad_org.org.as_mut().unwrap().malformed = true;
+    assert_eq!(decide(&bad_org, UA_MONDAY_MORNING), Err("malformed_policy"));
+    let bad_access = ua_policy("unattended", AccessPolicy { malformed: true, ..Default::default() });
+    assert_eq!(decide(&bad_access, UA_MONDAY_MORNING), Err("malformed_policy"));
+    // Nothing read yet from the server: no unattended access
+    let unread = Policy { org: None, ..ua_policy("unattended", AccessPolicy::default()) };
+    assert_eq!(decide(&unread, UA_MONDAY_MORNING), Err("no_policy"));
+    let no_heartbeat = Policy { access: None, ..ua_policy("unattended", AccessPolicy::default()) };
+    assert_eq!(decide(&no_heartbeat, UA_MONDAY_MORNING), Err("no_access_policy"));
+}
+
+/// Only the Companion outside a Get help session asks, for a relayed login
+/// without a password, over HTTPS; anywhere else even a good proof lets
+/// nobody in without Allow.
+#[test]
+fn unattended_access_is_only_for_the_companion_on_https() {
+    let policy = ua_policy("unattended", AccessPolicy::default());
+    let answer = ua_vouched(UA_ME, UA_RELAY);
+    assert!(unattended::may_ask(&ua_login()));
+    for (why, login) in [
+        ("plain HTTP", Login { https: false, ..ua_login() }),
+        ("not a Companion", Login { companion: false, ..ua_login() }),
+        ("a Get help session", Login { support_session: true, ..ua_login() }),
+        ("a direct connection", Login { relay_session: None, ..ua_login() }),
+        ("an empty relay session", Login { relay_session: Some(""), ..ua_login() }),
+        ("no caller secret", Login { secret: "", ..ua_login() }),
+        ("no device ID", Login { device_id: "", ..ua_login() }),
+    ] {
+        assert!(!unattended::may_ask(&login), "{why}");
+        assert_eq!(ua_decide(&login, Some(&answer), &policy, UA_MONDAY_MORNING), Err("not_asked"), "{why}");
+    }
+}
+
+/// The check goes to the API address with the device token and the device
+/// ID, and gives up after the wait.
+#[test]
+fn unattended_access_asks_with_the_device_token() {
+    let console = FakeConsole::start(move |request| {
+        if request.path == unattended::PATH
+            && request.bearer() == Some("device-tok")
+            && request.headers.get("x-device-id").map(String::as_str) == Some(UA_ME)
+            && request.body == json!({"session": UA_RELAY, "secret": UA_SECRET})
+        {
+            (200, json!({"success": true, "vouched": true, "device_id": UA_ME, "session": UA_RELAY,
+                         "helper": "Olga Operator", "helper_username": "olga", "via": "console"}))
+        } else {
+            (409, json!({"success": false, "error": "not_vouched", "reason": "session_not_open"}))
+        }
+    });
+    let wait = Duration::from_secs(5);
+    let answer = block_on(unattended::ask(&console.console(), "device-tok", UA_ME, UA_RELAY, UA_SECRET, wait)).unwrap();
+    assert_eq!(answer.status, 200);
+    let sent = console.requests_to(unattended::PATH);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, "POST");
+    let other = block_on(unattended::ask(&console.console(), "other-tok", UA_ME, UA_RELAY, UA_SECRET, wait)).unwrap();
+    assert_eq!(other.status, 409);
+    let guessed = block_on(unattended::ask(&console.console(), "device-tok", UA_ME, UA_RELAY, "guessed", wait)).unwrap();
+    assert_eq!(guessed.status, 409);
+
+    let slow = FakeConsole::start(|_| {
+        std::thread::sleep(Duration::from_millis(1500));
+        (200, Value::Null)
+    });
+    let start = Instant::now();
+    assert!(block_on(unattended::ask(&slow.console(), "device-tok", UA_ME, UA_RELAY, UA_SECRET, Duration::from_millis(300))).is_none());
+    assert!(start.elapsed() < Duration::from_millis(1200), "{:?}", start.elapsed());
+}
+
+/// The shared test vectors of the rule
+/// (neodesk-server/policy/unattended/testdata/rule-vectors.json, copied
+/// unchanged): the Companion decides each case as the server does.
+#[test]
+fn unattended_rule_matches_the_shared_vectors() {
+    let text = include_str!("testdata/unattended-rule-vectors.json");
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    let vectors = parsed
+        .as_array()
+        .or_else(|| parsed.get("vectors").and_then(Value::as_array))
+        .expect("a list of vectors");
+    assert!(vectors.len() >= 40, "{} vectors", vectors.len());
+    let mut failed = Vec::new();
+    for v in vectors {
+        let name = v["name"].as_str().unwrap_or("?");
+        let now = chrono::DateTime::parse_from_rfc3339(v["now"].as_str().unwrap())
+            .unwrap_or_else(|err| panic!("{name}: {err}"))
+            .timestamp();
+        let access = match &v["access"] {
+            Value::Null => None,
+            access => Some(unattended::access_policy_of(access)),
+        };
+        let Some(org) = unattended::names_of(v.get("org_operators")) else {
+            failed.push(format!("{name}: org_operators is not a list"));
+            continue;
+        };
+        let got = super::companion_policy::unattended_rule(
+            v["mode"].as_str(),
+            &org,
+            access.as_ref(),
+            v["caller"].as_str().unwrap_or(""),
+            now,
+            &unattended::offset_of,
+        );
+        let got = match got {
+            Ok(()) => "allow",
+            Err(refusal) => refusal.reason(),
+        };
+        if got != v["want"].as_str().unwrap_or("") {
+            failed.push(format!("{name}: got {got}, want {}", v["want"]));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Which login the connection asks the server about (both the unattended
+/// path and quick support's): only one without a password, through the
+/// relay, with the caller secret signal gave the real caller. The relay
+/// UUID alone travels in plain text, so a login without the secret, or
+/// with a password, or a direct one, is never asked about, and the person
+/// decides as before. This is the decision connection.rs takes.
+#[test]
+fn only_a_relayed_login_with_the_caller_secret_and_no_password_is_asked_about() {
+    use hbb_common::message_proto::LoginRequest;
+    let login = |password: &[u8], secret: &str| LoginRequest {
+        password: password.to_vec().into(),
+        nd_caller_secret: secret.to_owned(),
+        ..Default::default()
+    };
+    let check = |lr: &LoginRequest, relay: Option<&str>, terminal: bool| {
+        super::caller_check_of(true, &lr.password, &lr.nd_caller_secret, relay, terminal)
+    };
+    assert_eq!(
+        check(&login(b"", UA_SECRET), Some(UA_RELAY), false),
+        Some(super::CallerCheck { session: UA_RELAY.to_owned(), secret: UA_SECRET.to_owned() })
+    );
+    assert_eq!(check(&login(b"", &format!(" {UA_SECRET} ")), Some(UA_RELAY), false).unwrap().secret, UA_SECRET);
+    // A connection without encryption: its login could have been read on the way
+    let lr = login(b"", UA_SECRET);
+    assert_eq!(super::caller_check_of(false, &lr.password, &lr.nd_caller_secret, Some(UA_RELAY), false), None);
+    for (why, lr, relay, terminal) in [
+        ("a password", login(b"hashed-password", UA_SECRET), Some(UA_RELAY), false),
+        ("no secret", login(b"", ""), Some(UA_RELAY), false),
+        ("a blank secret", login(b"", "   "), Some(UA_RELAY), false),
+        ("a secret that isn't base64url", login(b"", "a b\"c"), Some(UA_RELAY), false),
+        ("a secret too long", login(b"", &"A".repeat(300)), Some(UA_RELAY), false),
+        ("a direct connection", login(b"", UA_SECRET), None, false),
+        ("an empty relay session", login(b"", UA_SECRET), Some(" "), false),
+        ("a terminal's OS login", login(b"", UA_SECRET), Some(UA_RELAY), true),
+    ] {
+        assert_eq!(check(&lr, relay, terminal), None, "{why}");
+    }
+}
+
+/// The UI loads the signed client config again once a quick support process
+/// runs. The Companion's package names itself NeoDesk Companion there; a
+/// quick support process started from it keeps the name of quick support's
+/// config folder, so it never stores its options into the config of a
+/// Companion installed on the same computer (B's macOS runs, 03:50).
+#[test]
+fn quick_support_keeps_its_own_config_folder_when_the_config_loads_again() {
+    use std::sync::{OnceLock, RwLock};
+    let app_name = RwLock::new("NeoDesk Quick Support".to_owned());
+    let full = OnceLock::new();
+    super::take_config_app_name_in("NeoDesk Companion", true, &app_name, &full);
+    assert_eq!(*app_name.read().unwrap(), "NeoDesk Quick Support");
+    assert_eq!(full.get().map(String::as_str), Some("NeoDesk Companion"));
+    // The name from before quick support stays the app's own
+    super::take_config_app_name_in("Other", true, &app_name, &full);
+    assert_eq!(full.get().map(String::as_str), Some("NeoDesk Companion"));
+    // Outside quick support the config names the app
+    let app_name = RwLock::new("NeoDesk Desktop".to_owned());
+    super::take_config_app_name_in("NeoDesk Companion", false, &app_name, &OnceLock::new());
+    assert_eq!(*app_name.read().unwrap(), "NeoDesk Companion");
+    // A config's hard settings don't make quick support installable
+    let mut hard: HashMap<String, String> = [
+        ("conn-type".to_owned(), "both".to_owned()),
+        ("disable-installation".to_owned(), "N".to_owned()),
+    ]
+    .into();
+    super::keep_quick_support_settings(&mut hard);
+    assert_eq!(hard["conn-type"], "incoming");
+    assert_eq!(hard["disable-installation"], "Y");
 }

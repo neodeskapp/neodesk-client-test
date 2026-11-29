@@ -12,10 +12,11 @@
 //   change, which the app checks before it takes the file.
 // - RemoveInstallConfig (deferred, as the system, on removal) deletes the
 //   file and what the app keeps next to it.
-// - CarryInstallConfig (deferred, as the system, before the old product is
-//   removed) moves the file from the folder of an install under the app's
-//   old name (NeoDesk Support Agent) into the new folder, so an update that
-//   gets no properties keeps the computer's server.
+// - CarryInstallConfig (deferred, as the system, right after the old
+//   product is removed) moves the file from the folder of an install under
+//   the app's old name (NeoDesk Support Agent) into the new folder, so an
+//   update that gets no properties keeps the computer's server, and removes
+//   the old folder when nothing else is left in it.
 #include "pch.h"
 
 #include <string>
@@ -202,6 +203,10 @@ UINT __stdcall CarryInstallConfig(__in MSIHANDLE hInstall)
         }
         DeleteFileW(source.c_str());
         WcaLog(LOGMSG_STANDARD, "Moved the install-time file from '%ls' to '%ls'.", from.c_str(), to.c_str());
+        // The old product's removal took its own files; an empty folder goes.
+        if (RemoveDirectoryW(from.c_str())) {
+            WcaLog(LOGMSG_STANDARD, "Removed the old folder '%ls'.", from.c_str());
+        }
     }
 
 LExit:

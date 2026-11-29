@@ -108,6 +108,11 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
         i += 1;
     }
+    // The renamed app's first start retires the bundle of its old name
+    #[cfg(target_os = "macos")]
+    if args.is_empty() && !crate::onboard::is_quick_support() {
+        std::thread::spawn(crate::platform::macos::retire_renamed_bundles);
+    }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
         #[cfg(target_os = "linux")]

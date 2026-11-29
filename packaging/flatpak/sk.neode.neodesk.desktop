@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=NeoDesk Desktop
+GenericName=Remote Desktop
+Comment=Remote desktop for the computers your own NeoDesk server manages
+Exec=neodesk %u
+Icon=sk.neode.neodesk
+Terminal=false
+Type=Application
+StartupNotify=true
+StartupWMClass=neodesk
+Categories=Network;RemoteAccess;
+Keywords=remote desktop;remote control;remote support;screen sharing;vnc;rdp;neodesk;
+MimeType=x-scheme-handler/neodesk;

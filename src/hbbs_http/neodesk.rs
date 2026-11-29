@@ -26,8 +26,7 @@ pub const CLIENT_PRODUCT: &str = config::NEODESK_CLIENT_PRODUCT;
 
 /// Generator SKU: full desktop client (outbound + inbound).
 pub const PRODUCT_SKU_DESKTOP: &str = "neodesk-desktop";
-/// Generator SKU of the Companion (hard `conn-type: incoming`). The app keeps
-/// sending the name from before the rename; the server reads both.
+/// Generator SKU: Support Agent (hard `conn-type: incoming`).
 pub const PRODUCT_SKU_SUPPORT: &str = "neodesk-support";
 
 pub const CONN_MODE_NORMAL: &str = "normal";
@@ -46,7 +45,7 @@ const TELEMETRY_KEY_POLL_INTERVAL: Duration = Duration::from_secs(3600);
 const OPTION_ENROLLMENT_STATUS: &str = "neodesk-enrollment-status";
 const OPTION_ENROLLMENT_LAST_ATTEMPT: &str = "neodesk-enrollment-last-attempt";
 
-/// Applied SKU from bake-in (`conn-type: incoming` → the Companion).
+/// Applied SKU from bake-in (`conn-type: incoming` → Support Agent).
 #[inline]
 pub fn product_sku() -> &'static str {
     if config::is_permanent_incoming_only() {
@@ -387,6 +386,57 @@ pub(crate) fn note_register_pk_answer(
     store_standing(enrollment::Standing::after_register_pk(&stored, answer));
 }
 
+/// The log line of a rejected enrollment answer, with the server's error
+/// code and message (for example `id_taken`, A280); None for any other
+/// answer.
+pub(crate) fn rejection_log_line(answer: &Value) -> Option<String> {
+    if enrollment::answer_status(answer) != "rejected" {
+        return None;
+    }
+    let text = |key: &str| answer.get(key).and_then(Value::as_str).unwrap_or("").trim();
+    Some(format!(
+        "NeoDesk enrollment rejected: error={}, message={}",
+        if text("error").is_empty() { "none" } else { text("error") },
+        text("message")
+    ))
+}
+
+/// The log line of an enrollment answer that is not JSON (a proxy's page,
+/// a plain `403 public_key does not match ...`): the status and the body,
+/// trimmed to 200 characters. None for a JSON answer, which the rest reads.
+pub(crate) fn plain_answer_log_line(status: u16, body: &str) -> Option<String> {
+    if serde_json::from_str::<Value>(body).map_or(false, |v| v.is_object()) {
+        return None;
+    }
+    let body: String = body.trim().chars().take(200).collect();
+    Some(format!("NeoDesk enrollment answer HTTP {status}: {body}"))
+}
+
+/// Logs an enrollment answer that is not JSON, once for each status and
+/// body.
+fn log_plain_answer(status: u16, body: &str) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    if let Some(line) = plain_answer_log_line(status, body) {
+        let mut last = LAST.lock().unwrap();
+        if *last != line {
+            log::warn!("{line}");
+            *last = line;
+        }
+    }
+}
+
+/// Logs a rejected enrollment once for each error and message.
+fn log_rejection(answer: &Value) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    if let Some(line) = rejection_log_line(answer) {
+        let mut last = LAST.lock().unwrap();
+        if *last != line {
+            log::warn!("{line}");
+            *last = line;
+        }
+    }
+}
+
 /// The server's message of a rejected enrollment answer.
 fn note_rejection(answer: &Value) {
     if enrollment::answer_status(answer) == "rejected" {
@@ -398,7 +448,7 @@ fn note_rejection(answer: &Value) {
 /// POST `{api}/api/devices/register` for NeoDesk desktop / Support (incoming-only).
 ///
 /// Uses `device_type: neodesk-desktop` so the server does **not** apply the
-/// legacy CDAP Companion proof path. Managed mode → pending queue; open → approved.
+/// legacy CDAP Support Agent proof path. Managed mode → pending queue; open → approved.
 /// Requests carry the device key proof and, when one is stored for this device
 /// and server, the device token (see [`enrollment`]). Once the device is
 /// approved and holds a token, only a status check runs every 10 minutes, so a
@@ -488,6 +538,7 @@ pub async fn sync_device_enrollment() {
     };
     let status_code = resp.status();
     let text = resp.text().await.unwrap_or_default();
+    log_plain_answer(status_code.as_u16(), &text);
     if !(status_code.is_success() || matches!(status_code.as_u16(), 403 | 409)) {
         log::debug!("enrollment register HTTP {status_code}");
         return;
@@ -499,8 +550,12 @@ pub async fn sync_device_enrollment() {
     // computer or refused them, so they leave the install-time file
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if !install_fields.is_empty() {
-        crate::onboard::companion::enrollment_answered(&enroll_status);
+        crate::onboard::companion::enrollment_answered(
+            &enroll_status,
+            value.get("error").and_then(Value::as_str).unwrap_or(""),
+        );
     }
+    log_rejection(&value);
     record_enrollment_answer(
         &enroll_status,
         enrollment::answer_token(&value),
@@ -529,21 +584,30 @@ lazy_static::lazy_static! {
 /// How often the Companion reads its policy.
 const POLICY_POLL_INTERVAL: Duration = Duration::from_secs(300);
 
-/// GET `{api}/api/nd/device-policy` with the device token, for the
-/// Companion, which applies it (onboard/companion.rs). Runs in the sync
-/// loop of the process that keeps the token, every five minutes.
+/// GET `{api}/api/nd/device-policy` with the device token, every five
+/// minutes, in the sync loop of the process that keeps the token: the
+/// Companion applies it (onboard/companion.rs apply_policy), the full desktop
+/// client its session approval only (apply_full_client_policy), and only
+/// from an HTTPS server.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub async fn sync_companion_policy() {
-    if !crate::onboard::is_companion() || crate::onboard::is_quick_support() {
+pub async fn sync_device_policy() {
+    if crate::onboard::is_quick_support() {
         return;
     }
+    let companion = crate::onboard::is_companion();
     let base = api_base();
     let device_id = Config::get_id();
-    if base.is_empty() || device_id.is_empty() {
+    let stored = enrollment::StoredToken::load();
+    let token = (!base.is_empty() && !device_id.is_empty())
+        .then(|| stored.usable_for(&device_id, &base))
+        .flatten();
+    if !policy_reader(companion, &base, token.is_some()) {
+        if !companion {
+            crate::onboard::companion::forget_full_client_policy();
+        }
         return;
     }
-    let stored = enrollment::StoredToken::load();
-    let Some(token) = stored.usable_for(&device_id, &base) else {
+    let Some(token) = token else {
         return;
     };
     {
@@ -571,9 +635,16 @@ pub async fn sync_companion_policy() {
         return;
     }
     match resp.json::<Value>().await {
-        Ok(answer) => crate::onboard::companion::apply_policy(&answer),
+        Ok(answer) if companion => crate::onboard::companion::apply_policy(&answer),
+        Ok(answer) => crate::onboard::companion::apply_full_client_policy(&answer),
         Err(err) => log::debug!("Companion policy unreadable: {err}"),
     }
+}
+
+/// Whether this process reads the device policy: the Companion with a
+/// device token, the full client with a device token from an HTTPS server.
+pub(crate) fn policy_reader(companion: bool, api: &str, has_token: bool) -> bool {
+    has_token && (companion || api.trim().to_ascii_lowercase().starts_with("https://"))
 }
 
 /// GET `{api}/api/devices/register/status` with the key proof and the stored
@@ -586,13 +657,14 @@ async fn check_enrollment_status(client: &reqwest::Client, base: &str, device_id
     let stored_token = enrollment::StoredToken::load();
     let token = stored_token.usable_for(device_id, base);
     let request = enrollment::sign_request(client.get(&url), "GET", &url, device_id, token);
-    let text = match request.send().await {
-        Ok(resp) => resp.text().await.unwrap_or_default(),
+    let (status, text) = match request.send().await {
+        Ok(resp) => (resp.status().as_u16(), resp.text().await.unwrap_or_default()),
         Err(err) => {
             log::debug!("enrollment status check skipped: {err}");
             return;
         }
     };
+    log_plain_answer(status, &text);
     if let Ok(value) = serde_json::from_str::<Value>(&text) {
         record_enrollment_answer(
             enrollment::answer_status(&value),
@@ -958,4 +1030,51 @@ pub async fn sync_client_branding_from(base: &str) {
 #[allow(dead_code)]
 pub fn is_branding_managed_by_server() -> bool {
     is_server_managed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rejected enrollment names the server's error code and message in
+    /// the log, so "another computer waits with this ID" (A280) can be told
+    /// from a ban.
+    #[test]
+    fn a_rejected_enrollment_logs_the_error_and_the_message() {
+        let answer = serde_json::json!({
+            "status": "rejected",
+            "error": "id_taken",
+            "message": "Another computer is already waiting to join with this computer's ID. Ask your IT team to look at Join requests."
+        });
+        let line = rejection_log_line(&answer).unwrap();
+        assert!(line.contains("error=id_taken"), "{line}");
+        assert!(line.contains("Another computer is already waiting"), "{line}");
+        let plain = rejection_log_line(&serde_json::json!({"status": "rejected"})).unwrap();
+        assert!(plain.contains("error=none"), "{plain}");
+        assert_eq!(rejection_log_line(&serde_json::json!({"status": "pending"})), None);
+    }
+
+    /// An enrollment answer that is not JSON is logged with its status and
+    /// up to 200 characters of its body.
+    #[test]
+    fn a_plain_text_enrollment_answer_is_logged_with_status_and_body() {
+        let line = plain_answer_log_line(403, "public_key does not match enrolled device identity\n").unwrap();
+        assert_eq!(line, "NeoDesk enrollment answer HTTP 403: public_key does not match enrolled device identity");
+        let long = "x".repeat(500);
+        let line = plain_answer_log_line(502, &long).unwrap();
+        assert!(line.ends_with(&"x".repeat(200)) && !line.ends_with(&"x".repeat(201)), "{line}");
+        assert_eq!(plain_answer_log_line(403, r#"{"status":"rejected","error":"id_taken"}"#), None);
+        assert!(plain_answer_log_line(200, "").is_some(), "an empty body says nothing either");
+    }
+
+    /// The full client reads the device policy only with a device token and
+    /// from an HTTPS server; the Companion as before with its token.
+    #[test]
+    fn the_full_client_reads_the_policy_only_enrolled_over_https() {
+        assert!(policy_reader(false, "https://desk.example.com", true));
+        assert!(!policy_reader(false, "http://desk.example.com", true));
+        assert!(!policy_reader(false, "https://desk.example.com", false));
+        assert!(policy_reader(true, "http://desk.example.com", true));
+        assert!(!policy_reader(true, "https://desk.example.com", false));
+    }
 }

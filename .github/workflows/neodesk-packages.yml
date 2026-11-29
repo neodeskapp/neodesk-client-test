@@ -15,13 +15,26 @@
 #   hand (a release published with GITHUB_TOKEN starts no workflow)
 # - by hand: gh workflow run neodesk-packages.yml -f tag=desktop-v1.5.0
 #
-# The winget job writes the manifests of a stable release as an artifact
-# (packaging/winget/make_manifests.py). Submitting them to
-# microsoft/winget-pkgs is done by hand.
+# For stable releases, the other jobs write the packages of the package
+# managers and keep each as an artifact:
+# - winget: manifests (packaging/winget). Submitted to microsoft/winget-pkgs
+#   with komac when WINGET_TOKEN is set, unless that version is already
+#   there or has an open pull request.
+# - aur: neodesk-bin (packaging/aur), built and checked with namcap in an
+#   Arch Linux container. Pushed to the AUR when AUR_SSH_KEY is set.
+# - chocolatey: neodesk (packaging/chocolatey), packed, installed and
+#   uninstalled on the runner. Pushed to community.chocolatey.org when
+#   CHOCOLATEY_API_KEY is set.
+# - scoop: neodesk.json (packaging/scoop), checked with Scoop's checkver
+#   and autoupdate, installed and uninstalled on the runner.
+# With check_only, nothing is pushed or submitted anywhere.
 #
 # Repository secrets: PKG_SIGNING_KEY (armored private key),
 # PKG_SIGNING_PASSPHRASE, PKG_SSH_KEY (key of the user neodesk-pkg on the
-# web server), PKG_SSH_HOST, PKG_KNOWN_HOSTS.
+# web server), PKG_SSH_HOST, PKG_KNOWN_HOSTS; optional: AUR_SSH_KEY (private
+# key of the AUR account that maintains neodesk-bin), CHOCOLATEY_API_KEY,
+# WINGET_TOKEN (classic token with public_repo of the user that owns the
+# winget-pkgs fork the pull requests come from).
 name: NeoDesk packages
 
 on:
@@ -47,7 +60,7 @@ on:
         required: false
         default: "3"
       check_only:
-        description: "Build and check on the server, but don't go live"
+        description: "Build and check, but don't go live, push to the AUR or Chocolatey or submit to winget"
         type: boolean
         default: false
   release:
@@ -166,27 +179,40 @@ jobs:
           gpgconf --kill gpg-agent || true
           rm -rf "${RUNNER_TEMP}/gnupg" "${RUNNER_TEMP}/passphrase" "${RUNNER_TEMP}/ssh_key"
 
-  winget:
-    name: winget manifests (stable releases)
+  stable:
+    name: Stable release?
     if: startsWith(inputs.tag || github.event.release.tag_name || '', 'desktop-v')
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 5
+    outputs:
+      stable: ${{ steps.check.outputs.stable }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
     env:
       TAG: ${{ inputs.tag || github.event.release.tag_name || '' }}
     steps:
-      - name: Stable release?
-        id: check
+      - id: check
         run: |
           version="${TAG#desktop-v}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
           if printf '%s' "${version}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "stable=true" >> "${GITHUB_OUTPUT}"
           else
-            echo "::notice::${TAG} is a pre-release; winget gets stable releases only"
+            echo "::notice::${TAG} is a pre-release; winget, the AUR, Chocolatey and Scoop get stable releases only"
             echo "stable=false" >> "${GITHUB_OUTPUT}"
           fi
 
+  winget:
+    name: winget manifests
+    needs: stable
+    if: needs.stable.outputs.stable == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TAG: ${{ needs.stable.outputs.tag }}
+    steps:
       - name: Checkout
-        if: steps.check.outputs.stable == 'true'
         uses: actions/checkout@v5
         with:
           sparse-checkout: |
@@ -197,21 +223,313 @@ jobs:
           submodules: false
 
       - name: Write the manifests
-        if: steps.check.outputs.stable == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends msitools
-          python3 packaging/winget/make_manifests.py --tag "${TAG}" --out winget             --download-dir "${RUNNER_TEMP}/winget-download"
+          python3 packaging/winget/make_manifests.py --tag "${TAG}" --out winget \
+            --download-dir "${RUNNER_TEMP}/winget-download"
           find winget/manifests -type f -print -exec cat {} \;
 
       - name: Keep the manifests
-        if: steps.check.outputs.stable == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: winget-manifests-${{ env.TAG }}
           path: winget/manifests
+          if-no-files-found: error
+          retention-days: 90
+
+      # komac submits the folder as it is: it reads the manifests, writes them
+      # back with its own header comment and opens the pull request from the
+      # fork of the WINGET_TOKEN user (rathlinus/winget-pkgs).
+      - name: Submit to winget-pkgs
+        if: ${{ !inputs.check_only }}
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.stable.outputs.version }}
+          IDENTIFIER: NeoDesk.NeoDesk
+          KOMAC_VERSION: 2.17.2
+          KOMAC_SHA256: b03b020eec98acfb0b53e284a6e21815b884be33de6785b97e7a120f0e748966
+        run: |
+          set -euo pipefail
+          if [ -z "${WINGET_TOKEN}" ]; then
+            echo "::notice::WINGET_TOKEN is not set; the manifests are kept as an artifact only"
+            exit 0
+          fi
+          path="manifests/n/${IDENTIFIER//.//}/${VERSION}"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/microsoft/winget-pkgs/contents/${path}")
+          case "${code}" in
+            200)
+              echo "::notice::${IDENTIFIER} ${VERSION} is already in winget-pkgs"
+              exit 0 ;;
+            404) ;;
+            *)
+              echo "::error::can't look up ${path} in winget-pkgs (HTTP ${code})"
+              exit 1 ;;
+          esac
+          open=$(gh api -X GET search/issues \
+            -f q="repo:microsoft/winget-pkgs is:pr is:open in:title ${IDENTIFIER} ${VERSION}" \
+            --jq '.items[] | select(.title | split(" ") | any(. == env.IDENTIFIER) and any(. == env.VERSION)) | .html_url')
+          if [ -n "${open}" ]; then
+            echo "::notice::${IDENTIFIER} ${VERSION} already has an open pull request: ${open//$'\n'/ }"
+            exit 0
+          fi
+          curl -fsSL -o "${RUNNER_TEMP}/komac.tar.gz" \
+            "https://github.com/russellbanks/Komac/releases/download/v${KOMAC_VERSION}/komac-${KOMAC_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${KOMAC_SHA256}  ${RUNNER_TEMP}/komac.tar.gz" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/komac"
+          tar -xzf "${RUNNER_TEMP}/komac.tar.gz" -C "${RUNNER_TEMP}/komac" komac
+          GITHUB_TOKEN="${WINGET_TOKEN}" "${RUNNER_TEMP}/komac/komac" submit --yes "winget/${path}"
+          echo "::notice::${IDENTIFIER} ${VERSION} submitted to winget-pkgs"
+
+  aur:
+    name: AUR package neodesk-bin
+    needs: stable
+    if: needs.stable.outputs.stable == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TAG: ${{ needs.stable.outputs.tag }}
+      VERSION: ${{ needs.stable.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            packaging
+            scripts/collect_desktop_dist.sh
+          sparse-checkout-cone-mode: false
+          filter: blob:none
+          submodules: false
+
+      - name: Write the package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 packaging/aur/make_pkgbuild.py --tag "${TAG}" --out aur \
+            --download-dir "${RUNNER_TEMP}/aur-download"
+          cat aur/neodesk-bin/PKGBUILD aur/neodesk-bin/neodesk-bin.install aur/neodesk-bin/.SRCINFO
+
+      - name: Build and check it on Arch Linux
+        run: |
+          docker run --rm -v "${PWD}/packaging/aur:/aur:ro" -v "${PWD}/aur/neodesk-bin:/pkg:ro" \
+            archlinux:base-devel bash /aur/check.sh /pkg
+
+      - name: Keep the package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: aur-neodesk-bin-${{ env.TAG }}
+          path: aur/neodesk-bin
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Push to the AUR
+        if: ${{ !inputs.check_only }}
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AUR_SSH_KEY}" ]; then
+            echo "::notice::AUR_SSH_KEY is not set; the package is kept as an artifact only"
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "${AUR_SSH_KEY}" > "${RUNNER_TEMP}/aur_key"
+          # Host key as published on aur.archlinux.org
+          # (SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4)
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' \
+            > "${RUNNER_TEMP}/aur_known_hosts"
+          export GIT_SSH_COMMAND="ssh -i ${RUNNER_TEMP}/aur_key -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=${RUNNER_TEMP}/aur_known_hosts -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519"
+          git clone ssh://aur@aur.archlinux.org/neodesk-bin.git "${RUNNER_TEMP}/aur-repo"
+          cp aur/neodesk-bin/PKGBUILD aur/neodesk-bin/neodesk-bin.install aur/neodesk-bin/.SRCINFO "${RUNNER_TEMP}/aur-repo/"
+          cd "${RUNNER_TEMP}/aur-repo"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "::notice::neodesk-bin ${VERSION} is already on the AUR"
+            exit 0
+          fi
+          git -c user.name="NeoDesk" -c user.email="security@neode.sk" commit -q -m "Update to ${VERSION}"
+          git push origin HEAD:master
+          echo "::notice::neodesk-bin ${VERSION} pushed to the AUR"
+
+      - name: Remove the key
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/aur_key"
+
+  chocolatey:
+    name: Chocolatey package neodesk
+    needs: stable
+    if: needs.stable.outputs.stable == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      TAG: ${{ needs.stable.outputs.tag }}
+      VERSION: ${{ needs.stable.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            packaging
+            scripts/collect_desktop_dist.sh
+          sparse-checkout-cone-mode: false
+          filter: blob:none
+          submodules: false
+
+      - name: Write the package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python packaging/chocolatey/make_package.py --tag "${TAG}" --out choco \
+            --download-dir "${RUNNER_TEMP}/choco-download"
+          find choco/neodesk -type f -print -exec cat {} \;
+
+      - name: Pack it
+        run: choco pack choco/neodesk/neodesk.nuspec --out choco --limit-output
+
+      # The runner is thrown away afterwards, so the package is tried for real.
+      - name: Install and uninstall it
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Find-NeoDesk {
+            Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+              Where-Object { $_.DisplayName -like 'NeoDesk Desktop*' -or $_.DisplayName -like 'NeoDesk Client*' }
+          }
+          choco install neodesk --source "$PWD\choco" --version $env:VERSION -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install failed ($LASTEXITCODE)" }
+          $entry = Find-NeoDesk
+          if (-not $entry) { throw "NeoDesk Desktop is not in Apps & features after the install" }
+          if (-not $entry.DisplayVersion.StartsWith("$env:VERSION.")) {
+            throw "installed version is $($entry.DisplayVersion), not $env:VERSION"
+          }
+          "Installed: $($entry.DisplayName) $($entry.DisplayVersion)"
+          choco uninstall neodesk -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco uninstall failed ($LASTEXITCODE)" }
+          if (Find-NeoDesk) { throw "NeoDesk Desktop is still installed after the uninstall" }
+          "Uninstalled"
+
+      - name: Keep the package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: chocolatey-neodesk-${{ env.TAG }}
+          path: |
+            choco/neodesk
+            choco/*.nupkg
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Push to the community repository
+        if: ${{ !inputs.check_only }}
+        env:
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+        run: |
+          if (-not $env:CHOCOLATEY_API_KEY) {
+            "::notice::CHOCOLATEY_API_KEY is not set; the package is kept as an artifact only"
+            exit 0
+          }
+          $out = choco push "choco\neodesk.$env:VERSION.nupkg" --source https://push.chocolatey.org/ `
+            --api-key $env:CHOCOLATEY_API_KEY --limit-output 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          $out
+          if ($code -ne 0) {
+            if ($out -match '409|already exists') {
+              "::notice::neodesk $env:VERSION is already on Chocolatey"
+              exit 0
+            }
+            exit $code
+          }
+          "::notice::neodesk $env:VERSION pushed to Chocolatey; it goes through moderation before it is listed"
+
+  scoop:
+    name: Scoop manifest neodesk
+    needs: stable
+    if: needs.stable.outputs.stable == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      TAG: ${{ needs.stable.outputs.tag }}
+      VERSION: ${{ needs.stable.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            packaging
+            scripts/collect_desktop_dist.sh
+          sparse-checkout-cone-mode: false
+          filter: blob:none
+          submodules: false
+
+      - name: Write the manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python packaging/scoop/make_manifest.py --tag "${TAG}" --out scoop \
+            --download-dir "${RUNNER_TEMP}/scoop-download"
+          cat scoop/bucket/neodesk.json
+
+      - name: Install Scoop
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-RestMethod https://get.scoop.sh -OutFile "$env:RUNNER_TEMP\install-scoop.ps1"
+          & "$env:RUNNER_TEMP\install-scoop.ps1" -RunAsAdmin
+          "$env:USERPROFILE\scoop\shims" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Check checkver and autoupdate
+        env:
+          SCOOP_GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = "$(scoop prefix scoop)\bin"
+          & "$bin\checkver.ps1" -Dir scoop\bucket -App neodesk
+          # Scoop's autoupdate must arrive at the same manifest as the generator.
+          $dir = "$env:RUNNER_TEMP\scoop-autoupdate"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $m = Get-Content scoop\bucket\neodesk.json -Raw | ConvertFrom-Json
+          foreach ($a in $m.architecture.PSObject.Properties) { $a.Value.hash = '0' * 64 }
+          $m | ConvertTo-Json -Depth 10 | Set-Content "$dir\neodesk.json" -Encoding utf8
+          & "$bin\checkver.ps1" -Dir $dir -App neodesk -ForceUpdate
+          $updated = Get-Content "$dir\neodesk.json" -Raw | ConvertFrom-Json
+          if ($updated.version -ne $env:VERSION) {
+            "::notice::checkver finds $($updated.version), not $env:VERSION; autoupdate not compared"
+            exit 0
+          }
+          $want = Get-Content scoop\bucket\neodesk.json -Raw | ConvertFrom-Json | ConvertTo-Json -Depth 10 -Compress
+          $got = $updated | ConvertTo-Json -Depth 10 -Compress
+          if ($want -ne $got) { throw "autoupdate gives another manifest:`n$got`nnot`n$want" }
+          "autoupdate matches the manifest"
+
+      # The runner is thrown away afterwards, so the manifest is tried for real.
+      - name: Install and uninstall it
+        run: |
+          $ErrorActionPreference = 'Stop'
+          scoop install scoop\bucket\neodesk.json
+          if ($LASTEXITCODE -ne 0) { throw "scoop install failed ($LASTEXITCODE)" }
+          $app = "$env:USERPROFILE\scoop\apps\neodesk\current"
+          if (-not (Test-Path "$app\neodesk.exe")) { throw "neodesk.exe is missing in $app" }
+          $sig = Get-AuthenticodeSignature "$app\neodesk.exe"
+          if ($sig.Status -ne 'Valid') { throw "neodesk.exe signature: $($sig.Status)" }
+          $lnk = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Scoop Apps\NeoDesk.lnk"
+          if (-not (Test-Path $lnk)) { throw "shortcut $lnk is missing" }
+          scoop uninstall neodesk
+          if ($LASTEXITCODE -ne 0) { throw "scoop uninstall failed ($LASTEXITCODE)" }
+          if (Test-Path "$env:USERPROFILE\scoop\apps\neodesk") { throw "neodesk is still installed" }
+          "installed and uninstalled"
+
+      - name: Keep the manifest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: scoop-neodesk-${{ env.TAG }}
+          path: scoop/bucket
           if-no-files-found: error
           retention-days: 90
