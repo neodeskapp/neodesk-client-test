@@ -55,6 +55,9 @@ REPO = os.environ["E2E_REPO"]
 COMPANION_TAG = os.environ.get("COMPANION_TAG", "companion-v0.0.13")
 DESKTOP_TAG = os.environ.get("DESKTOP_TAG", "desktop-v1.6.0-rc.1")
 OLD_COMPANION_TAG = "support-v0.0.12"
+# The published releases of the source repository, read from GitHub itself
+# with the keys the server has built in (no stand-in, no key settings).
+REAL = os.environ.get("E2E_REAL", "") == "1"
 PAIRING = PART in ("win-pair", "win-connect")
 WINDOWS = os.name == "nt"
 MAC = sys.platform == "darwin"
@@ -479,10 +482,11 @@ def import_new_release(c):
     """c, the new names: the test repository's companion-v0.0.13, checked
     with its own key (NEODESK_COMPANION_RELEASE_REPO and _PUBLIC_KEY)."""
     before = listed_releases(c)
-    check("c: the release imported before is still listed after the restart", OLD_COMPANION_TAG in before, before)
+    if not REAL or MODE == "upgrade":
+        check("c: the release imported before is still listed after the restart", OLD_COMPANION_TAG in before, before)
     status, signing = c.json("GET", "/api/companion-releases/signing-status")
     info("release key with NEODESK_COMPANION_RELEASE_PUBLIC_KEY set", signing)
-    seen = len(fake_requests())
+    seen = 0 if REAL else len(fake_requests())
     status, answer = c.json("POST", "/api/companion-releases/sync", {}, timeout=900)
     manifest = answer.get("manifest") or {}
     check(f"c: the console imports {COMPANION_TAG} (new tag, sku neodesk-companion, NeoDesk-Companion file names)",
@@ -491,12 +495,16 @@ def import_new_release(c):
     names = sorted(a.get("name", "") for a in manifest.get("assets", []))
     check("c: the imported manifest lists the twelve NeoDesk-Companion files",
           len(names) == 12 and all(n.startswith("NeoDesk-Companion-") for n in names), names)
-    asked = fake_requests()[seen:]
-    check("c: the import read the release from the stand-in for GitHub, without a token",
-          any("/releases?per_page=30" in line for line in asked) and not any("auth=yes" in line for line in asked),
-          f"{len(asked)} requests, first: {asked[:2]}")
+    asked = [] if REAL else fake_requests()[seen:]
+    if not REAL:
+        check("c: the import read the release from the stand-in for GitHub, without a token",
+              any("/releases?per_page=30" in line for line in asked) and not any("auth=yes" in line for line in asked),
+              f"{len(asked)} requests, first: {asked[:2]}")
     tags = listed_releases(c)
-    check("c: both releases are listed, the new one first", tags[:2] == [COMPANION_TAG, OLD_COMPANION_TAG], tags)
+    if not REAL or MODE == "upgrade":
+        check("c: both releases are listed, the new one first", tags[:2] == [COMPANION_TAG, OLD_COMPANION_TAG], tags)
+    else:
+        check("c: the published release is listed", tags[:1] == [COMPANION_TAG], tags)
     status, again = c.json("POST", "/api/companion-releases/sync", {}, timeout=300)
     check("c: a second import of the same release is refused (409)", status == 409, f"HTTP {status} {again.get('error')}")
     status, _ = c.json("GET", "/api/agent-releases")
@@ -1238,7 +1246,7 @@ def main():
     if MODE == "upgrade":
         with section("g: links made on the released server"):
             made = old_server_phase(old_binary, wants_import and not PAIRING)
-    elif wants_import and not PAIRING:
+    elif wants_import and not PAIRING and not REAL:
         with section("c: the old release from GitHub"):
             first = Server(new_binary, "new-default-key")
             first.start()
@@ -1249,13 +1257,14 @@ def main():
 
     server = None
     try:
-        extra = fake_github_on()
-        extra.update({
+        extra = {} if REAL else fake_github_on()
+        if not REAL:
+          extra.update({
             "NEODESK_COMPANION_RELEASE_REPO": REPO,
             "NEODESK_COMPANION_RELEASE_PUBLIC_KEY": os.environ["COMPANION_KEY"],
             "NEODESK_CLIENT_REPO": REPO,
             "NEODESK_CLIENT_RELEASE_PUBLIC_KEY": os.environ["DESKTOP_KEY"],
-        })
+          })
         server = Server(new_binary, "new", extra)
         server.start()
         c = sign_in("new")
