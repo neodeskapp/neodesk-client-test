@@ -18,7 +18,7 @@ on:
         default: "*-macOS-arm64.dmg"
         type: string
       runner:
-        description: "macos-15 is Apple silicon, macos-13 is Intel"
+        description: "macos-15 is Apple silicon, macos-15-intel is Intel"
         required: false
         default: macos-15
         type: string
@@ -70,8 +70,8 @@ jobs:
       - name: Gatekeeper
         shell: bash
         run: |
-          set -uo pipefail
-          out="$(spctl --assess --type execute -vv "$APP" 2>&1)"
+          set +e -uo pipefail
+          out="$(spctl --assess --type execute -vv "$APP" 2>&1)" || true
           echo "$out"
           # Not notarised, so "rejected" is expected; a broken seal is what
           # makes macOS say the app is damaged and offer no Open Anyway.
@@ -84,7 +84,7 @@ jobs:
       - name: Start the app
         shell: bash
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           # What Open Anyway in Privacy & Security does.
           xattr -dr com.apple.quarantine "$APP"
           exe="$APP/Contents/MacOS/$(defaults read "$APP/Contents/Info" CFBundleExecutable)"
