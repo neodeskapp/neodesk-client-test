@@ -30,35 +30,6 @@ on:
         type: string
         default: ""
 
-<<<<<<< HEAD
-=======
-env:
-  # Keep 1.75 on desktop Flutter/Windows (ABI / historical constraints from upstream).
-  RUST_VERSION: "1.75"
-  MAC_RUST_VERSION: "1.81" # https://github.com/yury/cidre requires 1.81
-  LLVM_VERSION: "15.0.6"
-  FLUTTER_VERSION: "3.24.5"
-  # Windows arm64 only: first stable Flutter with native arm64 Windows engine.
-  FLUTTER_WINDOWS_ARM_VERSION: "3.44.9"
-  TAG_NAME: "${{ inputs.upload-tag }}"
-  # vcpkg keeps built ports as zip files in VCPKG_BINCACHE; actions/cache
-  # carries that folder from run to run (vcpkg's own x-gha backend is gone).
-  VCPKG_BINCACHE: "${{ github.workspace }}/vcpkg-bincache"
-  VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/vcpkg-bincache,readwrite"
-  # vcpkg version: 2026.07.29 — if changed, run `$VCPKG_ROOT/vcpkg x-update-baseline`.
-  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
-  VCPKG_CMAKE_VERSION: "4.3.0"
-  VERSION: "1.6.0"
-  MACOS_P12_BASE64: "${{ secrets.MACOS_P12_BASE64 }}"
-  UPLOAD_ARTIFACT: "${{ inputs.upload-artifact }}"
-  NEODESK_SUPPORT_CONFIG_B64: "${{ inputs.support-config-b64 }}"
-  NEODESK_GENERIC_SUPPORT: "${{ inputs.generic-support && '1' || '' }}"
-  NEODESK_RELEASE_VERSION: ${{ inputs.version }}
-  # The app's name: the MSI's product, folder and service, the macOS bundle
-  # (<name>.app) and the name the signatures carry.
-  APP_DISPLAY_NAME: ${{ (inputs.support-config-b64 != '' || inputs.generic-support) && 'NeoDesk Companion' || 'NeoDesk Desktop' }}
-
->>>>>>> test-harness
 jobs:
   plan:
     runs-on: ubuntu-24.04
