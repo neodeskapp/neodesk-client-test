@@ -1,0 +1,121 @@
+#!/bin/bash
+# The macOS background service (launchd jobs) through the apps' own install
+# script, run as root (the runner has passwordless sudo; the app asks for the
+# administrator password at this point instead). Steps:
+#   1. 1.5.0 alone: its install.scpt and plists as 1.5.0 fills them.
+#   2. NeoDesk Desktop alone (from $NEW_SRC, the commit of the build).
+#   3. The update: 1.5.0 with its jobs, then NeoDesk Desktop's install with
+#      the cleanup of the old bundle, as the install button runs it.
+# Env: OLD_DMG, NEW_DMG, OLD_SRC, NEW_SRC (source checkouts), OUT, HERE.
+set -u
+mkdir -p "$OUT"
+RESULTS="$OUT/results.txt"
+: > "$RESULTS"
+record() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" | tee -a "$RESULTS"; }
+check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then record PASS "$name"; else record FAIL "$name"; fi; }
+info() { record INFO "$1" "${2:-}"; }
+DAEMON=/Library/LaunchDaemons/sk.neode.neodesk_service.plist
+AGENT=/Library/LaunchAgents/sk.neode.neodesk_server.plist
+USER_NAME="$(id -un)"
+UID_N="$(id -u)"
+
+install_app() { # dmg, bundle name
+  local mnt; mnt="$(mktemp -d)"
+  hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$1" >/dev/null
+  ditto "$mnt/$2.app" "/Applications/$2.app"
+  hdiutil detach "$mnt" -force >/dev/null
+  xattr -cr "/Applications/$2.app" || true
+}
+# What correct_app_name does to the embedded scripts (src/platform/macos.rs).
+filled() { # file, app name
+  python3 - "$1" "$2" <<'PY'
+import sys
+s = open(sys.argv[1], encoding="utf-8").read()
+s = s.replace("com.carriez.rustdesk", "sk.neode.neodesk").replace("rustdesk", sys.argv[2].lower()).replace("RustDesk", sys.argv[2])
+sys.stdout.write(s)
+PY
+}
+# The app's install: osascript with the filled script and plists, then the
+# agent loaded for the person (is_installed_daemon(prompt: true)).
+run_install() { # source dir, app name, cleanup text or "-" for a 3-argument script
+  local src="$1" app="$2" cleanup="$3" scripts="$1/src/platform/privileges_scripts"
+  local script daemon agent
+  script="$(filled "$scripts/install.scpt" "$app")"
+  daemon="$(filled "$scripts/daemon.plist" "$app")"
+  agent="$(filled "$scripts/agent.plist" "$app")"
+  if [ "$cleanup" = "-" ]; then
+    sudo osascript -e "$script" "$daemon" "$agent" "$USER_NAME" > "$OUT/install-$app.log" 2>&1
+  else
+    sudo osascript -e "$script" "$daemon" "$agent" "$USER_NAME" "$cleanup" > "$OUT/install-$app.log" 2>&1
+  fi
+  info "install script of $app exit" "$? $(tr '\n' ' ' < "$OUT/install-$app.log" | head -c 300)"
+  launchctl bootout "gui/$UID_N/sk.neode.neodesk_server" >/dev/null 2>&1 || true
+  launchctl load -w "$AGENT" >/dev/null 2>&1 || true
+  sleep 15
+}
+state() { # name
+  info "$1: daemon plist program" "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$DAEMON" 2>&1 | tr '\n' ' ')"
+  info "$1: launchctl service" "$(sudo launchctl print system/sk.neode.neodesk_service 2>&1 | grep -E 'state =|pid =|last exit code|program|runs =' | tr -s ' \n' ' ')"
+  info "$1: processes" "$(pgrep -fl '\.app/Contents/MacOS/' | tr '\n' ';')"
+  for log in /var/log/*service.err; do
+    [ -f "$log" ] && info "$1: $(basename "$log")" "$(sudo tail -n 5 "$log" | tr '\n' ' ')"
+  done
+}
+uninstall_jobs() {
+  sudo launchctl bootout system/sk.neode.neodesk_service >/dev/null 2>&1 || true
+  launchctl bootout "gui/$UID_N/sk.neode.neodesk_server" >/dev/null 2>&1 || true
+  sudo rm -f "$DAEMON" "$AGENT" /var/log/*service.err /var/log/*service.out
+  sudo pkill -f '\.app/Contents/MacOS/' 2>/dev/null || true
+  sudo rm -rf "/Applications/NeoDesk Client.app" "/Applications/NeoDesk Desktop.app"
+  sleep 3
+}
+service_runs() { # bundle
+  pgrep -fl "$1/Contents/MacOS/service" | grep -q .
+}
+
+# 1. 1.5.0 alone
+install_app "$OLD_DMG" "NeoDesk Client"
+run_install "$OLD_SRC" "NeoDesk Client" -
+state "1.5.0"
+check "1.5.0: the service runs" service_runs "/Applications/NeoDesk Client.app"
+check "1.5.0: the agent (--server) runs" sh -c "pgrep -fl 'NeoDesk Client.app/Contents/MacOS/NeoDesk Client --server' | grep -q ."
+uninstall_jobs
+
+# 2. NeoDesk Desktop alone
+install_app "$NEW_DMG" "NeoDesk Desktop"
+run_install "$NEW_SRC" "NeoDesk Desktop" ""
+state "NeoDesk Desktop"
+check "NeoDesk Desktop: the service runs" service_runs "/Applications/NeoDesk Desktop.app"
+check "NeoDesk Desktop: the agent (--server) runs" sh -c "pgrep -fl 'NeoDesk Desktop.app/Contents/MacOS/NeoDesk Desktop --server' | grep -q ."
+uninstall_jobs
+
+# 3. The update: 1.5.0 with its jobs, then NeoDesk Desktop's install with
+#    the cleanup text renamed_bundle.rs makes for this case.
+install_app "$OLD_DMG" "NeoDesk Client"
+run_install "$OLD_SRC" "NeoDesk Client" -
+install_app "$NEW_DMG" "NeoDesk Desktop"
+cat > "$RUNNER_TEMP/cleanup.rs" <<RS
+#[path = "$NEW_SRC/src/platform/macos/renamed_bundle.rs"]
+#[allow(dead_code)]
+mod renamed_bundle;
+fn main() {
+    let started = Some("/Applications/NeoDesk Client.app");
+    let bundles = renamed_bundle::renamed_bundles("NeoDesk Desktop", Some("NeoDesk Client"), started);
+    print!("{}", renamed_bundle::root_cleanup_script(&bundles, "sk.neode.neodesk"));
+}
+RS
+rustc --edition 2021 -o "$RUNNER_TEMP/cleanup" "$RUNNER_TEMP/cleanup.rs" > "$OUT/cleanup-build.log" 2>&1
+CLEANUP="$("$RUNNER_TEMP/cleanup")"
+info "cleanup text" "$CLEANUP"
+run_install "$NEW_SRC" "NeoDesk Desktop" "$CLEANUP"
+state "update"
+check "update: the plists start NeoDesk Desktop.app" sh -c "grep -q 'NeoDesk Desktop.app' '$DAEMON' && grep -q 'NeoDesk Desktop.app' '$AGENT' && ! grep -q 'NeoDesk Client.app' '$DAEMON' '$AGENT'"
+check "update: the old bundle is removed" test ! -e "/Applications/NeoDesk Client.app"
+check "update: no process of the old bundle runs" sh -c "! pgrep -fl 'NeoDesk Client.app/Contents/MacOS/' | grep -q ."
+check "update: the service runs from NeoDesk Desktop.app" service_runs "/Applications/NeoDesk Desktop.app"
+check "update: the agent runs from NeoDesk Desktop.app" sh -c "pgrep -fl 'NeoDesk Desktop.app/Contents/MacOS/NeoDesk Desktop --server' | grep -q ."
+uninstall_jobs
+
+echo "== results"; cat "$RESULTS"
+grep -q '^FAIL' "$RESULTS" && exit 1
+exit 0

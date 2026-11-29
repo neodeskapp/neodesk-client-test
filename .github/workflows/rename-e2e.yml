@@ -278,3 +278,47 @@ jobs:
         with:
           name: shots
           path: shots
+
+  # The background service on macOS through the apps' own install scripts,
+  # run as root (macos-service.sh).
+  service:
+    if: contains(inputs.jobs, 'service')
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/test
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.client_ref || 'main' }}
+          path: new-src
+          sparse-checkout: src/platform
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.old_desktop }}
+          path: old-src
+          sparse-checkout: src/platform
+      - name: Fetch the dmgs
+        run: |
+          set -euo pipefail
+          gh release download "${{ inputs.old_desktop }}" -R "$SRC" -D old -p "neodesk-*-macos-aarch64.dmg"
+          gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n neodesk-unsigned-macos-aarch64 -D new
+          ls old new
+      - name: Service test
+        env:
+          OUT: ${{ github.workspace }}/out
+          HERE: ${{ github.workspace }}/.github/test
+          OLD_SRC: ${{ github.workspace }}/old-src
+          NEW_SRC: ${{ github.workspace }}/new-src
+        run: |
+          export OLD_DMG="$(ls "$PWD"/old/*.dmg | head -n1)"
+          export NEW_DMG="$(ls "$PWD"/new/*.dmg | head -n1)"
+          bash .github/test/macos-service.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: service-results
+          path: out
