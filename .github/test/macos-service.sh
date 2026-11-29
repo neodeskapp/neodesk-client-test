@@ -56,7 +56,7 @@ run_install() { # source dir, app name, cleanup text or "-" for a 3-argument scr
 state() { # name
   info "$1: daemon plist program" "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$DAEMON" 2>&1 | tr '\n' ' ')"
   info "$1: launchctl service" "$(sudo launchctl print system/sk.neode.neodesk_service 2>&1 | grep -E 'state =|pid =|last exit code|program|runs =' | tr -s ' \n' ' ')"
-  info "$1: processes" "$(pgrep -fl '\.app/Contents/MacOS/' | tr '\n' ';')"
+  info "$1: processes" "$(pgrep -fl 'NeoDesk [A-Za-z]*[.]app/Contents/MacOS/' | tr '\n' ';')"
   for log in /var/log/*service.err; do
     [ -f "$log" ] && info "$1: $(basename "$log")" "$(sudo tail -n 5 "$log" | tr '\n' ' ')"
   done
@@ -65,7 +65,7 @@ uninstall_jobs() {
   sudo launchctl bootout system/sk.neode.neodesk_service >/dev/null 2>&1 || true
   launchctl bootout "gui/$UID_N/sk.neode.neodesk_server" >/dev/null 2>&1 || true
   sudo rm -f "$DAEMON" "$AGENT" /var/log/*service.err /var/log/*service.out
-  sudo pkill -f '\.app/Contents/MacOS/' 2>/dev/null || true
+  sudo pkill -f 'NeoDesk [A-Za-z]*[.]app/Contents/MacOS/' 2>/dev/null || true
   sudo rm -rf "/Applications/NeoDesk Client.app" "/Applications/NeoDesk Desktop.app"
   sleep 3
 }
