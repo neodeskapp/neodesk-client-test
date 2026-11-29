@@ -49,6 +49,7 @@ on:
           {"part":"win-companion","mode":"fresh","os":"windows-2022"},
           {"part":"win-companion","mode":"upgrade","os":"windows-2022"},
           {"part":"win-pair","mode":"fresh","os":"windows-2022"},
+          {"part":"win-connect","mode":"fresh","os":"windows-2022"},
           {"part":"mac","mode":"fresh","os":"macos-15"}]
 
 permissions:

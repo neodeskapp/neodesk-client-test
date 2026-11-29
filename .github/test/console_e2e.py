@@ -89,6 +89,10 @@ def info(name, detail=""):
     record("INFO", name, detail)
 
 
+class Skip(Exception):
+    """Leaves a section that is not this part's."""
+
+
 @contextmanager
 def section(name):
     """One part of the run: what goes wrong in it fails it and the run goes on."""
