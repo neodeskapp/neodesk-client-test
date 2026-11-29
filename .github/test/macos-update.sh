@@ -178,6 +178,59 @@ shots new-desktop "NeoDesk"
 about_menu "NeoDesk Desktop" new-desktop
 quit_app "NeoDesk Desktop"
 
+# --- Desktop with its background service (launchd jobs) installed ---
+# 1.5.0 with its jobs, then NeoDesk Desktop dragged in. The app's own
+# install asks for the administrator password, which a runner can't type;
+# the job does as root what that install does for the plists
+# (service --write-plists, bootout, bootstrap), then starts the app again,
+# which retires the old bundle once no job runs from it.
+DAEMON=/Library/LaunchDaemons/sk.neode.neodesk_service.plist
+AGENT=/Library/LaunchAgents/sk.neode.neodesk_server.plist
+uid="$(id -u)"
+jobs_load() {
+  sudo launchctl bootout system "$DAEMON" >/dev/null 2>&1 || true
+  launchctl bootout "gui/$uid" "$AGENT" >/dev/null 2>&1 || sudo launchctl bootout "gui/$uid" "$AGENT" >/dev/null 2>&1 || true
+  sudo launchctl bootstrap system "$DAEMON"
+  sudo launchctl bootstrap "gui/$uid" "$AGENT" || true
+}
+rm -rf "$NEW_APP"
+mnt="$(mktemp -d)"
+hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$(ls "$OLD"/neodesk-*-macos-"$ARCH".dmg | head -n1)" >/dev/null
+ditto "$mnt/NeoDesk Client.app" "$OLD_APP"
+hdiutil detach "$mnt" -force >/dev/null
+xattr -cr "$OLD_APP" || true
+sudo "$OLD_APP/Contents/MacOS/service" --write-plists > "$OUT/old-write-plists.log" 2>&1
+jobs_load
+sleep 10
+info "plists of 1.5.0" "$(grep -h -o '/Applications/[^<]*' "$DAEMON" "$AGENT" 2>/dev/null | sort -u | tr '\n' ' ')"
+check "1.5.0's jobs run from NeoDesk Client.app" sh -c "pgrep -fl 'NeoDesk Client.app/Contents/MacOS' | grep -q ."
+mnt="$(mktemp -d)"
+hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$(ls "$NEW_DESKTOP"/neodesk-*-"$ARCH".dmg | head -n1)" >/dev/null
+ditto "$mnt/NeoDesk Desktop.app" "$NEW_APP"
+hdiutil detach "$mnt" -force >/dev/null
+xattr -cr "$NEW_APP" || true
+start_app "$NEW_APP"
+check "with 1.5.0's jobs running, the old bundle stays at the first start" test -d "$OLD_APP"
+shots daemon-before-install "NeoDesk"
+quit_app "NeoDesk Desktop"
+sudo "$NEW_APP/Contents/MacOS/service" --write-plists > "$OUT/new-write-plists.log" 2>&1
+jobs_load
+sleep 10
+info "plists after the install" "$(grep -h -o '/Applications/[^<]*' "$DAEMON" "$AGENT" 2>/dev/null | sort -u | tr '\n' ' ')"
+check "the plists start NeoDesk Desktop.app" sh -c "grep -q 'NeoDesk Desktop.app' '$DAEMON' && grep -q 'NeoDesk Desktop.app' '$AGENT' && ! grep -q 'NeoDesk Client.app' '$DAEMON' '$AGENT'"
+start_app "$NEW_APP"
+sleep 10
+check "with the jobs on the new bundle, the old bundle is removed" test ! -e "$OLD_APP"
+check "no process of NeoDesk Client.app runs after the install" test -z "$(app_processes "NeoDesk Client")"
+check "the service runs from NeoDesk Desktop.app" sh -c "pgrep -fl 'NeoDesk Desktop.app/Contents/MacOS/service' | grep -q ."
+check "NeoDesk Desktop with its service joins the server" joined "$NEW_ID"
+shots daemon-after-install "NeoDesk"
+quit_app "NeoDesk Desktop"
+sudo launchctl bootout system "$DAEMON" >/dev/null 2>&1 || true
+sudo launchctl bootout "gui/$uid" "$AGENT" >/dev/null 2>&1 || true
+sudo rm -f "$DAEMON" "$AGENT"
+sudo pkill -f 'NeoDesk Desktop.app/Contents/MacOS' 2>/dev/null || true
+
 # --- Companion: NeoDesk Support Agent 0.0.12 -> NeoDesk Companion ---
 # The way the console's install script put it on a Mac: the bundle of the
 # tarball as /Applications/NeoDesk Support Agent.app.
