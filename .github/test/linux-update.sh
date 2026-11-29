@@ -33,7 +33,7 @@ sys.exit(0 if (datetime.datetime.now(datetime.timezone.utc) - seen).total_second
 }
 join_once() { # name, id
   sudo pkill -f 'neodesk --server' 2>/dev/null || true
-  sudo -H nohup xvfb-run -a neodesk --server > "$OUT/server-$1.log" 2>&1 &
+  sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root nohup xvfb-run -a neodesk --server > "$OUT/server-$1.log" 2>&1 &
   if joined "$2"; then record PASS "$1 joins the server"; else record FAIL "$1 joins the server"; fi
   sudo pkill -f 'neodesk --server' 2>/dev/null || true
   sleep 3
@@ -57,11 +57,11 @@ sudo apt-get update -qq >/dev/null
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb "$old_deb" > "$OUT/apt-old.log" 2>&1
 check "old deb installed" dpkg -s neodesk
 check "neodesk.service runs" systemctl is-active --quiet neodesk
-sudo -H neodesk --option custom-rendezvous-server 127.0.0.1
-sudo -H neodesk --option key "$KEY"
-sudo -H neodesk --option rename-test-marker kept
+sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root neodesk --option custom-rendezvous-server 127.0.0.1
+sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root neodesk --option key "$KEY"
+sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root neodesk --option rename-test-marker kept
 sleep 5
-OLD_ID="$(sudo -H neodesk --get-id | tail -n1)"
+OLD_ID="$(sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root neodesk --get-id | tail -n1)"
 info "old ID" "$OLD_ID"
 info "root config folders before" "$(sudo ls /root/.config | tr '\n' ' ')"
 join_once "old Desktop" "$OLD_ID"
@@ -73,11 +73,11 @@ check "neodesk.service runs after the update" systemctl is-active --quiet neodes
 check "launcher entry says NeoDesk Desktop" grep -q '^Name=NeoDesk Desktop$' /usr/share/applications/neodesk.desktop
 check "the link handler entry says NeoDesk Desktop" grep -q '^Name=NeoDesk Desktop$' /usr/share/applications/neodesk-link.desktop
 check "the unit says NeoDesk Desktop" sh -c "systemctl cat neodesk | grep -q '^Description=NeoDesk Desktop'"
-NEW_ID="$(sudo -H neodesk --get-id | tail -n1)"
+NEW_ID="$(sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root neodesk --get-id | tail -n1)"
 info "new ID" "$NEW_ID"
 check "same ID after the update" test -n "$NEW_ID" -a "$NEW_ID" = "$OLD_ID"
-check "same server after the update" test "$(sudo -H neodesk --option custom-rendezvous-server | tail -n1)" = 127.0.0.1
-check "a setting is kept (rename-test-marker)" test "$(sudo -H neodesk --option rename-test-marker | tail -n1)" = kept
+check "same server after the update" test "$(sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root neodesk --option custom-rendezvous-server | tail -n1)" = 127.0.0.1
+check "a setting is kept (rename-test-marker)" test "$(sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root neodesk --option rename-test-marker | tail -n1)" = kept
 info "root config folders after" "$(sudo ls /root/.config | tr '\n' ' ')"
 check "the service's config moved to /root/.config/neodeskdesktop" sudo test -f "/root/.config/neodeskdesktop/NeoDesk Desktop2.toml"
 join_once "NeoDesk Desktop" "$NEW_ID"
