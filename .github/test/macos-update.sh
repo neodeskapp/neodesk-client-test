@@ -1,0 +1,214 @@
+#!/bin/bash
+# macOS update test of the rename (test repo only). Installs the last
+# released NeoDesk Client and Support Agent, joins them to a NeoDesk server
+# on this runner, updates them with the new NeoDesk Desktop and NeoDesk
+# Companion builds and checks names, bundle ids, processes, ID, key pair and
+# server. Screenshots go to $OUT, the checks to $OUT/results.txt.
+#
+# Env: ARCH (x86_64|aarch64), LABEL (x64|arm64), OLD (folder with the old
+# release files), NEW_DESKTOP (folder with the new dmg), NEW_COMPANION (the
+# new Companion's tar.gz), SERVER_BIN, OUT, HERE (this folder).
+set -u
+mkdir -p "$OUT"
+RESULTS="$OUT/results.txt"
+: > "$RESULTS"
+record() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" | tee -a "$RESULTS"; }
+check() { # name, command...
+  local name="$1"; shift
+  if "$@" >/dev/null 2>&1; then record PASS "$name"; else record FAIL "$name"; fi
+}
+info() { record INFO "$1" "${2:-}"; }
+windows() { swift "$HERE/windows.swift" "$@" 2>/dev/null; }
+shots() { # prefix, owner filter
+  local prefix="$1" filter="$2" n=0
+  screencapture -x "$OUT/$prefix-screen.png" || true
+  while IFS=$'\t' read -r id pid owner title layer bounds; do
+    [ "$layer" = "layer=0" ] || continue
+    n=$((n + 1))
+    screencapture -x -o -l "$id" "$OUT/$prefix-window-$n.png" || true
+    info "$prefix window $n" "owner=$owner title=$title $bounds"
+  done < <(windows "$filter")
+}
+plist() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null; }
+config_file() { # app name, file suffix
+  find "$HOME/Library/Preferences" -maxdepth 2 -name "$1$2.toml" 2>/dev/null | head -n1
+}
+toml_value() { grep -E "^$2 = " "$1" 2>/dev/null | head -n1 | sed -E "s/^$2 = '?([^']*)'?$/\1/"; }
+set_options() { # config2 file
+  python3 - "$1" "$SERVER_HOST" "$KEY" <<'PY'
+import sys
+path, host, key = sys.argv[1:]
+text = open(path, encoding="utf-8").read() if __import__("os").path.exists(path) else ""
+lines = [l for l in text.splitlines() if not l.startswith(("custom-rendezvous-server", "key =", "api-server", "rename-test-marker"))]
+add = [f"custom-rendezvous-server = '{host}'", f"key = '{key}'", f"api-server = 'http://{host}:21114'", "rename-test-marker = 'kept'"]
+if "[options]" in lines:
+    i = lines.index("[options]") + 1
+    lines[i:i] = add
+else:
+    lines += ["", "[options]"] + add
+open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+}
+online() { curl -fsS http://127.0.0.1:21114/api/health/detail 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("peers_online", 0))' 2>/dev/null || echo 0; }
+wait_online() { # minimum
+  for _ in $(seq 1 45); do
+    [ "$(online)" -ge "$1" ] && return 0
+    sleep 2
+  done
+  return 1
+}
+peer() { # id -> JSON of the peer
+  local token
+  token="$(curl -fsS -X POST -H 'Content-Type: application/json' \
+    -d "{\"username\":\"admin\",\"password\":\"$ADMIN_PASS\"}" http://127.0.0.1:21114/api/auth/login 2>/dev/null \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or d.get("access_token") or "")' 2>/dev/null)"
+  [ -n "$token" ] && curl -fsS -H "Authorization: Bearer $token" "http://127.0.0.1:21114/api/peers/$1" 2>/dev/null
+}
+quit_app() { osascript -e "quit app \"$1\"" >/dev/null 2>&1 || true; sleep 2; pkill -f "$1.app/Contents/MacOS" 2>/dev/null || true; sleep 1; }
+start_app() { open "$1"; sleep 20; }
+app_processes() { pgrep -fl "$1.app/Contents/MacOS" 2>/dev/null || true; }
+
+# The server, from the release the console runs today.
+ADMIN_PASS="Rename-Test-$(date +%s)"
+SERVER_HOST=127.0.0.1
+mkdir -p "$RUNNER_TEMP/server"
+(cd "$RUNNER_TEMP/server" && METRICS_PUBLIC=Y nohup "$SERVER_BIN" -init-admin-pass "$ADMIN_PASS" \
+  -db ./db.sqlite3 -key-file ./id_ed25519 > server.log 2>&1 &)
+for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:21114/api/health >/dev/null 2>&1 && break; sleep 1; done
+check "server answers /api/health" curl -fsS http://127.0.0.1:21114/api/health
+KEY="$(cat "$RUNNER_TEMP/server/id_ed25519.pub" 2>/dev/null | tr -d '\r\n')"
+info "server key" "$KEY"
+
+# --- Desktop: NeoDesk Client 1.5.0 -> NeoDesk Desktop ---
+OLD_APP="/Applications/NeoDesk Client.app"
+NEW_APP="/Applications/NeoDesk Desktop.app"
+dmg="$(ls "$OLD"/neodesk-*-macos-"$ARCH".dmg | head -n1)"
+mnt="$(mktemp -d)"
+hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null
+ditto "$mnt/NeoDesk Client.app" "$OLD_APP"
+hdiutil detach "$mnt" -force >/dev/null
+xattr -cr "$OLD_APP" || true
+check "old Desktop installed as NeoDesk Client.app" test -d "$OLD_APP"
+start_app "$OLD_APP"
+quit_app "NeoDesk Client"
+old2="$(config_file "NeoDesk Client" 2)"
+[ -n "$old2" ] || old2="$(dirname "$(config_file "NeoDesk Client" "")")/NeoDesk Client2.toml"
+info "old Desktop config" "$old2"
+set_options "$old2"
+start_app "$OLD_APP"
+OLD_ID="$("$OLD_APP/Contents/MacOS/NeoDesk Client" --get-id 2>/dev/null | tail -n1)"
+info "old Desktop ID" "$OLD_ID"
+check "old Desktop joins the server" wait_online 1
+OLD_KEYPAIR="$(toml_value "$(config_file "NeoDesk Client" "")" key_pair | cut -c1-24)"
+shots old-desktop "NeoDesk"
+quit_app "NeoDesk Client"
+
+dmg="$(ls "$NEW_DESKTOP"/neodesk-*-"$ARCH".dmg | head -n1)"
+info "new Desktop dmg" "$(basename "$dmg")"
+mnt="$(mktemp -d)"
+hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null
+info "new dmg holds" "$(ls "$mnt" | tr '\n' ' ')"
+check "the new dmg holds NeoDesk Desktop.app" test -d "$mnt/NeoDesk Desktop.app"
+ditto "$mnt/NeoDesk Desktop.app" "$NEW_APP"
+hdiutil detach "$mnt" -force >/dev/null
+xattr -cr "$NEW_APP" || true
+start_app "$NEW_APP"
+check "bundle id stays sk.neode.neodesk" test "$(plist "$NEW_APP" CFBundleIdentifier)" = "sk.neode.neodesk"
+check "bundle name is NeoDesk Desktop" test "$(plist "$NEW_APP" CFBundleName)" = "NeoDesk Desktop"
+check "executable is NeoDesk Desktop" test -x "$NEW_APP/Contents/MacOS/NeoDesk Desktop"
+info "version" "$(plist "$NEW_APP" CFBundleShortVersionString)"
+owners="$(windows "NeoDesk" | cut -f3 | sort -u | tr '\n' ',')"
+info "window owners (menu bar names)" "$owners"
+check "menu bar name is NeoDesk Desktop" sh -c "printf '%s' '$owners' | grep -q 'NeoDesk Desktop'"
+titles="$(windows "NeoDesk Desktop" | cut -f4 | tr '\n' ',')"
+info "window titles" "$titles"
+NEW_ID="$("$NEW_APP/Contents/MacOS/NeoDesk Desktop" --get-id 2>/dev/null | tail -n1)"
+info "new Desktop ID" "$NEW_ID"
+check "same ID after the update" test -n "$NEW_ID" -a "$NEW_ID" = "$OLD_ID"
+new1="$(config_file "NeoDesk Desktop" "")"
+new2="$(config_file "NeoDesk Desktop" 2)"
+info "new Desktop config" "$new1 | $new2"
+check "the config folder was carried over (key pair)" test -n "$OLD_KEYPAIR" -a "$(toml_value "$new1" key_pair | cut -c1-24)" = "$OLD_KEYPAIR"
+check "same server after the update" grep -q "custom-rendezvous-server = '$SERVER_HOST'" "$new2"
+check "same server key after the update" grep -q "$KEY" "$new2"
+check "a setting of the old app is kept (rename-test-marker)" grep -q "rename-test-marker = 'kept'" "$new2"
+check "NeoDesk Desktop joins the server" wait_online 1
+info "server's peer record" "$(peer "$NEW_ID" | head -c 400)"
+info "processes of the old bundle" "$(app_processes "NeoDesk Client" | tr '\n' ';')"
+check "no process of NeoDesk Client.app runs" test -z "$(app_processes "NeoDesk Client")"
+check "the old bundle NeoDesk Client.app is gone" test ! -e "$OLD_APP"
+shots new-desktop "NeoDesk"
+quit_app "NeoDesk Desktop"
+
+# --- Companion: NeoDesk Support Agent 0.0.12 -> NeoDesk Companion ---
+# The way the console's install script put it on a Mac: the bundle of the
+# tarball as /Applications/NeoDesk Support Agent.app.
+rm -rf "$OLD_APP" "$NEW_APP"
+OLD_C="/Applications/NeoDesk Support Agent.app"
+NEW_C="/Applications/NeoDesk Companion.app"
+tgz="$(ls "$OLD"/NeoDesk-Support-*-macOS-"$LABEL".tar.gz | head -n1)"
+x="$(mktemp -d)"; tar -xzf "$tgz" -C "$x"
+old_bundle="$(find "$x" -maxdepth 3 -name '*.app' -type d | head -n1)"
+info "old Companion tarball holds" "${old_bundle#$x/}"
+ditto "$old_bundle" "$OLD_C"
+xattr -cr "$OLD_C" || true
+start_app "$OLD_C"
+oldexe="$(find "$OLD_C/Contents/MacOS" -maxdepth 1 -type f -perm -u+x ! -name service | head -n1)"
+quit_app "$(basename "$oldexe")"
+oc2="$(config_file "NeoDesk Support Agent" 2)"
+[ -n "$oc2" ] || oc2="$(dirname "$(config_file "NeoDesk Support Agent" "")")/NeoDesk Support Agent2.toml"
+info "old Companion config" "$oc2"
+set_options "$oc2"
+start_app "$OLD_C"
+OLDC_ID="$("$oldexe" --get-id 2>/dev/null | tail -n1)"
+info "old Companion ID" "$OLDC_ID"
+OLDC_KEYPAIR="$(toml_value "$(config_file "NeoDesk Support Agent" "")" key_pair | cut -c1-24)"
+shots old-companion "NeoDesk"
+quit_app "$(basename "$oldexe")"
+
+x="$(mktemp -d)"; tar -xzf "$NEW_COMPANION" -C "$x"
+new_bundle="$(find "$x" -maxdepth 3 -name '*.app' -type d | head -n1)"
+info "new Companion tarball holds" "${new_bundle#$x/}"
+check "the new tarball holds NeoDesk Companion.app" test "$(basename "$new_bundle")" = "NeoDesk Companion.app"
+xattr -cr "$new_bundle" || true
+
+# Started from the download, not installed: no link, then a support link.
+open "$new_bundle"; sleep 20
+info "Companion from the download, no link: windows" "$(windows "NeoDesk" | cut -f3,4 | tr '\t\n' ': ')"
+shots companion-uninstalled "NeoDesk"
+quit_app "NeoDesk Companion"
+"$new_bundle/Contents/MacOS/NeoDesk Companion" "neodesk://support/$SERVER_HOST:21114/ABCDEFGH?http=1" > "$OUT/quick-support.log" 2>&1 &
+sleep 20
+qs="$(windows "NeoDesk" | cut -f3,4 | tr '\t\n' ': ')"
+info "Companion with a support link: windows" "$qs"
+check "a support link opens a window that says NeoDesk Companion" sh -c "printf '%s' '$qs' | grep -q 'NeoDesk Companion'"
+shots companion-quick-support "NeoDesk"
+quit_app "NeoDesk Companion"
+
+ditto "$new_bundle" "$NEW_C"
+xattr -cr "$NEW_C" || true
+start_app "$NEW_C"
+check "Companion bundle id stays sk.neode.neodesk" test "$(plist "$NEW_C" CFBundleIdentifier)" = "sk.neode.neodesk"
+check "Companion bundle name is NeoDesk Companion" test "$(plist "$NEW_C" CFBundleName)" = "NeoDesk Companion"
+owners="$(windows "NeoDesk" | cut -f3 | sort -u | tr '\n' ',')"
+info "Companion window owners" "$owners"
+check "Companion menu bar name is NeoDesk Companion" sh -c "printf '%s' '$owners' | grep -q 'NeoDesk Companion'"
+NEWC_ID="$("$NEW_C/Contents/MacOS/NeoDesk Companion" --get-id 2>/dev/null | tail -n1)"
+info "new Companion ID" "$NEWC_ID"
+check "Companion keeps its ID" test -n "$NEWC_ID" -a "$NEWC_ID" = "$OLDC_ID"
+nc1="$(config_file "NeoDesk Companion" "")"
+nc2="$(config_file "NeoDesk Companion" 2)"
+check "Companion config carried over (key pair)" test -n "$OLDC_KEYPAIR" -a "$(toml_value "$nc1" key_pair | cut -c1-24)" = "$OLDC_KEYPAIR"
+check "Companion keeps its server" grep -q "custom-rendezvous-server = '$SERVER_HOST'" "$nc2"
+check "NeoDesk Companion joins the server" wait_online 1
+check "no process of the old Companion bundle runs" test -z "$(app_processes "NeoDesk Support Agent")"
+check "the old bundle NeoDesk Support Agent.app is gone" test ! -e "$OLD_C"
+shots new-companion "NeoDesk"
+quit_app "NeoDesk Companion"
+
+cp "$RUNNER_TEMP/server/server.log" "$OUT/server.log" 2>/dev/null || true
+echo
+echo "== results"
+cat "$RESULTS"
+grep -q '^FAIL' "$RESULTS" && exit 1
+exit 0

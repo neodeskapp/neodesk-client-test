@@ -1,0 +1,228 @@
+# Update tests of the app rename, in neodeskapp/neodesk-client-test only.
+# The builds come from runs of neodesk-desktop-release.yml and
+# neodesk-companion-release.yml (artifacts only, no release) in the source
+# repository; this workflow installs the last released apps, updates them
+# with those builds and checks the result on macOS (Apple silicon and
+# Intel), Windows and Linux. No secrets.
+name: Rename e2e
+
+on:
+  workflow_dispatch:
+    inputs:
+      desktop_run:
+        description: "Run of neodesk-desktop-release.yml in the source repository"
+        required: true
+      companion_run:
+        description: "Run of the Companion release workflow in the source repository"
+        required: true
+      source_repo:
+        description: "Repository of the runs and of the old releases"
+        default: neodeskapp/neodesk-client
+      old_desktop:
+        description: "Released NeoDesk Client to update from"
+        default: desktop-v1.5.0
+      old_companion:
+        description: "Released Support Agent to update from"
+        default: support-v0.0.12
+      server_ref:
+        description: "NeoDesk server release the apps join"
+        default: v3.6.0
+      jobs:
+        description: "Jobs to run: macos windows linux tests"
+        default: "macos windows linux tests"
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  SRC: ${{ inputs.source_repo }}
+
+jobs:
+  server-darwin:
+    if: contains(inputs.jobs, 'macos')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: neodeskapp/neodesk
+          ref: ${{ inputs.server_ref }}
+          path: server
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/neodesk-server/go.mod
+          cache-dependency-path: server/neodesk-server/go.sum
+      - name: Build the server for macOS
+        working-directory: server/neodesk-server
+        run: |
+          set -euo pipefail
+          # The console's web app is not needed to join; the binary embeds an empty one.
+          mkdir -p console/webui/dist
+          [ -n "$(ls -A console/webui/dist)" ] || echo '<!doctype html><title>NeoDesk</title>' > console/webui/dist/index.html
+          for arch in arm64 amd64; do
+            CGO_ENABLED=0 GOOS=darwin GOARCH=$arch go build -trimpath -o "../../neodesk-server-darwin-$arch" .
+          done
+          ls -la ../../neodesk-server-darwin-*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neodesk-server-darwin
+          path: neodesk-server-darwin-*
+
+  macos:
+    needs: server-darwin
+    if: contains(inputs.jobs, 'macos')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, arch: aarch64, label: arm64, goarch: arm64 }
+          - { os: macos-15-intel, arch: x86_64, label: x64, goarch: amd64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/test
+      - uses: actions/download-artifact@v4
+        with:
+          name: neodesk-server-darwin
+          path: server
+      - name: Fetch the old releases and the new builds
+        run: |
+          set -euo pipefail
+          gh release download "${{ inputs.old_desktop }}" -R "$SRC" -D old -p "neodesk-*-macos-${{ matrix.arch }}.dmg"
+          gh release download "${{ inputs.old_companion }}" -R "$SRC" -D old -p "*-macOS-${{ matrix.label }}.tar.gz" -p "*macos-${{ matrix.arch }}.tar.gz" || true
+          gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n "neodesk-unsigned-macos-${{ matrix.arch }}" -D new-desktop
+          gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D new-companion
+          find old new-desktop new-companion -type f | sort
+      - name: Update test
+        env:
+          ARCH: ${{ matrix.arch }}
+          LABEL: ${{ matrix.label }}
+          OLD: ${{ github.workspace }}/old
+          NEW_DESKTOP: ${{ github.workspace }}/new-desktop
+          OUT: ${{ github.workspace }}/out
+          HERE: ${{ github.workspace }}/.github/test
+        run: |
+          chmod +x server/neodesk-server-darwin-${{ matrix.goarch }}
+          export SERVER_BIN="$PWD/server/neodesk-server-darwin-${{ matrix.goarch }}"
+          export NEW_COMPANION="$(find new-companion -name 'NeoDesk-Companion-*-macOS-${{ matrix.label }}.tar.gz' | head -n1)"
+          bash .github/test/macos-update.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-${{ matrix.label }}-results
+          path: out
+
+  windows:
+    if: contains(inputs.jobs, 'windows')
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/test
+      - name: Fetch the old releases, the server and the new builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release download "${{ inputs.old_desktop }}" -R "$SRC" -D old -p "neodesk-*-windows-x86_64.msi" -p "neodesk-*-windows-x86_64.exe"
+          gh release download "${{ inputs.old_companion }}" -R "$SRC" -D old -p "*-x64.msi" -p "*-x64.exe" -p "*windows-x86_64.msi"
+          gh release download "${{ inputs.server_ref }}" -R neodeskapp/neodesk -D server -p "neodesk-server-windows-amd64.exe"
+          gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n neodesk-windows-installers-x86_64 -D new-desktop
+          gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D new-companion-raw
+          mkdir -p new-companion && find new-companion-raw -type f -exec cp {} new-companion/ \;
+          find old new-desktop new-companion server -type f | sort
+      - name: Update test
+        shell: pwsh
+        env:
+          OLD: ${{ github.workspace }}\old
+          NEW_DESKTOP: ${{ github.workspace }}\new-desktop
+          NEW_COMPANION: ${{ github.workspace }}\new-companion
+          SERVER_EXE: ${{ github.workspace }}\server\neodesk-server-windows-amd64.exe
+          OUT: ${{ github.workspace }}\out
+        run: ./.github/test/windows-update.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-results
+          path: out
+
+  linux:
+    if: contains(inputs.jobs, 'linux')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/test
+      - name: Fetch the old releases, the server and the new builds
+        run: |
+          set -euo pipefail
+          gh release download "${{ inputs.old_desktop }}" -R "$SRC" -D old -p "neodesk-*-linux-x86_64.deb" -p "neodesk-*-linux-x86_64.rpm" -p "neodesk-*-linux-x86_64-suse.rpm"
+          gh release download "${{ inputs.server_ref }}" -R neodeskapp/neodesk -D server -p "neodesk-server-linux-amd64"
+          gh run download "${{ inputs.desktop_run }}" -R "$SRC" -p "neodesk-*-x86_64.deb" -p "neodesk-*-x86_64-rpms" -D new-raw
+          mkdir -p new-desktop && find new-raw -type f -exec cp {} new-desktop/ \;
+          gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D new-companion
+          find old new-desktop new-companion server -type f | sort
+      - name: Update test
+        env:
+          OLD: ${{ github.workspace }}/old
+          NEW_DESKTOP: ${{ github.workspace }}/new-desktop
+          OUT: ${{ github.workspace }}/out
+        run: |
+          chmod +x server/neodesk-server-linux-amd64
+          export SERVER_BIN="$PWD/server/neodesk-server-linux-amd64"
+          export NEW_COMPANION="$(find new-companion -name 'NeoDesk-Companion-*-Linux-x64.tar.gz' | head -n1)"
+          bash .github/test/linux-update.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-results
+          path: out
+
+  # The Rust tests that need no media libraries (hbb_common, with the config
+  # carry-over of the rename, and the std-only files the Windows build tests
+  # by path) and the Flutter tests, on Apple silicon.
+  tests:
+    if: contains(inputs.jobs, 'tests')
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.81"
+      - name: Rust tests of hbb_common
+        run: cargo test --manifest-path libs/hbb_common/Cargo.toml 2>&1 | tee hbb_common-tests.txt
+      - name: Rust tests of the std-only files
+        if: always()
+        run: |
+          set -o pipefail
+          for file in src/onboard/install_file.rs src/onboard/companion_policy.rs src/onboard/grants.rs src/onboard/device_key.rs src/hbbs_http/pairing_proof.rs src/tray_model.rs src/platform/marker_font.rs; do
+            name="$(basename "$file" .rs)"
+            rustc --edition 2021 --test "$file" -o "$RUNNER_TEMP/$name" && "$RUNNER_TEMP/$name"
+          done 2>&1 | tee std-only-tests.txt
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        if: always()
+        with:
+          channel: stable
+          flutter-version: "3.24.5"
+      - name: Bridge files of the build
+        if: always()
+        run: gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n bridge-artifact -D .
+      - name: Flutter tests
+        if: always()
+        working-directory: flutter
+        run: |
+          set -o pipefail
+          flutter pub get
+          flutter test 2>&1 | tee ../flutter-tests.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-test-logs
+          path: "*-tests.txt"
