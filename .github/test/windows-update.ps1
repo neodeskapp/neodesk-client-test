@@ -42,6 +42,13 @@ function Uninstall-Entries {
       Where-Object { $_.DisplayName -like 'NeoDesk*' } | ForEach-Object { "$($_.PSChildName)=$($_.DisplayName) $($_.DisplayVersion)" }
   }
 }
+function Product-Code($name) {
+  foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') {
+    $hit = Get-ChildItem $root -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like '{*}' } | ForEach-Object { Get-ItemProperty $_.PSPath } | Where-Object { $_.DisplayName -eq $name } | Select-Object -First 1
+    if ($hit) { return $hit.PSChildName }
+  }
+  return $null
+}
 function Msi($what, $file, $log, [string[]]$props = @()) {
   $msiArgs = @('/i', "`"$file`"", '/qn', '/norestart', '/l*v', "`"$(Join-Path $env:OUT $log)`"") + $props
   $p = Start-Process msiexec.exe -ArgumentList $msiArgs -Wait -PassThru
@@ -51,6 +58,15 @@ function Msi($what, $file, $log, [string[]]$props = @()) {
 function Online { try { (Invoke-RestMethod http://127.0.0.1:21114/api/health/detail).peers_online } catch { 0 } }
 function Wait-Online($min) { for ($i = 0; $i -lt 45; $i++) { if ((Online) -ge $min) { return $true }; Start-Sleep 2 }; return $false }
 function App($dir) { Join-Path $dir 'neodesk.exe' }
+function Run-Exe($file, $arguments, $seconds = 240) {
+  $p = Start-Process $file -ArgumentList $arguments -PassThru
+  if (-not $p.WaitForExit($seconds * 1000)) { Info "still running after $seconds s" "$file $arguments" }
+}
+function Server-Logs { Copy-Item (Join-Path $srv '*.log') $env:OUT -Force -ErrorAction SilentlyContinue }
+function Processes {
+  Get-CimInstance Win32_Process -Filter "Name='neodesk.exe'" -ErrorAction SilentlyContinue |
+    ForEach-Object { "$($_.ProcessId)/s$($_.SessionId) $($_.CommandLine)" }
+}
 function Opt($dir, $key) { (& (App $dir) --option $key 2>$null | Select-Object -Last 1) }
 function Set-Opt($dir, $key, $value) { & (App $dir) --option $key $value 2>$null | Out-Null }
 function Get-Id($dir) { (& (App $dir) --get-id 2>$null | Select-Object -Last 1) }
@@ -62,7 +78,7 @@ $publicDesktop = "$env:PUBLIC\Desktop"
 $env:METRICS_PUBLIC = 'Y'
 $srv = Join-Path $env:RUNNER_TEMP 'server'; New-Item -ItemType Directory -Force -Path $srv | Out-Null
 $adminPass = "Rename-Test-$(Get-Random)"
-Start-Process -FilePath $env:SERVER_EXE -WorkingDirectory $srv -ArgumentList @('-init-admin-pass', $adminPass, '-db', 'db.sqlite3', '-key-file', 'id_ed25519') -RedirectStandardOutput (Join-Path $srv 'out.log') -RedirectStandardError (Join-Path $srv 'err.log')
+Start-Process -WindowStyle Hidden -FilePath $env:SERVER_EXE -WorkingDirectory $srv -ArgumentList @('-init-admin-pass', $adminPass, '-db', 'db.sqlite3', '-key-file', 'id_ed25519') -RedirectStandardOutput (Join-Path $srv 'out.log') -RedirectStandardError (Join-Path $srv 'err.log')
 for ($i = 0; $i -lt 30; $i++) { try { Invoke-RestMethod http://127.0.0.1:21114/api/health | Out-Null; break } catch { Start-Sleep 1 } }
 Check 'server answers /api/health' { Invoke-RestMethod http://127.0.0.1:21114/api/health }
 $key = (Get-Content (Join-Path $srv 'id_ed25519.pub') -Raw).Trim()
@@ -88,7 +104,11 @@ Set-Opt $oldDir 'rename-test-marker' 'kept'
 Start-Sleep 5
 $oldId = Get-Id $oldDir
 Info 'old Desktop ID' $oldId
+Info 'old Desktop server option' (Opt $oldDir 'custom-rendezvous-server')
+Info 'old Desktop processes' ((Processes) -join ' | ')
 Check 'old Desktop joins the server' { Wait-Online 1 }
+Info 'connections to 21116' ((Get-NetTCPConnection -RemotePort 21116 -ErrorAction SilentlyContinue | ForEach-Object { "$($_.OwningProcess):$($_.State)" }) -join ', ')
+Server-Logs
 Info 'uninstall entries before' ((Uninstall-Entries) -join '; ')
 Shot 'old-desktop'
 
@@ -124,6 +144,7 @@ Check 'same ID after the update' { $newId -and $newId -eq $oldId }
 Check 'same server after the update' { (Opt $newDir 'custom-rendezvous-server') -eq '127.0.0.1' }
 Check 'same server key after the update' { (Opt $newDir 'key') -eq $key }
 Check 'a setting of the old app is kept (rename-test-marker)' { (Opt $newDir 'rename-test-marker') -eq 'kept' }
+Info 'NeoDesk Desktop processes' ((Processes) -join ' | ')
 Check 'NeoDesk Desktop joins the server' { Wait-Online 1 }
 Check 'no process runs from the old folder' { -not (Windows-Of $oldDir) }
 Start-Process (App $newDir); Start-Sleep 15
@@ -132,7 +153,7 @@ Info 'NeoDesk Desktop processes' ($w -join '; ')
 Check 'the window says NeoDesk Desktop' { ($w -join ' ') -match 'NeoDesk Desktop' }
 Shot 'new-desktop'
 Get-Process neodesk -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle } | Stop-Process -Force
-$product = (Get-ItemProperty 'HKLM:\SOFTWARE\NeoDesk Desktop\InstallState\NeoDesk Desktop' -ErrorAction SilentlyContinue).MsiProductCode
+$product = Product-Code 'NeoDesk Desktop'
 Info 'Desktop product code' $product
 Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -Wait
 Check 'Desktop uninstalls' { -not (Get-Service 'NeoDesk Desktop' -ErrorAction SilentlyContinue) }
@@ -208,7 +229,7 @@ Get-Process neodesk -ErrorAction SilentlyContinue | Where-Object { $_.MainWindow
 
 # A fresh silent install of the new MSI, as the console's Silent install
 # tab hands it out.
-$product = (Get-ItemProperty 'HKLM:\SOFTWARE\NeoDesk Companion\InstallState\NeoDesk Companion' -ErrorAction SilentlyContinue).MsiProductCode
+$product = Product-Code 'NeoDesk Companion'
 Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -Wait
 Check 'Companion uninstalls and removes its install-time file' { -not (Test-Path (Join-Path $newCDir 'neodesk-install.txt')) }
 Msi 'new Companion (silent install)' $newC.FullName 'silent-companion.log' ($silent + @('GROUP=Rename test')) | Out-Null
@@ -218,21 +239,21 @@ Info 'install-time file of the silent install' ($file -join ' | ')
 Check 'the silent install writes companion=Y and the properties' { ($file -join "`n") -match 'companion=Y' -and ($file -join "`n") -match 'server=127.0.0.1:21116' }
 Check 'service NeoDesk Companion runs after the silent install' { (Get-Service 'NeoDesk Companion' -ErrorAction Stop).Status -eq 'Running' }
 Check 'the silent install joins the server' { Wait-Online 1 }
-$product = (Get-ItemProperty 'HKLM:\SOFTWARE\NeoDesk Companion\InstallState\NeoDesk Companion' -ErrorAction SilentlyContinue).MsiProductCode
+$product = Product-Code 'NeoDesk Companion'
 if ($product) { Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -Wait }
 
 # --- Desktop installed with its exe: NeoDesk Client 1.5.0 -> NeoDesk Desktop ---
 $oldExe = Get-ChildItem $env:OLD -Filter 'neodesk-*-windows-x86_64.exe' | Select-Object -First 1
 $newExe = Get-ChildItem $env:NEW_DESKTOP -Filter 'neodesk-*-x86_64.exe' | Select-Object -First 1
 Info 'old/new Desktop exe' "$($oldExe.Name) / $($newExe.Name)"
-Start-Process $oldExe.FullName -ArgumentList '--silent-install' -Wait; Start-Sleep 20
+Run-Exe $oldExe.FullName '--silent-install'; Start-Sleep 20
 Check 'exe install: old service NeoDesk Client runs' { (Get-Service 'NeoDesk Client' -ErrorAction Stop).Status -eq 'Running' }
 Set-Opt $oldDir 'custom-rendezvous-server' '127.0.0.1'
 Set-Opt $oldDir 'key' $key
 Set-Opt $oldDir 'rename-test-marker' 'exe-kept'
 $oldExeId = Get-Id $oldDir
 Info 'exe install: uninstall entries before' ((Uninstall-Entries) -join '; ')
-Start-Process $newExe.FullName -ArgumentList '--silent-install' -Wait; Start-Sleep 25
+Run-Exe $newExe.FullName '--silent-install'; Start-Sleep 25
 Check 'exe update: service NeoDesk Desktop runs' { (Get-Service 'NeoDesk Desktop' -ErrorAction Stop).Status -eq 'Running' }
 Check 'exe update: the old service NeoDesk Client is gone' { -not (Get-Service 'NeoDesk Client' -ErrorAction SilentlyContinue) }
 Check 'exe update: the old folder is gone' { -not (Test-Path (App $oldDir)) }
@@ -248,6 +269,7 @@ Shot 'exe-update-desktop'
 
 Copy-Item (Join-Path $srv '*.log') $env:OUT -ErrorAction SilentlyContinue
 
+Server-Logs
 Write-Host "== results"; Get-Content $results
 if (Select-String -Path $results -Pattern '^FAIL' -Quiet) { exit 1 }
 exit 0
