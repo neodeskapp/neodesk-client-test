@@ -1,0 +1,1133 @@
+#!/usr/bin/env python3
+"""End-to-end test of the renamed apps against a console built from server
+main (test repo only). One part per job:
+
+    linux          release import, what the links hand out, an invite through
+                   install.sh, quick support through run.sh, the Viewer
+    win-desktop    an invite on Windows, a session from NeoDesk Desktop and
+                   one from the Viewer
+    win-companion  release import, quick support from the link's file with a
+                   helper's session, the silent install from the console
+    win-pair       a Companion installed by hand, approved from the console
+
+MODE=upgrade makes the invite and the quick support link on the released
+server (SERVER_OLD) first and then uses them on the new one, on the same
+data folder.
+
+The new server reads the releases of the test repository from
+fake_github.py on this machine: the job downloaded them with its own token,
+the server gets none.
+
+Env: PART, MODE, SERVER_NEW, SERVER_OLD, RELEASES (the folder fake_github.py
+serves), REPO (owner/name of the test repository), COMPANION_KEY and
+DESKTOP_KEY (the public halves of the test repository's release keys), OUT.
+"""
+
+import hashlib
+import http.cookiejar
+import io
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+import urllib.error
+import urllib.request
+import zipfile
+from contextlib import contextmanager
+from pathlib import Path
+
+PART = os.environ["PART"]
+MODE = os.environ.get("MODE", "fresh")
+OUT = Path(os.environ["OUT"])
+HERE = Path(__file__).resolve().parent
+WORK = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "console-e2e"
+RELEASES = Path(os.environ["RELEASES"])
+REPO = os.environ["REPO"]
+COMPANION_TAG = os.environ.get("COMPANION_TAG", "companion-v0.0.13")
+DESKTOP_TAG = os.environ.get("DESKTOP_TAG", "desktop-v1.6.0-rc.1")
+OLD_COMPANION_TAG = "support-v0.0.12"
+WINDOWS = os.name == "nt"
+CONSOLE = "http://127.0.0.1:3375"
+API = "http://127.0.0.1:21114"
+FILE_HOST = "127.0.0.1_3375_http"
+ADMIN_PASS = f"E2e-Console-{random.randrange(10**8, 10**9)}!x"
+HOSTS = Path(r"C:\Windows\System32\drivers\etc\hosts") if WINDOWS else Path("/etc/hosts")
+HOSTS_LINE = "127.0.0.1 api.github.com github.com # neodesk-fake-github"
+CA_NAME = "NeoDesk test job CA (not GitHub)"
+
+OUT.mkdir(parents=True, exist_ok=True)
+WORK.mkdir(parents=True, exist_ok=True)
+RESULTS = OUT / "results.txt"
+RESULTS.write_text("", encoding="utf-8")
+(WORK / "admin-password").write_text(ADMIN_PASS, encoding="utf-8")
+
+
+def record(kind, name, detail=""):
+    line = f"{kind}\t{name}\t{' '.join(str(detail).split())[:1500]}"
+    with RESULTS.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    print(line, flush=True)
+
+
+def check(name, ok, detail=""):
+    record("PASS" if ok else "FAIL", name, detail)
+    return bool(ok)
+
+
+def info(name, detail=""):
+    record("INFO", name, detail)
+
+
+@contextmanager
+def section(name):
+    """One part of the run: what goes wrong in it fails it and the run goes on."""
+    print(f"== {name}", flush=True)
+    try:
+        yield
+    except Exception as err:  # noqa: BLE001
+        traceback.print_exc()
+        record("FAIL", f"{name}: stopped", repr(err))
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def run(cmd, timeout=120, **kw):
+    """Runs a command; (exit code, output), -1 when it ran too long."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout, **kw)
+        text = (p.stdout or b"").decode("utf-8", "replace") + (p.stderr or b"").decode("utf-8", "replace")
+        return p.returncode, text
+    except subprocess.TimeoutExpired as err:
+        text = ((err.stdout or b"") + (err.stderr or b"")).decode("utf-8", "replace")
+        return -1, text + f"\n(still running after {timeout} s)"
+
+
+def wait_for(test, seconds, every=3):
+    deadline = time.time() + seconds
+    while True:
+        try:
+            value = test()
+        except Exception:  # noqa: BLE001
+            value = None
+        if value:
+            return value
+        if time.time() >= deadline:
+            return None
+        time.sleep(every)
+
+
+# --- HTTP ---------------------------------------------------------------
+
+class Console:
+    """A signed-in browser as far as the API goes: cookies and the CSRF token."""
+
+    def __init__(self, base=CONSOLE):
+        self.base = base
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.csrf = ""
+
+    def raw(self, method, path, body=None, timeout=120):
+        headers = {"Accept": "application/json"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        if self.csrf:
+            headers["X-CSRF-Token"] = self.csrf
+        req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                return resp.status, resp.headers, resp.read()
+        except urllib.error.HTTPError as err:
+            return err.code, err.headers, err.read()
+
+    def json(self, method, path, body=None, timeout=120):
+        status, _, data = self.raw(method, path, body, timeout)
+        try:
+            return status, json.loads(data.decode("utf-8", "replace"))
+        except ValueError:
+            return status, {"_text": data.decode("utf-8", "replace")[:400]}
+
+    def login(self, user="admin", password=ADMIN_PASS):
+        _, page = self.json("GET", "/api/auth/login-page")
+        self.csrf = page.get("csrfToken", "")
+        status, answer = self.json("POST", "/api/auth/login", {"username": user, "password": password})
+        _, page = self.json("GET", "/api/auth/login-page")
+        self.csrf = page.get("csrfToken", self.csrf)
+        return status == 200 and answer.get("success") is True
+
+
+def http(url, method="GET", body=None, headers=None, timeout=300):
+    """A request without a session: (status, headers, body)."""
+    data = None
+    headers = dict(headers or {})
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.headers, resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, err.headers, err.read()
+
+
+def http_json(url, **kw):
+    status, _, data = http(url, **kw)
+    try:
+        return status, json.loads(data.decode("utf-8", "replace"))
+    except ValueError:
+        return status, {"_text": data.decode("utf-8", "replace")[:300]}
+
+
+def file_name_of(headers):
+    m = re.search(r'filename="([^"]+)"', headers.get("Content-Disposition", "") or "")
+    return m.group(1) if m else ""
+
+
+# --- the server ----------------------------------------------------------
+
+SRV = WORK / "server"
+
+
+class Server:
+    def __init__(self, binary, label, extra_env=None):
+        self.binary, self.label, self.extra = str(binary), label, dict(extra_env or {})
+        self.proc = None
+        self.log = OUT / f"server-{label}.log"
+
+    def start(self):
+        SRV.mkdir(parents=True, exist_ok=True)
+        env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN", "NEODESK_GITHUB_TOKEN")}
+        env.update({"DATA_DIR": str(SRV / "console"), "METRICS_PUBLIC": "Y"})
+        env.update(self.extra)
+        self.out = self.log.open("ab")
+        self.proc = subprocess.Popen(
+            [self.binary, "-init-admin-pass", ADMIN_PASS, "-db", "db.sqlite3", "-key-file", "id_ed25519"],
+            cwd=SRV, env=env, stdout=self.out, stderr=subprocess.STDOUT,
+        )
+        up = wait_for(lambda: http(API + "/api/health", timeout=5)[0] == 200, 120, 1)
+        console = wait_for(lambda: http(CONSOLE + "/api/auth/login-page", timeout=5)[0] == 200, 120, 1)
+        check(f"the {self.label} server answers on its API port and its console", bool(up and console))
+        _, version = run([self.binary, "-version"], 30)
+        info(f"{self.label} server", version.strip())
+
+    def stop(self):
+        if not self.proc:
+            return
+        self.proc.terminate()
+        try:
+            self.proc.wait(30)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(30)
+        self.out.close()
+        self.proc = None
+        wait_for(lambda: http(API + "/api/health", timeout=3)[0] != 200, 20, 1)
+        time.sleep(2)
+
+
+def server_key():
+    return (SRV / "id_ed25519.pub").read_text(encoding="utf-8").strip()
+
+
+def api_token():
+    """A token of the server's own API (port 21114), for its peer records."""
+    _, answer = http_json(API + "/api/auth/login", method="POST", body={"username": "admin", "password": ADMIN_PASS})
+    return answer.get("token") or answer.get("access_token") or ""
+
+
+def peer(device_id):
+    token = api_token()
+    status, answer = http_json(API + f"/api/peers/{device_id}", headers={"Authorization": f"Bearer {token}"})
+    return answer if status == 200 else None
+
+
+def online(device_id, seconds=150):
+    """The server saw the device online in the last two minutes."""
+    import datetime
+
+    def seen():
+        record_ = peer(device_id)
+        if not record_ or not record_.get("last_online"):
+            return False
+        stamp = datetime.datetime.fromisoformat(str(record_["last_online"]).replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+        return (datetime.datetime.now(datetime.timezone.utc) - stamp).total_seconds() < 120
+
+    return bool(wait_for(seen, seconds, 3))
+
+
+# --- the stand-in for GitHub ---------------------------------------------
+
+FAKE = WORK / "fake-github"
+fake_proc = None
+
+
+def fake_github_on():
+    global fake_proc
+    code, out = run([sys.executable, str(HERE / "fake_github.py"), "make-cert", str(FAKE)], 120)
+    if code != 0:
+        raise RuntimeError(f"make-cert: {out[-400:]}")
+    extra = {}
+    if WINDOWS:
+        code, out = run(["certutil", "-addstore", "-f", "Root", str(FAKE / "ca.pem")], 60)
+        info("certutil -addstore", f"exit {code}")
+        with HOSTS.open("a", encoding="ascii") as f:
+            f.write("\n" + HOSTS_LINE + "\n")
+        run(["ipconfig", "/flushdns"], 30)
+        fake_proc = subprocess.Popen(
+            [sys.executable, str(HERE / "fake_github.py"), "serve", str(RELEASES), str(FAKE), "443"],
+            stdout=(OUT / "fake-github.log").open("ab"), stderr=subprocess.STDOUT,
+        )
+    else:
+        bundle = FAKE / "bundle.pem"
+        bundle.write_bytes(Path("/etc/ssl/certs/ca-certificates.crt").read_bytes() + b"\n" + (FAKE / "ca.pem").read_bytes())
+        extra["SSL_CERT_FILE"] = str(bundle)
+        run(["sudo", "sh", "-c", f"echo '{HOSTS_LINE}' >> /etc/hosts"], 30)
+        fake_proc = subprocess.Popen(
+            ["sudo", "python3", str(HERE / "fake_github.py"), "serve", str(RELEASES), str(FAKE), "443"],
+            stdout=(OUT / "fake-github.log").open("ab"), stderr=subprocess.STDOUT,
+        )
+    wait_for(lambda: (FAKE / "ready").exists(), 30, 1)
+    # The names lead here now, with a certificate this job trusts.
+    import ssl
+
+    context = ssl.create_default_context(cafile=str(FAKE / "ca.pem"))
+    try:
+        with urllib.request.urlopen(f"https://api.github.com/repos/{REPO}/releases?per_page=30", timeout=20, context=context) as resp:
+            tags = [r.get("tag_name") for r in json.loads(resp.read())]
+    except Exception as err:  # noqa: BLE001
+        tags = repr(err)
+    check("api.github.com on this machine serves the test repository's releases", isinstance(tags, list) and COMPANION_TAG in tags, tags)
+    return extra
+
+
+def fake_github_off():
+    global fake_proc
+    try:
+        text = HOSTS.read_text(encoding="utf-8", errors="replace")
+        kept = "\n".join(line for line in text.splitlines() if "neodesk-fake-github" not in line) + "\n"
+        if kept != text:
+            if WINDOWS:
+                HOSTS.write_text(kept, encoding="ascii", errors="replace")
+                run(["certutil", "-delstore", "Root", CA_NAME], 60)
+            else:
+                run(["sudo", "sed", "-i", "/neodesk-fake-github/d", "/etc/hosts"], 30)
+    except Exception as err:  # noqa: BLE001
+        info("hosts file not put back", repr(err))
+    if fake_proc:
+        if WINDOWS:
+            fake_proc.kill()
+        else:
+            run(["sudo", "pkill", "-f", "fake_github.py"], 30)
+        fake_proc = None
+    log = FAKE / "requests.log"
+    if log.exists():
+        shutil.copy(log, OUT / "fake-github-requests.log")
+
+
+def fake_requests():
+    log = FAKE / "requests.log"
+    return log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else []
+
+
+# --- the releases the job fetched ----------------------------------------
+
+def release_dir(tag):
+    return RELEASES / REPO / tag
+
+
+def companion_manifest():
+    return json.loads((release_dir(COMPANION_TAG) / "manifest.json").read_text(encoding="utf-8"))
+
+
+def companion_asset(platform, arch, ext):
+    """The manifest's entry of the Companion's file for a system: (name, sha256)."""
+    arch = {"x64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
+    for a in companion_manifest()["assets"]:
+        if a.get("platform") == platform and a.get("arch") == arch and a["name"].lower().endswith("." + ext):
+            return a["name"], a["sha256"].lower()
+    return "", ""
+
+
+def desktop_sums():
+    out = {}
+    for line in (release_dir(DESKTOP_TAG) / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            out[parts[1].lstrip("*")] = parts[0].lower()
+    return out
+
+
+DESKTOP_FILES = {
+    ("windows", "x64", "exe"): r"^neodesk-.*-windows-x86_64\.exe$",
+    ("windows", "arm64", "exe"): r"^neodesk-.*-windows-aarch64\.exe$",
+    ("macos", "arm64", "dmg"): r"^neodesk-.*-macos-aarch64\.dmg$",
+    ("macos", "x64", "dmg"): r"^neodesk-.*-macos-x86_64\.dmg$",
+    ("linux", "x64", "deb"): r"^neodesk-.*-linux-x86_64\.deb$",
+    ("linux", "x64", "rpm"): r"^neodesk-.*-linux-x86_64\.rpm$",
+    ("linux", "arm64", "deb"): r"^neodesk-.*-linux-aarch64\.deb$",
+    ("linux", "arm64", "rpm"): r"^neodesk-.*-linux-aarch64\.rpm$",
+}
+
+
+def desktop_asset(system, arch, fmt):
+    pattern = DESKTOP_FILES.get((system, arch, fmt))
+    for name, digest in desktop_sums().items():
+        if pattern and re.match(pattern, name):
+            return name, digest
+    return "", ""
+
+
+# --- what both systems do through the console -----------------------------
+
+def sign_in(label):
+    c = Console()
+    ok = wait_for(c.login, 30, 3)
+    check(f"the first admin signs in to the {label} console", bool(ok))
+    return c
+
+
+def make_invite(c, name):
+    status, answer = c.json("POST", "/api/onboard/invites", {"name": name, "lifetime_hours": 24, "uses": 1})
+    check(f"the console makes an invite ({name})", status == 201 and answer.get("code"), f"HTTP {status} link {answer.get('link')} deep link {answer.get('deep_link')}")
+    return answer
+
+
+def make_support(c, name):
+    status, answer = c.json("POST", "/api/support/sessions", {"name": name})
+    check(f"the console makes a quick support link ({name})", status == 201 and answer.get("code"), f"HTTP {status} link {answer.get('link')} deep link {answer.get('deep_link')}")
+    return answer
+
+
+def old_server_phase(old_binary, want_release):
+    """The released server on the fresh data folder: an invite, a quick
+    support link and, where the part imports releases, the Support Agent
+    release through the old path."""
+    made = {}
+    old = Server(old_binary, "old")
+    old.start()
+    try:
+        c = sign_in("old")
+        made["invite"] = make_invite(c, "Old invite")
+        made["support"] = make_support(c, "Old link person")
+        for kind in ("invite", "support"):
+            status, page = http_json(f"{CONSOLE}/api/onboard/public/{made[kind]['code']}")
+            info(f"old server: the {kind} link's page", f"HTTP {status} kind {page.get('kind')} files {[d.get('file') for d in page.get('downloads', [])][:3]}")
+        if want_release:
+            status, answer = c.json("POST", "/api/agent-releases/sync", {}, timeout=900)
+            check("old server: imports the Support Agent release through /api/agent-releases/sync", status == 201 and answer.get("tag") == OLD_COMPANION_TAG, f"HTTP {status} {answer.get('tag') or answer.get('error')}")
+        info("old server: data folder", sorted(p.name for p in (SRV / "console").rglob("*") if p.is_dir())[:40])
+    finally:
+        old.stop()
+    return made
+
+
+def import_old_release(c):
+    """c, the old names: the public support-v0.0.12 from GitHub, checked with
+    the key the server has built in."""
+    status, answer = c.json("POST", "/api/companion-releases/sync", {}, timeout=900)
+    manifest = answer.get("manifest") or {}
+    check("c: the console imports the public support-v0.0.12 (old tag, old sku, old file names)",
+          status == 201 and answer.get("tag") == OLD_COMPANION_TAG and manifest.get("sku") == "neodesk-support",
+          f"HTTP {status} tag {answer.get('tag')} sku {manifest.get('sku')} error {answer.get('error')} files {[a.get('name') for a in manifest.get('assets', [])][:4]}")
+    status, signing = c.json("GET", "/api/companion-releases/signing-status")
+    info("release key before the test key is set", signing)
+
+
+def listed_releases(c):
+    status, answer = c.json("GET", "/api/companion-releases")
+    return [r.get("tag") for r in answer.get("releases", [])] if status == 200 else []
+
+
+def import_new_release(c):
+    """c, the new names: the test repository's companion-v0.0.13, checked
+    with its own key (NEODESK_COMPANION_RELEASE_REPO and _PUBLIC_KEY)."""
+    before = listed_releases(c)
+    check("c: the release imported before is still listed after the restart", OLD_COMPANION_TAG in before, before)
+    status, signing = c.json("GET", "/api/companion-releases/signing-status")
+    info("release key with NEODESK_COMPANION_RELEASE_PUBLIC_KEY set", signing)
+    seen = len(fake_requests())
+    status, answer = c.json("POST", "/api/companion-releases/sync", {}, timeout=900)
+    manifest = answer.get("manifest") or {}
+    check(f"c: the console imports {COMPANION_TAG} (new tag, sku neodesk-companion, NeoDesk-Companion file names)",
+          status == 201 and answer.get("tag") == COMPANION_TAG and manifest.get("sku") == "neodesk-companion",
+          f"HTTP {status} tag {answer.get('tag')} sku {manifest.get('sku')} error {answer.get('error')}")
+    names = sorted(a.get("name", "") for a in manifest.get("assets", []))
+    check("c: the imported manifest lists the twelve NeoDesk-Companion files",
+          len(names) == 12 and all(n.startswith("NeoDesk-Companion-") for n in names), names)
+    asked = fake_requests()[seen:]
+    check("c: the import read the release from the stand-in for GitHub, without a token",
+          any("/releases?per_page=30" in line for line in asked) and not any("auth=yes" in line for line in asked),
+          f"{len(asked)} requests, first: {asked[:2]}")
+    tags = listed_releases(c)
+    check("c: both releases are listed, the new one first", tags[:2] == [COMPANION_TAG, OLD_COMPANION_TAG], tags)
+    status, again = c.json("POST", "/api/companion-releases/sync", {}, timeout=300)
+    check("c: a second import of the same release is refused (409)", status == 409, f"HTTP {status} {again.get('error')}")
+    status, _ = c.json("GET", "/api/agent-releases")
+    check("the old path /api/agent-releases is gone (console and CLI only)", status == 404, f"HTTP {status}")
+    status, setup = c.json("GET", "/api/panel/companion/setup")
+    release = setup.get("release") or {}
+    check("the Silent install tab offers the MSI of the new release",
+          release.get("tag") == COMPANION_TAG and any(p.get("name", "").startswith("NeoDesk-Companion-") and p.get("name", "").endswith("-x64.msi") for p in release.get("packages", [])),
+          f"{release} server {setup.get('server')}")
+    status, portal = c.json("GET", "/api/portal/installers")
+    urls = [i.get("url", "") for i in portal.get("installers", [])]
+    check("the download page lists the new release's files under /downloads/companion/",
+          portal.get("release") == COMPANION_TAG and urls and all(f"/downloads/companion/{COMPANION_TAG}/NeoDesk-Companion-" in u for u in urls),
+          f"release {portal.get('release')} {len(urls)} files, first {urls[:1]}")
+    name, digest = companion_asset("windows", "x86_64", "exe")
+    for path, what in ((f"/downloads/companion/{COMPANION_TAG}/{name}", "the new download address"),
+                       (f"/downloads/generic-agent/{COMPANION_TAG}/{name}", "the old download address /downloads/generic-agent/ (links people saved)"),
+                       (f"/downloads/generic-agent/{OLD_COMPANION_TAG}/NeoDesk-Support-0.0.12-x64.exe", "the old address of an old release's file")):
+        status, _, body = http(CONSOLE + path)
+        ok = status == 200 and (OLD_COMPANION_TAG in path or sha256(body) == digest)
+        check(f"{what} serves the file", ok, f"HTTP {status} {len(body)} bytes {path}")
+    return portal
+
+
+def wait_for_releases(code_support, code_join):
+    """A server that kept releases from before the restart serves them while
+    it looks again; wait until the links name the test releases."""
+    def fresh():
+        _, support = http_json(f"{CONSOLE}/api/onboard/public/{code_support}")
+        _, join = http_json(f"{CONSOLE}/api/onboard/public/{code_join}")
+        s = {d.get("version") for d in support.get("downloads", []) if d.get("os") == "windows"}
+        j = {d.get("version") for d in join.get("downloads", [])}
+        return s == {COMPANION_TAG.split("-v", 1)[1]} and j == {DESKTOP_TAG.split("-v", 1)[1]}
+    return bool(wait_for(fresh, 120, 5))
+
+
+def support_page(code, label, systems=None):
+    """d: what the quick support link hands out, file by file."""
+    status, page = http_json(f"{CONSOLE}/api/onboard/public/{code}")
+    check(f"d: {label}'s page answers as a quick support link", status == 200 and page.get("kind") == "support", f"HTTP {status} {page.get('kind')} {page.get('release_error', '')}")
+    files = {}
+    version = COMPANION_TAG.split("-v", 1)[1]
+    for d in page.get("downloads", []):
+        system, arch, fmt = d.get("os"), d.get("arch"), d.get("format")
+        if systems and system not in systems:
+            continue
+        status, headers, body = http(CONSOLE + d["url"])
+        name = file_name_of(headers)
+        want_name, want_sha = companion_asset(system, arch, fmt)
+        ok = (status == 200 and name == f"NeoDesk-QuickSupport-{FILE_HOST}-{code}.{fmt}" and want_sha
+              and sha256(body) == want_sha and d.get("version") == version)
+        check(f"d: {label} hands out the Companion's file for {system} {arch} under the quick support name", ok,
+              f"HTTP {status} served as {name}, {len(body)} bytes, is {want_name or 'no Companion file'}: {sha256(body) == want_sha}, version {d.get('version')}")
+        files[(system, arch, fmt)] = (name, body)
+    wanted = {("windows", "x64", "exe"), ("windows", "arm64", "exe"), ("macos", "arm64", "dmg"), ("macos", "x64", "dmg"),
+              ("linux", "x64", "tar.gz"), ("linux", "arm64", "tar.gz")}
+    if not systems:
+        check("d: the link offers Windows, macOS and Linux, each for x64 and arm64", set(files) == wanted, sorted(files))
+    info(f"d: {label}", f"run command {page.get('run_command')} deep link {page.get('deep_link')}")
+    return page, files
+
+
+def invite_page(code, label, system, arch, fmt):
+    """a: the invite's page and its package for this system."""
+    status, page = http_json(f"{CONSOLE}/api/onboard/public/{code}")
+    check(f"a: {label}'s page answers as an invite", status == 200 and page.get("kind") == "join", f"HTTP {status} {page.get('kind')} {page.get('release_error', '')}")
+    info(f"a: {label} offers", [f"{d.get('os')}/{d.get('arch')}/{d.get('format')} {d.get('version')}" for d in page.get("downloads", [])])
+    for d in page.get("downloads", []):
+        if (d.get("os"), d.get("arch"), d.get("format")) != (system, arch, fmt):
+            continue
+        status, headers, body = http(CONSOLE + d["url"])
+        name = file_name_of(headers)
+        want_name, want_sha = desktop_asset(system, arch, fmt)
+        check(f"a: {label} hands out NeoDesk Desktop for {system} {arch} under the setup name",
+              status == 200 and name == f"NeoDesk-Setup-{FILE_HOST}-{code}.{fmt}" and want_sha and sha256(body) == want_sha,
+              f"HTTP {status} served as {name}, {len(body)} bytes, is {want_name}: {sha256(body) == want_sha}, version {d.get('version')}")
+        return page, name, body
+    check(f"a: {label} offers a package for {system} {arch} {fmt}", False)
+    return page, "", b""
+
+
+def device_of(c, device_id):
+    status, answer = c.json("GET", f"/api/devices/{device_id}")
+    if status != 200:
+        return None
+    return answer.get("data") or answer.get("device") or answer
+
+
+def device_listed(c, device_id):
+    status, answer = c.json("GET", "/api/devices")
+    devices = (answer.get("data") or {}).get("devices") or answer.get("devices") or []
+    return next((d for d in devices if str(d.get("id")) == str(device_id)), None)
+
+
+def short(value, keys=("id", "hostname", "display_name", "note", "status", "online", "device_type", "platform", "version", "folder_id", "approved", "banned")):
+    if not isinstance(value, dict):
+        return value
+    return {k: value[k] for k in keys if k in value}
+
+
+def viewer_session(device_id, device_password, label):
+    """f: the Viewer in a browser. Returns what viewer.py reports."""
+    pw = WORK / f"{label}-device-password"
+    pw.write_text(device_password, encoding="utf-8")
+    code, out = run([sys.executable, str(HERE / "viewer.py"), CONSOLE, "admin", str(WORK / "admin-password"), str(device_id), str(pw), str(OUT), label], 420)
+    (OUT / f"{label}.json").write_text(out, encoding="utf-8")
+    try:
+        report = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        info(f"{label}: viewer.py", f"exit {code} {out[-600:]}")
+        return {}
+    info(f"{label}: notes", report.get("notes"))
+    info(f"{label}: the page said", report.get("text", "")[:500])
+    info(f"{label}: remote sessions in the console during the session", report.get("sessions"))
+    return report
+
+
+# --- Windows -------------------------------------------------------------
+
+PF = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+
+
+def ps(script, timeout=120):
+    return run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout)[1].strip()
+
+
+def shot(name):
+    if WINDOWS:
+        ps("Add-Type -AssemblyName System.Windows.Forms, System.Drawing; "
+           "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; "
+           "$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; "
+           "$g = [System.Drawing.Graphics]::FromImage($bmp); "
+           "$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); "
+           f"$bmp.Save('{OUT / (name + '.png')}', [System.Drawing.Imaging.ImageFormat]::Png)", 60)
+    else:
+        run(["import", "-display", ":99", "-window", "root", str(OUT / f"{name}.png")], 60)
+
+
+def service(name):
+    return ps(f"(Get-Service -Name '{name}' -ErrorAction SilentlyContinue).Status")
+
+
+def windows():
+    return ps("Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -and ($_.ProcessName -like 'neodesk*') } | "
+              "ForEach-Object { \"$($_.ProcessName):$($_.MainWindowTitle)\" }").splitlines()
+
+
+def processes():
+    return ps("Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'neodesk*' -and $_.Name -notlike 'neodesk-server*' } | "
+              "ForEach-Object { \"$($_.ProcessId)/s$($_.SessionId) $($_.CommandLine)\" }").splitlines()
+
+
+def cli(folder, *args, timeout=60):
+    code, out = run([str(Path(folder) / "neodesk.exe"), *args], timeout)
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def ui(action, title, name="", text="", kind="", index=0):
+    cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HERE / "ui.ps1"), "-Action", action, "-Title", title]
+    if name:
+        cmd += ["-Name", name]
+    if text:
+        cmd += ["-Text", text]
+    if kind:
+        cmd += ["-Type", kind]
+    if index:
+        cmd += ["-Index", str(index)]
+    return run(cmd, 90)
+
+
+def ui_dump(title, file):
+    code, out = ui("dump", title)
+    (OUT / file).write_text(out, encoding="utf-8")
+    names = [line.split("\t")[1] for line in out.splitlines() if line.count("\t") >= 2 and line.split("\t")[1]]
+    info(f"window {title!r} as accessibility sees it ({file})", f"exit {code}, {len(names)} named elements: {names[:40]}")
+    return out
+
+
+def kill_tree(pid):
+    run(["taskkill", "/PID", str(pid), "/T", "/F"], 30)
+
+
+def win_desktop(c, invite, label):
+    """a on Windows: the invite's setup file installs NeoDesk Desktop, which
+    joins; then f: a session from Desktop and one from the Viewer."""
+    code = invite["code"]
+    page, name, body = invite_page(code, label, "windows", "x64", "exe")
+    if not body:
+        return
+    setup = WORK / name
+    setup.write_bytes(body)
+    exit_code, out = run([str(setup), "--silent-install"], 420)
+    info("a: setup file --silent-install", f"exit {exit_code} {out[-300:]}")
+    folder = PF / "NeoDesk Desktop"
+    check("a: the setup file installs NeoDesk Desktop with its service",
+          bool(wait_for(lambda: service("NeoDesk Desktop") == "Running", 90, 3)) and (folder / "neodesk.exe").exists(),
+          f"service {service('NeoDesk Desktop')}")
+    time.sleep(8)
+    device_id = cli(folder, "--get-id")
+    info("a: this computer's ID", device_id)
+    listed = device_listed(c, device_id)
+    info("a: in the device list right after the silent install", short(listed))
+    if not listed:
+        # A silent install hands the invite to nobody; the installed app joins with it.
+        exit_code, out = run([str(folder / "neodesk.exe"), "--join", invite["link"]], 180)
+        info("a: neodesk.exe --join <invite link>", f"exit {exit_code} {out.strip()[-400:]}")
+    listed = wait_for(lambda: device_listed(c, device_id), 60, 3)
+    check("a: the computer shows up in the console's device list", bool(listed), short(listed))
+    device = device_of(c, device_id)
+    info("a: the device as the console shows it", short(device))
+    rendezvous, key, api = cli(folder, "--option", "custom-rendezvous-server"), cli(folder, "--option", "key"), cli(folder, "--option", "api-server")
+    check("a: the app took the server from the invite (ID server, key)",
+          rendezvous.startswith("127.0.0.1") and key == server_key(), f"ID server {rendezvous} API {api} key matches: {key == server_key()}")
+    check("a: the server sees the computer online", online(device_id), short(peer(device_id), ("id", "last_online", "status", "hostname")))
+    status, detail = c.json("GET", f"/api/onboard/invites/{invite['invite']['id']}")
+    used = detail.get("invite") or {}
+    check("a: the invite is used up and names the computer", used.get("uses_left") == 0 and device_id in json.dumps(detail), f"HTTP {status} uses left {used.get('uses_left')}")
+    subprocess.Popen([str(folder / "neodesk.exe")])
+    time.sleep(15)
+    titles = windows()
+    check("a: the installed app's window says NeoDesk Desktop", any("NeoDesk Desktop" in t for t in titles), titles)
+    shot(f"{label.replace(' ', '-')}-desktop-joined")
+    ui_dump("NeoDesk Desktop", "ui-desktop-joined.txt")
+
+    with section("f: a session from NeoDesk Desktop"):
+        password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
+        info("f: neodesk.exe --password", cli(folder, "--password", password))
+        _, before = c.json("GET", f"/api/devices/{device_id}/connection-sessions")
+        mark = (OUT / "server-new.log").stat().st_size if (OUT / "server-new.log").exists() else 0
+        viewer = subprocess.Popen([str(folder / "neodesk.exe"), "--connect", device_id, "--password", password])
+        cm = wait_for(lambda: [p for p in processes() if "--cm" in p], 60, 3)
+        time.sleep(12)
+        titles = windows()
+        info("f: windows during the session", titles)
+        info("f: processes during the session", processes())
+        shot("desktop-session")
+        _, live = c.json("GET", "/api/remote/sessions")
+        _, after = c.json("GET", f"/api/devices/{device_id}/connection-sessions")
+        info("f: the console's remote sessions during the session", live)
+        info("f: the device's connection sessions before", json.dumps(before)[:300])
+        info("f: the device's connection sessions after", json.dumps(after)[:700])
+        log = (OUT / "server-new.log").read_bytes()[mark:].decode("utf-8", "replace")
+        lines = [line for line in log.splitlines() if device_id in line or "relay" in line.lower() or "punch" in line.lower()]
+        info("f: server log during the session", lines[-12:])
+        check("f: NeoDesk Desktop --connect opens a session: the computer shows its connection window", bool(cm), cm)
+        check("f: the remote window of NeoDesk Desktop is open", any(device_id in t for t in titles), titles)
+        check("f: the server recorded the session for the device", json.dumps(after) != json.dumps(before), json.dumps(after)[:300])
+        ui_dump("NeoDesk Desktop", "ui-desktop-session.txt")
+        kill_tree(viewer.pid)
+        for line in processes():
+            if "--connect" in line or "--cm" in line:
+                kill_tree(line.split("/", 1)[0])
+        time.sleep(5)
+
+    with section("f: a session from the Viewer"):
+        password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
+        cli(folder, "--password", password)
+        _, before = c.json("GET", f"/api/devices/{device_id}/connection-sessions")
+        report = viewer_session(device_id, password, "viewer-desktop")
+        _, after = c.json("GET", f"/api/devices/{device_id}/connection-sessions")
+        check("f: /remote loads", report.get("loaded"))
+        check("f: the Viewer signs in", report.get("signed_in"))
+        check("f: the Viewer asks for the device password", report.get("password_asked"))
+        check("f: the Viewer shows the computer's screen", report.get("frame"), report.get("notes", [])[-3:])
+        info("f: the device's connection sessions after the Viewer", json.dumps(after)[:700])
+        shot("viewer-desktop-target")
+
+
+def win_quick_support(c, support, label):
+    """d on Windows: the link's file started as it is."""
+    code, session_id = support["code"], support["session"]["id"]
+    page, files = support_page(code, label)
+    name, body = files.get(("windows", "x64", "exe"), ("", b""))
+    if not body:
+        return
+    file = WORK / name
+    file.write_bytes(body)
+    app = subprocess.Popen([str(file)])
+
+    def state():
+        _, answer = c.json("GET", f"/api/support/sessions/{session_id}")
+        return answer.get("session") or {}
+
+    opened = wait_for(lambda: state().get("status") not in (None, "", "waiting") and state(), 120, 3)
+    info("d: the session once the app took the link", short(opened, ("status", "device_id", "hostname", "platform", "redeemed_at", "consent_at", "password_ready")))
+    check("d: the file starts a quick support session that registers with the server", bool(opened) and opened.get("status") in ("opened", "asking", "allowed"), short(state(), ("status", "redeemed_at")))
+    time.sleep(6)
+    titles = windows()
+    check("d: the quick support window says NeoDesk Companion", any(t.endswith(":NeoDesk Companion") for t in titles), titles)
+    info("d: processes", processes())
+    shot("quick-support-consent")
+    tree = ui_dump("NeoDesk Companion", "ui-quick-support.txt")
+    check("d: nothing is installed by the start", not (PF / "NeoDesk Companion").exists() and not service("NeoDesk Companion"),
+          f"folder {(PF / 'NeoDesk Companion').exists()} service {service('NeoDesk Companion')!r}")
+    _, page_state = http_json(f"{CONSOLE}/api/onboard/public/{code}/state")
+    info("d: the link's page state", page_state)
+
+    with section("d: the person allows, a helper connects"):
+        clicked = ""
+        for button in ("Allow", "Allow*", "*Allow*"):
+            exit_code, clicked = ui("click", "NeoDesk Companion", button, kind="Button")
+            if exit_code == 0:
+                break
+        info("d: click on Allow", clicked.strip())
+        allowed = wait_for(lambda: state().get("status") == "allowed" and state(), 60, 3)
+        check("d: after Allow in the window the console shows the session as allowed", bool(allowed), short(state(), ("status", "device_id", "hostname", "platform", "consent_at", "password_ready")))
+        shot("quick-support-allowed")
+        if not allowed:
+            return
+        ready = wait_for(lambda: state().get("password_ready") and state(), 60, 3)
+        device_id = state().get("device_id")
+        check("d: the session names its device and has its one-time password ready", bool(ready) and bool(device_id), short(state(), ("status", "device_id", "hostname", "platform", "password_ready")))
+        status, taken = c.json("POST", f"/api/support/sessions/{session_id}/password", {})
+        password = taken.get("password", "")
+        check("d: the helper takes the one-time password", status == 200 and bool(password), f"HTTP {status} {len(password)} characters")
+        check("d: the quick support device is online at the server", online(device_id, 60), short(peer(device_id), ("id", "last_online", "hostname")))
+        report = viewer_session(device_id, password, "viewer-quick-support") if password else {}
+        check("d: a helper's session from the Viewer shows the person's screen", report.get("frame"), report.get("notes", [])[-3:])
+        shot("quick-support-in-session")
+        ui_dump("NeoDesk Companion", "ui-quick-support-session.txt")
+        info("d: windows during the helper's session", windows())
+
+    with section("d: the helper ends the session"):
+        status, _ = c.json("DELETE", f"/api/support/sessions/{session_id}")
+        ended = wait_for(lambda: state().get("status") == "ended", 30, 3)
+        check("d: ending the session in the console ends it", status in (200, 204) and bool(ended), f"HTTP {status} {short(state(), ('status', 'ended_by'))}")
+        time.sleep(8)
+        shot("quick-support-ended")
+        ui_dump("NeoDesk Companion", "ui-quick-support-ended.txt")
+    kill_tree(app.pid)
+    for line in processes():
+        if str(WORK) in line or "QuickSupport" in line:
+            kill_tree(line.split("/", 1)[0])
+    time.sleep(3)
+
+
+def win_silent_install(c):
+    """e: the zip of the Silent install tab, run as it is."""
+    status, made = c.json("POST", "/api/panel/tokens", {"name": "e2e silent install"})
+    token = made.get("token") or (made.get("data") or {}).get("token") or ""
+    check("e: the console makes a device token for the install", status in (200, 201) and bool(token), f"HTTP {status} fields {sorted(made)} {sorted((made.get('data') or {}))}")
+    status, headers, body = c.raw("POST", "/api/panel/companion/installer", {"token": token}, timeout=300)
+    name = file_name_of(headers)
+    check("e: the console builds the silent install package", status == 200 and name == "neodesk-companion-127.0.0.1.zip", f"HTTP {status} {name} {len(body)} bytes {body[:200] if status != 200 else ''}")
+    if status != 200:
+        return
+    status, old = c.json("POST", "/api/panel/receiver/installer", {"token": token})
+    check("the old path /api/panel/receiver/installer is gone (console and CLI only)", status == 404, f"HTTP {status}")
+    archive = zipfile.ZipFile(io.BytesIO(body))
+    msi_name, msi_sha = companion_asset("windows", "x86_64", "msi")
+    names = archive.namelist()
+    check("e: the package holds install.cmd and neodesk-companion.msi, the release's MSI unchanged",
+          sorted(names) == ["install.cmd", "neodesk-companion.msi"] and sha256(archive.read("neodesk-companion.msi")) == msi_sha, f"{names} is {msi_name}")
+    script = archive.read("install.cmd").decode("utf-8", "replace")
+    info("e: install.cmd", script.replace(token, "<token>"))
+    folder = WORK / "silent"
+    folder.mkdir(exist_ok=True)
+    archive.extractall(folder)
+    exit_code, out = run(["cmd", "/c", "install.cmd"], 600, cwd=folder)
+    info("e: install.cmd ran", f"exit {exit_code} {out.replace(token, '<token>')[-400:]}")
+    app = PF / "NeoDesk Companion"
+    check("e: NeoDesk Companion is installed with its service", bool(wait_for(lambda: service("NeoDesk Companion") == "Running", 120, 3)) and (app / "neodesk.exe").exists(), f"service {service('NeoDesk Companion')}")
+    install_file = app / "neodesk-install.txt"
+    text = install_file.read_text(encoding="utf-8", errors="replace") if install_file.exists() else ""
+    info("e: neodesk-install.txt", text.replace(token, "<token>"))
+    check("e: the install wrote companion=Y and this server", "companion=Y" in text and "127.0.0.1" in text)
+    time.sleep(10)
+    device_id = cli(app, "--get-id")
+    info("e: this computer's ID", device_id)
+    listed = wait_for(lambda: device_listed(c, device_id), 150, 5)
+    check("e: the Companion appears in the console's device list, enrolled by its token", bool(listed), short(listed))
+    info("e: the device as the console shows it", short(device_of(c, device_id)))
+    check("e: the server sees the Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    _, pending = c.json("GET", "/api/enrollment/pending")
+    check("e: it does not wait for approval", device_id not in json.dumps(pending), json.dumps(pending)[:200])
+    _, tokens = c.json("GET", "/api/panel/tokens")
+    info("e: device tokens after the install", re.sub(r'"token":\s*"[^"]+"', '"token":"<token>"', json.dumps(tokens))[:500])
+    check("e: the token is bound to the computer", device_id in json.dumps(tokens))
+    subprocess.Popen([str(app / "neodesk.exe")])
+    time.sleep(15)
+    titles = windows()
+    check("e: the installed app's window says NeoDesk Companion", any(t.endswith(":NeoDesk Companion") for t in titles), titles)
+    info("e: processes", processes())
+    shot("companion-silent-install")
+    ui_dump("NeoDesk Companion", "ui-companion-installed.txt")
+    return device_id
+
+
+def win_pair(c, portal):
+    """b: a Companion installed by hand, set to this server, approved from
+    the console's pairing page."""
+    name, digest = companion_asset("windows", "x86_64", "msi")
+    url = next((i["url"] for i in portal.get("installers", []) if i.get("url", "").endswith(name)), "")
+    status, _, body = http(url) if url else (0, None, b"")
+    check("b: the console serves the Companion's MSI from the imported release", status == 200 and sha256(body) == digest, f"HTTP {status} {url}")
+    msi = WORK / name
+    msi.write_bytes(body)
+    exit_code, out = run(["msiexec", "/i", str(msi), "/qn", "/norestart", "/l*v", str(OUT / "companion-msi.log")], 600)
+    app = PF / "NeoDesk Companion"
+    check("b: the MSI installs NeoDesk Companion with its service", exit_code == 0 and bool(wait_for(lambda: service("NeoDesk Companion") == "Running", 120, 3)), f"msiexec exit {exit_code} service {service('NeoDesk Companion')}")
+    time.sleep(8)
+    device_id = cli(app, "--get-id")
+    info("b: this computer's ID", device_id)
+    subprocess.Popen([str(app / "neodesk.exe")])
+    time.sleep(15)
+    titles = windows()
+    check("b: the Companion's window says NeoDesk Companion", any(t.endswith(":NeoDesk Companion") for t in titles), titles)
+    shot("companion-before-pairing")
+    ui_dump("NeoDesk Companion", "ui-companion-before-pairing.txt")
+
+    key = server_key()
+    for base, what in ((CONSOLE, "the console"), (API, "the API port")):
+        status, answer = http_json(base + "/api/server-key")
+        check(f"b: {what} answers /api/server-key, which the Companion's Connect reads", status == 200 and answer.get("key") == key, f"HTTP {status}")
+    status, code = c.json("POST", "/api/panel/pairing/codes", {"label": "e2e companion"})
+    check("b: the console makes a pairing code", status == 201 and bool(code.get("code")), f"HTTP {status} host {code.get('host')} expires in {code.get('expires_in')} fields {sorted(code)}")
+    status, host = c.json("GET", "/api/panel/pairing/host")
+    info("b: the address the pairing page tells people to type", host)
+    return device_id, app, code
+
+
+def win_pair_finish(c, device_id, app, code):
+    key = server_key()
+    paired = False
+    with section("b: pairing in the app's window"):
+        # The window's own fields, when accessibility finds them.
+        tree = (OUT / "ui-companion-before-pairing.txt").read_text(encoding="utf-8", errors="replace")
+        info("b: text fields and buttons of the window", [line.split("\t")[:2] for line in tree.splitlines() if line.startswith(("Edit", "Button"))][:20])
+    if not paired:
+        # What Connect in the window sets, through the app's own command line.
+        for option, value in (("custom-rendezvous-server", "127.0.0.1"), ("relay-server", "127.0.0.1"), ("api-server", API), ("key", key)):
+            cli(app, "--option", option, value)
+        info("b: server set through neodesk.exe --option (as the window's Connect does)", cli(app, "--option", "custom-rendezvous-server"))
+
+    def pending():
+        _, answer = c.json("GET", "/api/enrollment/pending")
+        return device_id in json.dumps(answer) and answer
+
+    waiting = wait_for(pending, 150, 5)
+    check("b: the Companion waits for approval in the console (managed mode)", bool(waiting), json.dumps(waiting)[:400] if waiting else "")
+    time.sleep(5)
+    shot("companion-waiting")
+    ui_dump("NeoDesk Companion", "ui-companion-waiting.txt")
+    status, _ = c.json("POST", "/api/agent-pairing/activate", {"device_id": device_id, "display_name": "E2E Companion"})
+    check("the old path /api/agent-pairing/activate is gone (console and CLI only)", status == 404, f"HTTP {status}")
+    status, answer = c.json("POST", "/api/companion-pairing/activate", {"device_id": device_id, "display_name": "E2E Companion"})
+    check("b: /api/companion-pairing/activate approves the waiting Companion under a name", status == 200 and answer.get("success") is True, f"HTTP {status} {answer}")
+    listed = wait_for(lambda: device_listed(c, device_id), 60, 3)
+    check("b: the Companion is in the device list under that name", bool(listed) and "E2E Companion" in json.dumps(listed), short(listed))
+    info("b: the device as the console shows it", short(device_of(c, device_id)))
+    _, still = c.json("GET", "/api/enrollment/pending")
+    check("b: it no longer waits for approval", device_id not in json.dumps(still))
+    check("b: the server sees the paired Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    time.sleep(20)
+    shot("companion-paired")
+    ui_dump("NeoDesk Companion", "ui-companion-paired.txt")
+    status, codes = c.json("GET", "/api/panel/pairing/codes")
+    info("b: pairing codes still open", json.dumps(codes)[:300])
+
+
+# --- Linux ---------------------------------------------------------------
+
+ROOT_ENV = ["sudo", "env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"]
+
+
+def sh(script, timeout=300, **kw):
+    return run(["bash", "-c", script], timeout, **kw)
+
+
+def linux_invite(c, invite, label):
+    """a on Linux: the invite's install command."""
+    code = invite["code"]
+    page, name, body = invite_page(code, label, "linux", "x64", "deb")
+    command = page.get("install_command", "")
+    check("a: the invite's page gives the install command", command == f"curl -fsSL '{CONSOLE}/join/{code}/install.sh' | sudo sh", command)
+    status, _, script = http(f"{CONSOLE}/join/{code}/install.sh")
+    (OUT / "install.sh").write_bytes(script)
+    exit_code, out = sh(command, 900)
+    (OUT / "install-sh.log").write_text(out, encoding="utf-8")
+    check("a: the install command installs NeoDesk Desktop and joins", exit_code == 0, f"exit {exit_code} {out.strip()[-500:]}")
+    _, version = sh("dpkg-query -W -f '${Package} ${Version}' neodesk")
+    check("a: the installed package is the release's NeoDesk Desktop", version.startswith("neodesk " + DESKTOP_TAG.split("-v", 1)[1].split("-")[0]), version)
+    _, entry = sh("grep '^Name=' /usr/share/applications/neodesk.desktop")
+    check("a: its launcher entry says NeoDesk Desktop", entry.strip() == "Name=NeoDesk Desktop", entry.strip())
+    _, device_id = run(ROOT_ENV + ["neodesk", "--get-id"], 60)
+    device_id = device_id.strip().splitlines()[-1] if device_id.strip() else ""
+    info("a: this computer's ID", device_id)
+    listed = wait_for(lambda: device_listed(c, device_id), 60, 3)
+    check("a: the computer shows up in the console's device list", bool(listed), short(listed))
+    info("a: the device as the console shows it", short(device_of(c, device_id)))
+    _, rendezvous = run(ROOT_ENV + ["neodesk", "--option", "custom-rendezvous-server"], 60)
+    _, key = run(ROOT_ENV + ["neodesk", "--option", "key"], 60)
+    check("a: the app took the server from the invite (ID server, key)",
+          rendezvous.strip().splitlines()[-1:] and rendezvous.strip().splitlines()[-1].startswith("127.0.0.1") and key.strip().splitlines()[-1:] == [server_key()],
+          f"ID server {rendezvous.strip()[-60:]}")
+    status, detail = c.json("GET", f"/api/onboard/invites/{invite['invite']['id']}")
+    used = detail.get("invite") or {}
+    check("a: the invite is used up and names the computer", used.get("uses_left") == 0 and device_id in json.dumps(detail), f"HTTP {status} uses left {used.get('uses_left')}")
+    # The runner has no desktop session, so the service starts no --server;
+    # one under Xvfb with the service's config goes online instead.
+    sh("sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root nohup xvfb-run -a neodesk --server > '%s' 2>&1 &" % (OUT / "linux-desktop-server.log"))
+    check("a: the server sees the computer online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    return device_id
+
+
+def linux_viewer(c, device_id):
+    with section("f: a session from the Viewer (Linux, Xvfb)"):
+        password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
+        _, out = run(ROOT_ENV + ["neodesk", "--password", password], 60)
+        info("f: neodesk --password", out.strip()[-100:])
+        report = viewer_session(device_id, password, "viewer-linux")
+        check("f: /remote loads", report.get("loaded"))
+        check("f: the Viewer signs in", report.get("signed_in"))
+        check("f: the Viewer asks for the device password", report.get("password_asked"))
+        check("f: the Viewer shows the computer's screen", report.get("frame"), report.get("notes", [])[-3:])
+        _, after = c.json("GET", f"/api/devices/{device_id}/connection-sessions")
+        info("f: the device's connection sessions after the Viewer", json.dumps(after)[:700])
+
+
+def linux_quick_support(c, support, label, page):
+    """d on Linux: the link's run command, under Xvfb."""
+    code, session_id = support["code"], support["session"]["id"]
+    command = page.get("run_command", "")
+    check("d: the link's page gives the run command", command == f"curl -fsSL '{CONSOLE}/s/{code}/run.sh' | sh", command)
+    status, _, script = http(f"{CONSOLE}/s/{code}/run.sh")
+    (OUT / "run.sh").write_bytes(script)
+    sh("Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &")
+    time.sleep(3)
+    env = dict(os.environ, DISPLAY=":99")
+    log = (OUT / "run-sh.log").open("ab")
+    app = subprocess.Popen(["bash", "-c", command], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+
+    def state():
+        _, answer = c.json("GET", f"/api/support/sessions/{session_id}")
+        return answer.get("session") or {}
+
+    opened = wait_for(lambda: state().get("status") not in (None, "", "waiting") and state(), 180, 3)
+    info("d: the session once the app took the link", short(opened, ("status", "device_id", "hostname", "platform", "redeemed_at", "password_ready")))
+    check("d: the run command starts a quick support session that registers with the server", bool(opened) and opened.get("status") in ("opened", "asking", "allowed"), short(state(), ("status", "redeemed_at")))
+    time.sleep(8)
+    _, titles = sh("DISPLAY=:99 xdotool search --name '.' getwindowname %@ 2>/dev/null | sort -u")
+    check("d: the quick support window says NeoDesk Companion", "NeoDesk Companion" in titles.splitlines(), titles.splitlines()[:10])
+    shot("linux-quick-support")
+    _, procs = sh("pgrep -af neodesk | grep -v neodesk-server | cut -c1-200")
+    info("d: processes", procs.splitlines())
+    _, installed = sh("ls /opt 2>/dev/null; systemctl list-unit-files 'neodesk-companion*' --no-legend 2>/dev/null")
+    check("d: nothing is installed by the start", "neodesk-companion" not in installed, installed.split())
+    status, _ = c.json("DELETE", f"/api/support/sessions/{session_id}")
+    info("d: session ended from the console", f"HTTP {status} {short(state(), ('status', 'ended_by'))}")
+    sh("pkill -f neodesk-quick-support; true")
+    try:
+        os.killpg(app.pid, 15)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# --- the run -------------------------------------------------------------
+
+def main():
+    new_binary, old_binary = os.environ["SERVER_NEW"], os.environ.get("SERVER_OLD", "")
+    wants_import = PART in ("linux", "win-companion", "win-pair")
+    made = {}
+    info("part and mode", f"{PART} {MODE}")
+
+    if MODE == "upgrade":
+        with section("g: links made on the released server"):
+            made = old_server_phase(old_binary, wants_import and PART != "win-pair")
+    elif wants_import and PART != "win-pair":
+        with section("c: the old release from GitHub"):
+            first = Server(new_binary, "new-default-key")
+            first.start()
+            try:
+                import_old_release(sign_in("new"))
+            finally:
+                first.stop()
+
+    server = None
+    try:
+        extra = fake_github_on()
+        extra.update({
+            "NEODESK_COMPANION_RELEASE_REPO": REPO,
+            "NEODESK_COMPANION_RELEASE_PUBLIC_KEY": os.environ["COMPANION_KEY"],
+            "NEODESK_CLIENT_REPO": REPO,
+            "NEODESK_CLIENT_RELEASE_PUBLIC_KEY": os.environ["DESKTOP_KEY"],
+        })
+        server = Server(new_binary, "new", extra)
+        server.start()
+        c = sign_in("new")
+        _, mode = c.json("GET", "/api/panel/enrollment/mode")
+        info("enrollment mode", (mode.get("data") or {}).get("mode"))
+        label = "the link made before the update" if MODE == "upgrade" else "the link"
+        invite_label = "the invite made before the update" if MODE == "upgrade" else "the invite"
+
+        portal = {}
+        if wants_import:
+            with section("c: release import"):
+                if MODE == "upgrade" and PART != "win-pair":
+                    tags = listed_releases(c)
+                    check("g: the release imported by the old server is listed by the new one (data folder moved)", OLD_COMPANION_TAG in tags, tags)
+                    check("g: the release folder has its new name", (SRV / "console" / "modules" / "neodesk-companion-releases" / OLD_COMPANION_TAG).is_dir() and not (SRV / "console" / "modules" / "neodesk-support-releases").exists(),
+                          sorted(p.name for p in (SRV / "console" / "modules").iterdir()))
+                if PART == "win-pair":
+                    status, answer = c.json("POST", "/api/companion-releases/sync", {}, timeout=900)
+                    check(f"the console imports {COMPANION_TAG}", status == 201 and answer.get("tag") == COMPANION_TAG, f"HTTP {status} {answer.get('error')}")
+                    _, portal = c.json("GET", "/api/portal/installers")
+                else:
+                    portal = import_new_release(c)
+
+        invite = made.get("invite") or make_invite(c, "E2E reception")
+        support = made.get("support") or make_support(c, "E2E person")
+        if MODE == "upgrade":
+            _, invites = c.json("GET", "/api/onboard/invites")
+            check("g: the new server lists the invite made before the update", invite["invite"]["id"] in json.dumps(invites), json.dumps(invites)[:300])
+            _, sessions = c.json("GET", "/api/support/sessions")
+            check("g: the new server lists the quick support session made before the update", support["session"]["id"] in json.dumps(sessions), json.dumps(sessions)[:300])
+        check("the links name the test releases (the server read both from the stand-in for GitHub)", wait_for_releases(support["code"], invite["code"]))
+        _, status_now = c.json("GET", "/api/onboard/status")
+        info("release the invites hand out", status_now.get("release"))
+
+        if PART == "linux":
+            with section("d: what the quick support link hands out"):
+                page, _ = support_page(support["code"], label)
+            with section("a: an invite on Linux"):
+                device_id = linux_invite(c, invite, invite_label)
+                linux_viewer(c, device_id)
+            with section("d: quick support on Linux"):
+                linux_quick_support(c, support, label, page)
+        elif PART == "win-desktop":
+            with section("a: an invite on Windows"):
+                win_desktop(c, invite, invite_label)
+        elif PART == "win-companion":
+            with section("d: quick support on Windows"):
+                win_quick_support(c, support, label)
+            if MODE != "upgrade":
+                with section("e: silent install from the console"):
+                    win_silent_install(c)
+        elif PART == "win-pair":
+            with section("b: pairing a Companion"):
+                device_id, app, code = win_pair(c, portal)
+                win_pair_finish(c, device_id, app, code)
+    finally:
+        if WINDOWS:
+            info("processes at the end", processes())
+        if server:
+            server.stop()
+        fake_github_off()
+
+    print("== results")
+    text = RESULTS.read_text(encoding="utf-8")
+    failed = [line for line in text.splitlines() if line.startswith("FAIL")]
+    print(f"{sum(1 for line in text.splitlines() if line.startswith('PASS'))} passed, {len(failed)} failed")
+    for line in failed:
+        print(line)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

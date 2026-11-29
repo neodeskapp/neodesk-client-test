@@ -36,6 +36,19 @@ on:
       flutter_tests:
         description: "tests: the Flutter tests to run (default all)"
         default: ""
+      console_server:
+        description: "console: the NeoDesk server release under test (dev is built from main)"
+        default: dev
+      console_matrix:
+        description: "console: the parts to run, as a JSON list"
+        default: >-
+          [{"part":"linux","mode":"fresh","os":"ubuntu-22.04"},
+          {"part":"linux","mode":"upgrade","os":"ubuntu-22.04"},
+          {"part":"win-desktop","mode":"fresh","os":"windows-2022"},
+          {"part":"win-desktop","mode":"upgrade","os":"windows-2022"},
+          {"part":"win-companion","mode":"fresh","os":"windows-2022"},
+          {"part":"win-companion","mode":"upgrade","os":"windows-2022"},
+          {"part":"win-pair","mode":"fresh","os":"windows-2022"}]
 
 permissions:
   contents: read
@@ -321,4 +334,88 @@ jobs:
         if: always()
         with:
           name: service-results
+          path: out
+
+  # The console built from server main with the renamed apps, end to end
+  # (console_e2e.py): invite, pairing, release import, quick support,
+  # silent install, sessions from Desktop and the Viewer, and links made
+  # before the update. The apps and the releases the server hands out are
+  # this repository's test releases companion-v0.0.13 and
+  # desktop-v1.6.0-rc.1, served to the server by fake_github.py.
+  console:
+    if: contains(inputs.jobs, 'console')
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.console_matrix) }}
+    name: console ${{ matrix.part }} ${{ matrix.mode }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/test
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch the servers and the test releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          suffix=linux-amd64
+          if [ "$RUNNER_OS" = Windows ]; then suffix=windows-amd64.exe; fi
+          gh release download "${{ inputs.console_server }}" -R neodeskapp/neodesk -D server-new -p "neodesk-server-$suffix"
+          gh release download "${{ inputs.server_ref }}" -R neodeskapp/neodesk -D server-old -p "neodesk-server-$suffix"
+          chmod +x server-new/* server-old/*
+          gh release view "${{ inputs.console_server }}" -R neodeskapp/neodesk --json name,targetCommitish -q '"server under test: " + .name + " " + .targetCommitish'
+          root="releases/$GITHUB_REPOSITORY"
+          mkdir -p "$root"
+          for tag in companion-v0.0.13 desktop-v1.6.0-rc.1; do
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$root/$tag.json"
+          done
+          gh release download companion-v0.0.13 -R "$GITHUB_REPOSITORY" -D "$root/companion-v0.0.13"
+          gh release download desktop-v1.6.0-rc.1 -R "$GITHUB_REPOSITORY" -D "$root/desktop-v1.6.0-rc.1"             -p SHA256SUMS -p SHA256SUMS.sig -p "neodesk-*-windows-x86_64.exe" -p "neodesk-*-linux-x86_64.deb"
+          find releases -type f | sort
+      - name: Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet cryptography playwright
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq >/dev/null
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb xdotool imagemagick >/dev/null
+            python -m playwright install --with-deps chromium >/dev/null
+          else
+            python -m playwright install chromium >/dev/null
+          fi
+      - name: Console test
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+          MODE: ${{ matrix.mode }}
+          REPO: ${{ github.repository }}
+          COMPANION_KEY: ${{ vars.NEODESK_SUPPORT_RELEASE_PUBLIC_KEY }}
+          DESKTOP_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
+          PYTHONUTF8: "1"
+        run: |
+          export OUT="$PWD/out" RELEASES="$PWD/releases"
+          export SERVER_NEW="$(ls "$PWD"/server-new/neodesk-server-*)" SERVER_OLD="$(ls "$PWD"/server-old/neodesk-server-*)"
+          if [ "$RUNNER_OS" = Windows ]; then
+            export OUT="$(cygpath -w "$OUT")" RELEASES="$(cygpath -w "$RELEASES")"
+            export SERVER_NEW="$(cygpath -w "$SERVER_NEW")" SERVER_OLD="$(cygpath -w "$SERVER_OLD")"
+          fi
+          python .github/test/console_e2e.py
+      - name: Put the hosts file back
+        if: always()
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            sed -i '/neodesk-fake-github/d' /c/Windows/System32/drivers/etc/hosts || true
+          else
+            sudo sed -i '/neodesk-fake-github/d' /etc/hosts || true
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: console-${{ matrix.part }}-${{ matrix.mode }}-results
           path: out
