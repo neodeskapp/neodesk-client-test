@@ -579,6 +579,8 @@ def import_new_release(c):
     for path, what in ((f"/downloads/companion/{COMPANION_TAG}/{name}", "the new download address"),
                        (f"/downloads/generic-agent/{COMPANION_TAG}/{name}", "the old download address /downloads/generic-agent/ (links people saved)"),
                        (f"/downloads/generic-agent/{OLD_COMPANION_TAG}/NeoDesk-Support-0.0.12-x64.exe", "the old address of an old release's file")):
+        if OLD_COMPANION_TAG in path and (REAL or RUNS) and MODE != "upgrade":
+            continue  # no old release was imported
         status, _, body = fetch(CONSOLE + path)
         ok = status == 200 and (OLD_COMPANION_TAG in path or sha256(body) == digest)
         check(f"{what} serves the file", ok, f"HTTP {status} {len(body)} bytes {path}")
@@ -756,8 +758,11 @@ def time_approval(prefix, device_id, activate, standing, waiting_in_window=None)
     neodesk-device-standing empty and, where the window can be read
     (waiting_in_window() is True or False), the window no longer waiting.
     Checks that (b) comes within APPROVED_WITHIN seconds."""
-    before = standing()
-    check(f"{prefix}: before Approve the app's {STANDING} says it waits", bool(before), before)
+    # A device that waits: its own enrollment check has answered pending,
+    # not only the signal server (an approval before that first check would
+    # reach the app with that check, whatever its pace).
+    before = wait_for(lambda: (value := standing()) and '"enrollment":"pending"' in value and value, 150, 2) or standing()
+    check(f"{prefix}: before Approve the app's {STANDING} says its enrollment waits", bool(before) and '"enrollment":"pending"' in before, before)
     if waiting_in_window:
         check(f"{prefix}: before Approve the window says it waits for an admin", waiting_in_window() is True)
     t0 = time.monotonic()
@@ -1397,6 +1402,12 @@ def linux_pair(c, portal):
     unpacked = WORK / "linux-companion"
     exit_code, out = sh(f"mkdir -p '{unpacked}' && tar -xzf '{file}' -C '{unpacked}' && sudo cp -a '{unpacked}/root/.' /")
     check("b: the Companion's Linux files go into /usr/share/neodesk", exit_code == 0 and Path(LINUX_APP).exists(), out.strip()[-300:])
+    # What the package would pull in (the same as NeoDesk Desktop's deb).
+    deb = next(iter(sorted(release_dir(DESKTOP_TAG).glob("*.deb"))), None)
+    _, depends = sh(f"dpkg-deb -f '{deb}' Depends") if deb else (1, "")
+    names = [re.split(r"[\s(]", alt.split("|")[0].strip())[0] for alt in depends.split(",") if alt.strip()]
+    exit_code, out = sh("sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq " + " ".join(names), 600)
+    info("b: the package's dependencies", f"exit {exit_code} {names} {out.strip()[-200:]}")
     # The runner has no desktop session: the service's --server as root
     # under Xvfb, as the a part runs NeoDesk Desktop.
     sh("Xvfb :77 -screen 0 1280x800x24 >/dev/null 2>&1 &")
