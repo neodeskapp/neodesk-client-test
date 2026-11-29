@@ -48,7 +48,8 @@ on:
           {"part":"win-desktop","mode":"upgrade","os":"windows-2022"},
           {"part":"win-companion","mode":"fresh","os":"windows-2022"},
           {"part":"win-companion","mode":"upgrade","os":"windows-2022"},
-          {"part":"win-pair","mode":"fresh","os":"windows-2022"}]
+          {"part":"win-pair","mode":"fresh","os":"windows-2022"},
+          {"part":"mac","mode":"fresh","os":"macos-15"}]
 
 permissions:
   contents: read
@@ -342,8 +343,39 @@ jobs:
   # before the update. The apps and the releases the server hands out are
   # this repository's test releases companion-v0.0.13 and
   # desktop-v1.6.0-rc.1, served to the server by fake_github.py.
+  # The server of the same commit for macOS, which the releases don't carry.
+  console-server-darwin:
+    if: contains(inputs.jobs, 'console') && contains(inputs.console_matrix, 'macos')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: The commit of the server release under test
+        id: commit
+        run: echo "sha=$(gh release view "${{ inputs.console_server }}" -R neodeskapp/neodesk --json targetCommitish -q .targetCommitish)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+        with:
+          repository: neodeskapp/neodesk
+          ref: ${{ steps.commit.outputs.sha }}
+          path: server
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/neodesk-server/go.mod
+          cache-dependency-path: server/neodesk-server/go.sum
+      - name: Build the server for macOS
+        working-directory: server/neodesk-server
+        run: |
+          set -euo pipefail
+          # Quick support needs the console's API, not its pages: the binary embeds an empty web app.
+          mkdir -p console/webui/dist
+          [ -n "$(ls -A console/webui/dist)" ] || echo '<!doctype html><title>NeoDesk</title>' > console/webui/dist/index.html
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -o ../../neodesk-server-darwin-arm64 .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neodesk-console-server-darwin
+          path: neodesk-server-darwin-arm64
+
   console:
-    if: contains(inputs.jobs, 'console')
+    needs: console-server-darwin
+    if: always() && contains(inputs.jobs, 'console')
     strategy:
       fail-fast: false
       matrix:
@@ -364,8 +396,13 @@ jobs:
           set -euo pipefail
           suffix=linux-amd64
           if [ "$RUNNER_OS" = Windows ]; then suffix=windows-amd64.exe; fi
-          gh release download "${{ inputs.console_server }}" -R neodeskapp/neodesk -D server-new -p "neodesk-server-$suffix"
-          gh release download "${{ inputs.server_ref }}" -R neodeskapp/neodesk -D server-old -p "neodesk-server-$suffix"
+          if [ "$RUNNER_OS" = macOS ]; then
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n neodesk-console-server-darwin -D server-new
+            mkdir -p server-old && cp server-new/neodesk-server-darwin-arm64 server-old/
+          else
+            gh release download "${{ inputs.console_server }}" -R neodeskapp/neodesk -D server-new -p "neodesk-server-$suffix"
+            gh release download "${{ inputs.server_ref }}" -R neodeskapp/neodesk -D server-old -p "neodesk-server-$suffix"
+          fi
           chmod +x server-new/* server-old/*
           gh release view "${{ inputs.console_server }}" -R neodeskapp/neodesk --json name,targetCommitish -q '"server under test: " + .name + " " + .targetCommitish'
           root="releases/$GITHUB_REPOSITORY"
@@ -385,7 +422,7 @@ jobs:
             sudo apt-get update -qq >/dev/null
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb xdotool imagemagick >/dev/null
             python -m playwright install --with-deps chromium >/dev/null
-          else
+          elif [ "$RUNNER_OS" = Windows ]; then
             python -m playwright install chromium >/dev/null
           fi
       - name: Console test
@@ -411,6 +448,8 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
             sed -i '/neodesk-fake-github/d' /c/Windows/System32/drivers/etc/hosts || true
+          elif [ "$RUNNER_OS" = macOS ]; then
+            sudo sed -i '' '/neodesk-fake-github/d' /etc/hosts || true
           else
             sudo sed -i '/neodesk-fake-github/d' /etc/hosts || true
           fi

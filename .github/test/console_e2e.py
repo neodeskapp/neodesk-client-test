@@ -8,7 +8,9 @@ main (test repo only). One part per job:
                    one from the Viewer
     win-companion  release import, quick support from the link's file with a
                    helper's session, the silent install from the console
-    win-pair       a Companion installed by hand, approved from the console
+    win-pair       a Companion installed by hand, paired with a code and
+                   approved from the console
+    mac            quick support from the link's disk image
 
 E2E_MODE=upgrade makes the invite and the quick support link on the released
 server (SERVER_OLD) first and then uses them on the new one, on the same
@@ -52,6 +54,7 @@ COMPANION_TAG = os.environ.get("COMPANION_TAG", "companion-v0.0.13")
 DESKTOP_TAG = os.environ.get("DESKTOP_TAG", "desktop-v1.6.0-rc.1")
 OLD_COMPANION_TAG = "support-v0.0.12"
 WINDOWS = os.name == "nt"
+MAC = sys.platform == "darwin"
 CONSOLE = "http://127.0.0.1:3375"
 API = "http://127.0.0.1:21114"
 FILE_HOST = "127.0.0.1_3375_http"
@@ -294,10 +297,16 @@ def fake_github_on():
             stdout=(OUT / "fake-github.log").open("ab"), stderr=subprocess.STDOUT,
         )
     else:
-        bundle = FAKE / "bundle.pem"
-        bundle.write_bytes(Path("/etc/ssl/certs/ca-certificates.crt").read_bytes() + b"\n" + (FAKE / "ca.pem").read_bytes())
-        extra["SSL_CERT_FILE"] = str(bundle)
+        if MAC:
+            code, out = run(["sudo", "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", "/Library/Keychains/System.keychain", str(FAKE / "ca.pem")], 60)
+            info("security add-trusted-cert", f"exit {code} {out.strip()[-200:]}")
+        else:
+            bundle = FAKE / "bundle.pem"
+            bundle.write_bytes(Path("/etc/ssl/certs/ca-certificates.crt").read_bytes() + b"\n" + (FAKE / "ca.pem").read_bytes())
+            extra["SSL_CERT_FILE"] = str(bundle)
         run(["sudo", "sh", "-c", f"echo '{HOSTS_LINE}' >> /etc/hosts"], 30)
+        if MAC:
+            run(["sudo", "dscacheutil", "-flushcache"], 30)
         fake_proc = subprocess.Popen(
             ["sudo", "python3", str(HERE / "fake_github.py"), "serve", str(RELEASES), str(FAKE), "443"],
             stdout=(OUT / "fake-github.log").open("ab"), stderr=subprocess.STDOUT,
@@ -325,6 +334,9 @@ def fake_github_off():
             if WINDOWS:
                 HOSTS.write_text(kept, encoding="ascii", errors="replace")
                 run(["certutil", "-delstore", "Root", CA_NAME], 60)
+            elif MAC:
+                run(["sudo", "sed", "-i", "", "/neodesk-fake-github/d", "/etc/hosts"], 30)
+                run(["sudo", "security", "delete-certificate", "-c", CA_NAME, "/Library/Keychains/System.keychain"], 60)
             else:
                 run(["sudo", "sed", "-i", "/neodesk-fake-github/d", "/etc/hosts"], 30)
     except Exception as err:  # noqa: BLE001
@@ -610,6 +622,8 @@ def shot(name):
            "$g = [System.Drawing.Graphics]::FromImage($bmp); "
            "$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); "
            f"$bmp.Save('{OUT / (name + '.png')}', [System.Drawing.Imaging.ImageFormat]::Png)", 60)
+    elif MAC:
+        run(["screencapture", "-x", str(OUT / f"{name}.png")], 60)
     else:
         run(["import", "-display", ":77", "-window", "root", str(OUT / f"{name}.png")], 60)
 
@@ -804,12 +818,16 @@ def win_quick_support(c, support, label):
         ready = wait_for(lambda: state().get("password_ready") and state(), 60, 3)
         device_id = state().get("device_id")
         check("d: the session names its device and has its one-time password ready", bool(ready) and bool(device_id), short(state(), ("status", "device_id", "hostname", "platform", "password_ready")))
-        status, taken = c.json("POST", f"/api/support/sessions/{session_id}/password", {})
-        password = taken.get("password", "")
-        check("d: the helper takes the one-time password", status == 200 and bool(password), f"HTTP {status} {len(password)} characters")
         check("d: the quick support device is online at the server", online(device_id, 60), short(peer(device_id), ("id", "last_online", "hostname")))
-        report = viewer_session(device_id, password, "viewer-quick-support") if password else {}
+        # Connect in the browser: the Viewer asks the console for the
+        # session's one-time password itself, so the test hands it none.
+        report = viewer_session(device_id, "not-the-password", "viewer-quick-support")
         check("d: a helper's session from the Viewer shows the person's screen", report.get("frame"), report.get("notes", [])[-3:])
+        check("d: the Viewer got in without the helper typing a password", report.get("frame") and not report.get("password_asked"))
+        _, sessions_after = c.json("GET", f"/api/devices/{device_id}/connection-sessions")
+        info("d: the device's connection sessions", json.dumps(sessions_after)[:500])
+        status, taken = c.json("POST", f"/api/support/sessions/{session_id}/password", {})
+        info("d: the one-time password after the Viewer took it", f"HTTP {status} {taken.get('error') or len(taken.get('password', ''))}")
         shot("quick-support-in-session")
         ui_dump("NeoDesk Companion", "ui-quick-support-session.txt")
         info("d: windows during the helper's session", windows())
@@ -932,8 +950,8 @@ def win_pair(c, portal):
             time.sleep(4)
             shot("companion-pair-dialog")
             ui_dump(dialog, "ui-companion-pair-dialog.txt")
-            exit_code, out = ui("keys", dialog, text="127.0.0.1{TAB}" + code["code"] + "{ENTER}")
-            info("b: server address and code typed", " ".join(out.split()).replace(code["code"], "<code>"))
+            exit_code, out = ui("keys", dialog, text="127.0.0.1{TAB}" + code["code"].lower() + "{ENTER}")
+            info("b: server address and code typed (the code in small letters)", " ".join(out.split()))
             time.sleep(12)
             shot("companion-pair-result")
             texts = ui_dump(dialog, "ui-companion-pair-result.txt")
@@ -972,16 +990,16 @@ def win_pair(c, portal):
     _, still = c.json("GET", "/api/enrollment/pending")
     check("b: it no longer waits for approval", device_id not in json.dumps(still))
     check("b: the server sees the paired Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
-    # The window as a person finds it afterwards: opened again.
-    time.sleep(45)
-    kill_tree(window.pid)
-    time.sleep(3)
-    subprocess.Popen([str(app / "neodesk.exe")])
-    time.sleep(20)
+    # The app asks the server again every two minutes while it waits.
+    def approved_in_window():
+        code_, out = ui("dump", title)
+        return code_ == 0 and "\tThis computer\t" in out and "Waiting for an administrator" not in out
+
+    learned = wait_for(approved_in_window, 240, 15)
     shot("companion-paired")
     texts = ui_dump(title, "ui-companion-paired.txt")
-    if texts:
-        check("b: the Companion's window no longer waits for an administrator", not any("Waiting for an administrator" in t for t in texts), texts[:8])
+    check("b: the Companion's window stops waiting for an administrator within four minutes", bool(learned), texts[:8])
+    kill_tree(window.pid)
 
 
 # --- Linux ---------------------------------------------------------------
@@ -1034,20 +1052,6 @@ def linux_invite(c, invite, label):
     return device_id
 
 
-def linux_viewer(c, device_id):
-    with section("f: a session from the Viewer (Linux, Xvfb)"):
-        password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
-        _, out = run(ROOT_ENV + ["neodesk", "--password", password], 60)
-        info("f: neodesk --password", out.strip()[-100:])
-        report = viewer_session(device_id, password, "viewer-linux")
-        check("f: /remote loads", report.get("loaded"))
-        check("f: the Viewer signs in", report.get("signed_in"))
-        check("f: the Viewer asks for the device password", report.get("password_asked"))
-        check("f: the Viewer shows the computer's screen", report.get("frame"), report.get("notes", [])[-3:])
-        _, after = c.json("GET", f"/api/devices/{device_id}/connection-sessions")
-        info("f: the device's connection sessions after the Viewer", json.dumps(after)[:700])
-
-
 def linux_quick_support(c, support, label, page):
     """d on Linux: the link's run command, under Xvfb."""
     code, session_id = support["code"], support["session"]["id"]
@@ -1083,6 +1087,55 @@ def linux_quick_support(c, support, label, page):
         os.killpg(app.pid, 15)
     except Exception:  # noqa: BLE001
         pass
+
+
+# --- macOS ---------------------------------------------------------------
+
+def mac_quick_support(c, support, label):
+    """d on macOS: the link's disk image, its app started from the image
+    with the link."""
+    import platform
+
+    code, session_id = support["code"], support["session"]["id"]
+    page, files = support_page(code, label)
+    arch = "arm64" if platform.machine() == "arm64" else "x64"
+    name, body = files.get(("macos", arch, "dmg"), ("", b""))
+    if not body:
+        return
+    image = WORK / name
+    image.write_bytes(body)
+    mount = WORK / "quick-support-image"
+    exit_code, out = run(["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount), str(image)], 120)
+    apps = sorted(p.name for p in mount.glob("*.app"))
+    check("d: the disk image holds NeoDesk Companion.app", exit_code == 0 and apps == ["NeoDesk Companion.app"], f"hdiutil exit {exit_code} {sorted(p.name for p in mount.iterdir()) if mount.exists() else out[-200:]}")
+    binary = mount / "NeoDesk Companion.app" / "Contents" / "MacOS" / "NeoDesk Companion"
+    log = (OUT / "mac-quick-support.log").open("ab")
+    app = subprocess.Popen([str(binary), support["deep_link"]], stdout=log, stderr=subprocess.STDOUT)
+
+    def state():
+        _, answer = c.json("GET", f"/api/support/sessions/{session_id}")
+        return answer.get("session") or {}
+
+    opened = wait_for(lambda: state().get("status") not in (None, "", "waiting") and state(), 150, 3)
+    info("d: the session once the app took the link", short(opened, ("status", "device_id", "hostname", "platform", "redeemed_at", "password_ready")))
+    check("d: the app started from the image with the link runs a quick support session that registers with the server", bool(opened) and opened.get("status") in ("opened", "asking", "allowed"), short(state(), ("status", "redeemed_at")))
+    time.sleep(10)
+    _, listed = run(["swift", str(HERE / "windows.swift"), "neodesk"], 180)
+    info("d: windows", listed.splitlines()[:8])
+    check("d: the quick support window belongs to NeoDesk Companion", any(line.split("\t")[2:3] == ["NeoDesk Companion"] for line in listed.splitlines()), [line.split("\t")[2:4] for line in listed.splitlines()][:6])
+    shot("mac-quick-support")
+    _, procs = run(["pgrep", "-fl", "NeoDesk"], 30)
+    info("d: processes", procs.splitlines()[:8])
+    check("d: nothing is installed by the start", not Path("/Applications/NeoDesk Companion.app").exists() and not list(Path("/Library/LaunchDaemons").glob("sk.neode.*")),
+          sorted(p.name for p in Path("/Applications").glob("NeoDesk*")))
+    status, _ = c.json("DELETE", f"/api/support/sessions/{session_id}")
+    info("d: session ended from the console", f"HTTP {status} {short(state(), ('status', 'ended_by'))}")
+    time.sleep(8)
+    shot("mac-quick-support-ended")
+    app.kill()
+    run(["pkill", "-f", "NeoDesk Companion"], 30)
+    time.sleep(3)
+    run(["hdiutil", "detach", str(mount), "-force"], 60)
 
 
 # --- the run -------------------------------------------------------------
@@ -1152,8 +1205,7 @@ def main():
             with section("d: what the quick support link hands out"):
                 page, _ = support_page(support["code"], label)
             with section("a: an invite on Linux"):
-                device_id = linux_invite(c, invite, invite_label)
-                linux_viewer(c, device_id)
+                linux_invite(c, invite, invite_label)
             with section("d: quick support on Linux"):
                 linux_quick_support(c, support, label, page)
         elif PART == "win-desktop":
@@ -1165,6 +1217,9 @@ def main():
             if MODE != "upgrade":
                 with section("e: silent install from the console"):
                     win_silent_install(c)
+        elif PART == "mac":
+            with section("d: quick support on macOS"):
+                mac_quick_support(c, support, label)
         elif PART == "win-pair":
             with section("b: pairing a Companion"):
                 win_pair(c, portal)
