@@ -1,0 +1,114 @@
+# Downloads a released macOS dmg the way a browser does (with the quarantine
+# flag), installs it to /Applications and starts it. Fails when the bundle's
+# signature is broken, which macOS reports as "damaged", or when the app does
+# not stay running.
+#   gh workflow run mac-launch.yml -f tag=companion-v0.0.14 -f asset='*-macOS-arm64.dmg'
+name: macOS launch
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag in neodeskapp/neodesk-client"
+        required: true
+        type: string
+      asset:
+        description: "Glob of the dmg asset"
+        required: true
+        default: "*-macOS-arm64.dmg"
+        type: string
+      runner:
+        description: "macos-15 is Apple silicon, macos-13 is Intel"
+        required: false
+        default: macos-15
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  launch:
+    runs-on: ${{ inputs.runner }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      ASSET: ${{ inputs.asset }}
+    steps:
+      - name: Download like a browser
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          sw_vers
+          gh release download "$TAG" -R neodeskapp/neodesk-client -p "$ASSET" -D dl
+          dmg="$(ls dl/*.dmg | head -n1)"
+          xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$dmg"
+          echo "DMG=$dmg" >> "$GITHUB_ENV"
+
+      - name: Install to /Applications
+        shell: bash
+        run: |
+          set -euo pipefail
+          mnt="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$DMG"
+          src="$(find "$mnt" -maxdepth 1 -name '*.app' -print -quit)"
+          test -n "$src"
+          name="$(basename "$src")"
+          ditto "$src" "/Applications/$name"
+          hdiutil detach "$mnt"
+          # Finder hands the dmg's quarantine on to the copied app.
+          xattr -r -w com.apple.quarantine "$(xattr -p com.apple.quarantine "$DMG")" "/Applications/$name"
+          echo "APP=/Applications/$name" >> "$GITHUB_ENV"
+
+      - name: Signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          codesign -dvv "$APP" 2>&1 | grep -E 'Identifier|Signature|flags|Sealed' || true
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Gatekeeper
+        shell: bash
+        run: |
+          set -uo pipefail
+          out="$(spctl --assess --type execute -vv "$APP" 2>&1)"
+          echo "$out"
+          # Not notarised, so "rejected" is expected; a broken seal is what
+          # makes macOS say the app is damaged and offer no Open Anyway.
+          if grep -qiE 'invalid|modified|damaged|sealed resource|not signed' <<<"$out"; then
+            echo "::error::Gatekeeper sees a broken signature: $out"
+            exit 1
+          fi
+          syspolicy_check distribution "$APP" 2>&1 || true
+
+      - name: Start the app
+        shell: bash
+        run: |
+          set -uo pipefail
+          # What Open Anyway in Privacy & Security does.
+          xattr -dr com.apple.quarantine "$APP"
+          exe="$APP/Contents/MacOS/$(defaults read "$APP/Contents/Info" CFBundleExecutable)"
+          "$exe" > app.log 2>&1 &
+          pid=$!
+          sleep 25
+          if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid"; code=$?
+            echo "::error::the app exited with $code within 25 seconds"
+            tail -50 app.log
+            log show --last 2m --predicate 'eventMessage CONTAINS[c] "code signature" OR eventMessage CONTAINS[c] "AMFI"' --style compact | tail -30
+            exit 1
+          fi
+          screencapture -x shot.png || true
+          tail -20 app.log
+          pgrep -fl "$(basename "$APP" .app)" || true
+          kill "$pid" || true
+
+      - name: Keep the screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: launch-${{ inputs.runner }}
+          path: |
+            shot.png
+            app.log
+          if-no-files-found: ignore
