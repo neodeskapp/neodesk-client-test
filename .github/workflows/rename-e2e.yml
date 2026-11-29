@@ -245,3 +245,36 @@ jobs:
         with:
           name: macos-test-logs
           path: "*-tests.txt"
+
+  # The docs' pictures of the Companion's quick support windows and its
+  # offer: the widget tests' renders (ND_SHOTS_DIR, 2x), as the website's
+  # current ones were made.
+  shots:
+    if: contains(inputs.jobs, 'shots')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.client_ref != '' && inputs.source_repo || github.repository }}
+          ref: ${{ inputs.client_ref }}
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          flutter-version: "3.24.5"
+      - name: Bridge files of the build
+        run: gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n bridge-artifact -D .
+      - name: Render
+        working-directory: flutter
+        env:
+          ND_SHOTS_DIR: ${{ github.workspace }}/shots
+        run: |
+          mkdir -p "$ND_SHOTS_DIR"
+          flutter pub get
+          flutter test test/nd/quick_support_screens_test.dart test/nd/companion_offer_test.dart
+          ls -la "$ND_SHOTS_DIR"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: shots
