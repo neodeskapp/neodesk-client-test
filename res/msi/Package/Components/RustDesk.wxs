@@ -30,7 +30,7 @@
 		<CustomAction Id="RemoveInstallConfig.SetParam" Return="check" Property="RemoveInstallConfig" Value="[INSTALLFOLDER_INNER]" />
 		<CustomAction Id="CarryInstallConfig.SetParam" Return="check" Property="CarryInstallConfig" Value="[LEGACY_INSTALLFOLDER]|[INSTALLFOLDER_INNER]" />
 
-		<!-- The receiver's MSI properties (lead/receiver-app/MSI-CONTRACT.md).
+		<!-- The Companion's MSI properties (lead/receiver-app/MSI-CONTRACT.md).
 		     Secure, so a property given to an install with the dialogs reaches
 		     the elevated part; TOKEN and the data that carries it stay out of
 		     the log. -->

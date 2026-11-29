@@ -196,7 +196,7 @@ class _CompanionWindowState extends State<CompanionWindow> with WindowListener {
             height: 36,
             brand: company.isNotEmpty
                 ? NdTitleBrand(serverName: company, serverLogo: _logo())
-                : const NdTitleBrand(title: 'NeoDesk'),
+                : const NdTitleBrand(title: 'NeoDesk Companion'),
             controls: NdWindowControls(
               height: 36,
               onMinimize: () => windowManager.minimize(),

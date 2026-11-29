@@ -259,7 +259,7 @@ void runCompanionApp() async {
   await bind.mainCheckConnectStatus();
   gFFI.serverModel.startService();
   final company = BrandingModel.current.companyName.value.trim();
-  final title = company.isNotEmpty ? company : 'NeoDesk';
+  final title = company.isNotEmpty ? company : 'NeoDesk Companion';
   _runApp(
     title,
     CompanionWindow(onboarding: OnboardingService.instance),

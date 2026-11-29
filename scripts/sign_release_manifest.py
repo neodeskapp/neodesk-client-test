@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sign a generic Support Agent manifest with an Ed25519 seed."""
+"""Sign the manifest of a NeoDesk Companion release with an Ed25519 seed."""
 
 from __future__ import annotations
 

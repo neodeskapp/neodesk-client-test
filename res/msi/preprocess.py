@@ -295,6 +295,9 @@ def gen_pre_vars(args, dist_dir):
             # and carries the install-time file over from the old folder.
             f'{indent}<?define LegacyProduct="{legacy}" ?>\n',
             f'{indent}<?define LegacyRegKeyRoot=".{legacy.lower()}" ?>\n',
+            # A value without spaces, so the wxs files' <?if?> compares no
+            # app name.
+            f'{indent}<?define HasLegacyProduct="{"yes" if legacy != args.app_name else "no"}" ?>\n',
             f'{indent}<?define BuildDir="{dist_dir}" ?>\n',
             f'{indent}<?define BuildDate="{g_build_date}" ?>\n',
             "\n",

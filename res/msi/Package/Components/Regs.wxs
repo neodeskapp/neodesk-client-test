@@ -21,13 +21,13 @@
 		<!-- The app under its old name: its share_rdp counts when the new name
 		     has none yet. -->
 		<Property Id="LEGACY_PRODUCT_SHARE_RDP" Secure="yes">
-<?if $(var.LegacyProduct) != $(var.Product) ?>
+<?if $(var.HasLegacyProduct) = yes ?>
 			<RegistrySearch Id="LegacyProductShareRdpSearch" Root="HKLM" Key="Software\$(var.LegacyProduct)\InstallState\$(var.LegacyProduct)" Name="share_rdp" Type="raw" />
 <?endif?>
 		</Property>
 		<SetProperty Action="SetCurrentShareRdpFromLegacyProduct" Id="CURRENT_SHARE_RDP" Value="[LEGACY_PRODUCT_SHARE_RDP]" Before="SetShareRdpFromCurrentState" Sequence="first" Condition="NOT CURRENT_SHARE_RDP AND LEGACY_PRODUCT_SHARE_RDP" />
 		<Property Id="LEGACY_APP_WINDOWS_INSTALLER32" Secure="yes">
-<?if $(var.LegacyProduct) != $(var.Product) ?>
+<?if $(var.HasLegacyProduct) = yes ?>
 			<RegistrySearch Id="LegacyAppWindowsInstaller32Search" Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\$(var.LegacyProduct)" Name="WindowsInstaller" Type="raw" Bitness="always32" />
 <?endif?>
 		</Property>

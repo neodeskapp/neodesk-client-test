@@ -387,6 +387,9 @@ pub fn core_main() -> Option<CoreMainAction> {
             } else if args[0] == "--install-remote-printer" {
                 #[cfg(windows)]
                 if crate::platform::is_win_10_or_greater() {
+                    // The printer of the app's name before the rename goes
+                    // first: the two share the driver
+                    remove_renamed_app_printer();
                     match remote_printer::install_update_printer(&crate::get_app_name()) {
                         Ok(_) => {
                             log::info!("Remote printer installed/updated successfully");
@@ -403,6 +406,7 @@ pub fn core_main() -> Option<CoreMainAction> {
                 #[cfg(windows)]
                 if crate::platform::is_win_10_or_greater() {
                     remote_printer::uninstall_printer(&crate::get_app_name());
+                    remove_renamed_app_printer();
                     log::info!("Remote printer uninstalled");
                 }
                 return None;
@@ -1022,6 +1026,19 @@ mod tests {
             CoreMainAction::StartUi(_) => panic!("update failure started the UI"),
         }
         assert!(finish_macos_update(Ok(())).is_none());
+    }
+}
+
+/// Removes the remote printer of the app's name before the rename
+/// ("NeoDesk Client Printer"), which an update under the new name leaves.
+#[cfg(windows)]
+fn remove_renamed_app_printer() {
+    let Some(old) = hbb_common::config::app_rename::old_app_name(&crate::get_app_name()) else {
+        return;
+    };
+    if remote_printer::is_rd_printer_installed(old).unwrap_or(false) {
+        remote_printer::uninstall_printer(old);
+        log::info!("Removed the remote printer of {old}");
     }
 }
 
