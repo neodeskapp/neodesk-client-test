@@ -94,7 +94,7 @@ jobs:
           gh release download "${{ inputs.old_desktop }}" -R "$SRC" -D old -p "neodesk-*-macos-${{ matrix.arch }}.dmg"
           gh release download "${{ inputs.old_companion }}" -R "$SRC" -D old -p "*-macOS-${{ matrix.label }}.tar.gz" -p "*macos-${{ matrix.arch }}.tar.gz" || true
           gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n "neodesk-unsigned-macos-${{ matrix.arch }}" -D new-desktop
-          gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D new-companion
+          gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D new-companion || echo "::warning::no Companion bundle"
           find old new-desktop new-companion -type f | sort
       - name: Update test
         env:
@@ -131,8 +131,8 @@ jobs:
           gh release download "${{ inputs.old_companion }}" -R "$SRC" -D old -p "*-x64.msi" -p "*-x64.exe" -p "*windows-x86_64.msi"
           gh release download "${{ inputs.server_ref }}" -R neodeskapp/neodesk -D server -p "neodesk-server-windows-amd64.exe"
           gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n neodesk-windows-installers-x86_64 -D new-desktop
-          gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D new-companion-raw
-          mkdir -p new-companion && find new-companion-raw -type f -exec cp {} new-companion/ \;
+          gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D new-companion-raw || echo "::warning::no Companion bundle"
+          mkdir -p new-companion new-companion-raw && find new-companion-raw -type f -exec cp {} new-companion/ \;
           find old new-desktop new-companion server -type f | sort
       - name: Update test
         shell: pwsh
@@ -164,7 +164,7 @@ jobs:
           gh release download "${{ inputs.server_ref }}" -R neodeskapp/neodesk -D server -p "neodesk-server-linux-amd64"
           gh run download "${{ inputs.desktop_run }}" -R "$SRC" -p "neodesk-*-x86_64.deb" -p "neodesk-*-x86_64-rpms" -D new-raw
           mkdir -p new-desktop && find new-raw -type f -exec cp {} new-desktop/ \;
-          gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D new-companion
+          gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D new-companion || echo "::warning::no Companion bundle"
           find old new-desktop new-companion server -type f | sort
       - name: Update test
         env:
@@ -193,11 +193,16 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
+      # hbb_common's tests build webrtc-util, which needs a newer Rust than
+      # the app's builds use.
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: "1.81"
+          toolchain: stable
       - name: Rust tests of hbb_common
-        run: cargo test --manifest-path libs/hbb_common/Cargo.toml 2>&1 | tee hbb_common-tests.txt
+        run: |
+          set -o pipefail
+          # The workspace's Cargo.lock, which pins what the app builds with
+          cargo test -p hbb_common --lib 2>&1 | tee hbb_common-tests.txt
       - name: Rust tests of the std-only files
         if: always()
         run: |

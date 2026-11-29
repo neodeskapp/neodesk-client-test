@@ -34,7 +34,7 @@
 		</Property>
 		<!-- The app under its old name (NeoDesk Client, NeoDesk Support Agent). -->
 		<Property Id="LEGACY_APP_WINDOWS_INSTALLER" Secure="yes">
-<?if $(var.LegacyProduct) != $(var.Product) ?>
+<?if $(var.HasLegacyProduct) = yes ?>
 			<RegistrySearch Id="LegacyAppWindowsInstallerSearch" Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\$(var.LegacyProduct)" Name="WindowsInstaller" Type="raw" />
 <?endif?>
 		</Property>

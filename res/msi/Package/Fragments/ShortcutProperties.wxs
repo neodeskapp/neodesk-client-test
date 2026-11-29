@@ -28,7 +28,7 @@
 			<RegistrySearch Id="InstallPrinterSearch" Root="HKCR" Key="$(var.RegKeyRoot)" Name="PRINTER" Type="raw" />
 		</Property>
 
-<?if $(var.LegacyProduct) != $(var.Product) ?>
+<?if $(var.HasLegacyProduct) = yes ?>
 		<!-- The same choices of an install under the app's old name. They count
 		     only when the new name has none yet (the first update after the
 		     rename), and a command-line value still wins. -->

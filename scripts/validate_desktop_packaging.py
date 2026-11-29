@@ -414,12 +414,17 @@ try:
         failures.append("res/msi/preprocess.py: the template's upgrade code changed")
 except Exception as err:
     failures.append(f"res/msi/preprocess.py: {type(err).__name__}: {err}")
-includes_lines = ("LegacyProduct", "LegacyRegKeyRoot")
+includes_lines = ("LegacyProduct", "LegacyRegKeyRoot", "HasLegacyProduct")
 for name in includes_lines:
     require("res/msi/preprocess.py", preprocess, f"<?define {name}=")
 # An update carries the old install's settings and the Companion's
 # install-time file over, and an exe install under the old name blocks the
 # MSI like one under the new name.
+# WiX's <?if?> takes values without spaces; the app names have them.
+for wxs in sorted((ROOT / "res/msi/Package").rglob("*.wxs")):
+    for line in wxs.read_text(encoding="utf-8").splitlines():
+        if "<?if" in line and "HasLegacyProduct" not in line and ("Product)" in line):
+            failures.append(f"{wxs.relative_to(ROOT).as_posix()}: compares app names in {line.strip()}")
 require("res/msi/Package/Components/Folders.wxs", read("res/msi/Package/Components/Folders.wxs"),
         'Key="$(var.LegacyRegKeyRoot)" Name="INSTALLFOLDER"')
 for needle in ('Name="STARTMENUSHORTCUTS"', 'Name="DESKTOPSHORTCUTS"', 'Name="PRINTER"'):

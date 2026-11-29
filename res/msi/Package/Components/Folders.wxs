@@ -13,7 +13,7 @@
 		     into the new name's folder; the install-time file moves over from
 		     the old one (CarryInstallConfig). -->
 		<Property Id="LEGACY_INSTALLFOLDER" Secure="yes">
-<?if $(var.LegacyProduct) != $(var.Product) ?>
+<?if $(var.HasLegacyProduct) = yes ?>
 			<RegistrySearch Id="LegacyInstallFolderSearch" Root="HKCR" Key="$(var.LegacyRegKeyRoot)" Name="INSTALLFOLDER" Type="raw" />
 <?endif?>
 		</Property>

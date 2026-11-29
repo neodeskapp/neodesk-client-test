@@ -22,9 +22,9 @@ run yourself. Both run on Windows, macOS and Linux and are a fork of
 - **NeoDesk Desktop** connects to other computers and takes connections. Your
   staff use it, and it goes on any computer you want to reach.
 - **NeoDesk Companion** goes on the computers you support. It only takes
-  connections: started without installing it runs a quick support session,
-  installed it stays with its service, chat and tickets. Its MSI installs it
-  silently with your server's values.
+  connections. Downloaded from a quick support link it runs the quick support
+  session without installing; installed it stays with its service, chat and
+  tickets. Its MSI installs it silently with your server's values.
 
 Neither has a public server built in: until an invite, a pairing code or its
 settings give it your server, it connects to no server at all. NeoDesk
