@@ -982,7 +982,7 @@ def win_pair(c, portal):
     with section("b: Connect with the console's address"):
         if PART != "win-connect":
             raise Skip
-        exit_code, out = ui("type", title, "NeoDesk server", text=CONSOLE)
+        exit_code, out = ui("type", title, "Server address", text=CONSOLE)
         info("b: the console's address typed into NeoDesk server", " ".join(out.split()))
         exit_code, out = ui("click", title, "Connect")
         info("b: click on Connect", " ".join(out.split()))
