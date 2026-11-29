@@ -10,6 +10,8 @@ main (test repo only). One part per job:
                    helper's session, the silent install from the console
     win-pair       a Companion installed by hand, paired with a code and
                    approved from the console
+    win-connect    a Companion installed by hand, Connect with the console's
+                   address in its window, activated from the console
     mac            quick support from the link's disk image
 
 E2E_MODE=upgrade makes the invite and the quick support link on the released
@@ -53,6 +55,7 @@ REPO = os.environ["E2E_REPO"]
 COMPANION_TAG = os.environ.get("COMPANION_TAG", "companion-v0.0.13")
 DESKTOP_TAG = os.environ.get("DESKTOP_TAG", "desktop-v1.6.0-rc.1")
 OLD_COMPANION_TAG = "support-v0.0.12"
+PAIRING = PART in ("win-pair", "win-connect")
 WINDOWS = os.name == "nt"
 MAC = sys.platform == "darwin"
 CONSOLE = "http://127.0.0.1:3375"
@@ -92,6 +95,8 @@ def section(name):
     print(f"== {name}", flush=True)
     try:
         yield
+    except Skip:
+        pass
     except Exception as err:  # noqa: BLE001
         traceback.print_exc()
         record("FAIL", f"{name}: stopped", repr(err))
@@ -605,6 +610,13 @@ def viewer_session(device_id, device_password, label):
     return report
 
 
+def code_limit_pause():
+    """The console takes 20 requests with a code per address and minute, and
+    the checks of pages and downloads count: wait the minute out before an
+    app redeems its code from the same address."""
+    time.sleep(62)
+
+
 # --- Windows -------------------------------------------------------------
 
 PF = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
@@ -697,6 +709,7 @@ def win_desktop(c, invite, label):
         return
     setup = WORK / name
     setup.write_bytes(body)
+    code_limit_pause()
     exit_code, out = run([str(setup), "--silent-install"], 420)
     info("a: setup file --silent-install", f"exit {exit_code} {out[-300:]}")
     folder = PF / "NeoDesk Desktop"
@@ -786,6 +799,7 @@ def win_quick_support(c, support, label):
         return
     file = WORK / name
     file.write_bytes(body)
+    code_limit_pause()
     app = subprocess.Popen([str(file)])
 
     def state():
@@ -954,6 +968,8 @@ def win_pair(c, portal):
     # steps say ("enter this server's address"), then the activation the
     # console does after it scanned the Companion's QR code.
     with section("b: Connect with the console's address"):
+        if PART != "win-connect":
+            raise Skip
         exit_code, out = ui("type", title, "NeoDesk server", text=CONSOLE)
         info("b: the console's address typed into NeoDesk server", " ".join(out.split()))
         exit_code, out = ui("click", title, "Connect")
@@ -970,6 +986,9 @@ def win_pair(c, portal):
             if approved:
                 check("b: after Connect with the console's address and the activation, the server sees the Companion online", online(device_id, 150),
                       f"Connect set the ID server to {rendezvous!r}; {short(peer(device_id), ('id', 'last_online', 'status_text', 'live_status'))}")
+    if PART == "win-connect":
+        kill_tree(window.pid)
+        return
 
     # In the window: Set up by hand, Pair with code, then the server's
     # address and the code, as the console's page tells people.
@@ -1054,6 +1073,7 @@ def linux_invite(c, invite, label):
     check("a: the invite's page gives the install command", command == f"curl -fsSL '{CONSOLE}/join/{code}/install.sh' | sudo sh", command)
     status, _, script = fetch(f"{CONSOLE}/join/{code}/install.sh")
     (OUT / "install.sh").write_bytes(script)
+    code_limit_pause()
     # The runner's sudo keeps the caller's environment (its home and config
     # folder); a person's sudo does not, and neither does the service.
     as_root = command.replace("| sudo sh", "| sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root sh")
@@ -1103,6 +1123,7 @@ def linux_quick_support(c, support, label, page):
     check("d: the link's page gives the run command", command == f"curl -fsSL '{CONSOLE}/s/{code}/run.sh' | sh", command)
     status, _, script = fetch(f"{CONSOLE}/s/{code}/run.sh")
     (OUT / "run.sh").write_bytes(script)
+    code_limit_pause()
     sh("Xvfb :77 -screen 0 1280x800x24 >/dev/null 2>&1 &")
     time.sleep(3)
     env = dict(os.environ, DISPLAY=":77")
@@ -1154,6 +1175,7 @@ def mac_quick_support(c, support, label):
     check("d: the disk image holds NeoDesk Companion.app", exit_code == 0 and apps == ["NeoDesk Companion.app"], f"hdiutil exit {exit_code} {sorted(p.name for p in mount.iterdir()) if mount.exists() else out[-200:]}")
     binary = mount / "NeoDesk Companion.app" / "Contents" / "MacOS" / "NeoDesk Companion"
     log = (OUT / "mac-quick-support.log").open("ab")
+    code_limit_pause()
     app = subprocess.Popen([str(binary), support["deep_link"]], stdout=log, stderr=subprocess.STDOUT)
 
     def state():
@@ -1205,14 +1227,14 @@ def keep_app_logs():
 
 def main():
     new_binary, old_binary = os.environ["SERVER_NEW"], os.environ.get("SERVER_OLD", "")
-    wants_import = PART in ("linux", "win-companion", "win-pair")
+    wants_import = PART in ("linux", "win-companion", "win-pair", "win-connect")
     made = {}
     info("part and mode", f"{PART} {MODE}")
 
     if MODE == "upgrade":
         with section("g: links made on the released server"):
-            made = old_server_phase(old_binary, wants_import and PART != "win-pair")
-    elif wants_import and PART != "win-pair":
+            made = old_server_phase(old_binary, wants_import and not PAIRING)
+    elif wants_import and not PAIRING:
         with section("c: the old release from GitHub"):
             first = Server(new_binary, "new-default-key")
             first.start()
@@ -1241,12 +1263,12 @@ def main():
         portal = {}
         if wants_import:
             with section("c: release import"):
-                if MODE == "upgrade" and PART != "win-pair":
+                if MODE == "upgrade" and not PAIRING:
                     tags = listed_releases(c)
                     check("g: the release imported by the old server is listed by the new one (data folder moved)", OLD_COMPANION_TAG in tags, tags)
                     check("g: the release folder has its new name", (SRV / "console" / "modules" / "neodesk-companion-releases" / OLD_COMPANION_TAG).is_dir() and not (SRV / "console" / "modules" / "neodesk-support-releases").exists(),
                           sorted(p.name for p in (SRV / "console" / "modules").iterdir()))
-                if PART == "win-pair":
+                if PAIRING:
                     status, answer = c.json("POST", "/api/companion-releases/sync", {}, timeout=900)
                     check(f"the console imports {COMPANION_TAG}", status == 201 and answer.get("tag") == COMPANION_TAG, f"HTTP {status} {answer.get('error')}")
                     _, portal = c.json("GET", "/api/portal/installers")
@@ -1283,7 +1305,7 @@ def main():
         elif PART == "mac":
             with section("d: quick support on macOS"):
                 mac_quick_support(c, support, label)
-        elif PART == "win-pair":
+        elif PAIRING:
             with section("b: pairing a Companion"):
                 win_pair(c, portal)
     finally:
