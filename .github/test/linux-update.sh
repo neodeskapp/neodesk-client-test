@@ -95,9 +95,9 @@ rpm_test() { # image, old rpm, new rpm, installer
 rpm_test fedora:40 "$(ls "$OLD"/neodesk-*-linux-x86_64.rpm | head -n1)" "$(ls "$NEW_DESKTOP"/neodesk-*x86_64.rpm | grep -v suse | head -n1)" "dnf install -y -q"
 rpm_test opensuse/leap:15.6 "$(ls "$OLD"/neodesk-*-linux-x86_64-suse.rpm | head -n1)" "$(ls "$NEW_DESKTOP"/neodesk-*x86_64-suse.rpm | head -n1)" "zypper --non-interactive --no-gpg-checks install --allow-unsigned-rpm"
 
-# --- The Companion's tarball ---
-x="$(mktemp -d)"; tar -xzf "$NEW_COMPANION" -C "$x"
-info "Companion tarball" "$(cd "$x" && find . -maxdepth 4 | head -n 20 | tr '\n' ' ')"
+# --- The Companion's tarball: its deb, unpacked as the release does ---
+x="$(mktemp -d)"; mkdir -p "$x/root"; dpkg-deb -x "$NEW_COMPANION_DEB" "$x/root"
+info "Companion package" "$(dpkg-deb -f "$NEW_COMPANION_DEB" Package Version | tr '\n' ' ')"
 check "the Companion's launcher entry says NeoDesk Companion" grep -rq '^Name=NeoDesk Companion$' "$x/root/usr/share/applications/neodesk.desktop"
 check "the Companion's unit says NeoDesk Companion" grep -rq '^Description=NeoDesk Companion$' "$x/root/usr/share/neodesk/files/systemd/neodesk.service" "$x/root/usr/share/neodesk/files/neodesk.service"
 

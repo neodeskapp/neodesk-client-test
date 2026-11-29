@@ -164,7 +164,10 @@ jobs:
           gh release download "${{ inputs.server_ref }}" -R neodeskapp/neodesk -D server -p "neodesk-server-linux-amd64"
           gh run download "${{ inputs.desktop_run }}" -R "$SRC" -p "neodesk-*-x86_64.deb" -p "neodesk-*-x86_64-rpms" -D new-raw
           mkdir -p new-desktop && find new-raw -type f -exec cp {} new-desktop/ \;
-          gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D new-companion || echo "::warning::no Companion bundle"
+          # The Companion's tarball is its deb unpacked; the deb is there before
+          # the release bundle is.
+          gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-*-x86_64.deb" -D companion-raw
+          mkdir -p new-companion && find companion-raw -name '*.deb' -exec cp {} new-companion/companion.deb \;
           find old new-desktop new-companion server -type f | sort
       - name: Update test
         env:
@@ -174,7 +177,7 @@ jobs:
         run: |
           chmod +x server/neodesk-server-linux-amd64
           export SERVER_BIN="$PWD/server/neodesk-server-linux-amd64"
-          export NEW_COMPANION="$(find new-companion -name 'NeoDesk-Companion-*-Linux-x64.tar.gz' | head -n1)"
+          export NEW_COMPANION_DEB="$PWD/new-companion/companion.deb"
           bash .github/test/linux-update.sh
       - uses: actions/upload-artifact@v4
         if: always()
