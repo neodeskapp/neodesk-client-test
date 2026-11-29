@@ -43,8 +43,8 @@ function Uninstall-Entries {
   }
 }
 function Msi($what, $file, $log, [string[]]$props = @()) {
-  $args = @('/i', "`"$file`"", '/qn', '/norestart', '/l*v', "`"$(Join-Path $env:OUT $log)`"") + $props
-  $p = Start-Process msiexec.exe -ArgumentList $args -Wait -PassThru
+  $msiArgs = @('/i', "`"$file`"", '/qn', '/norestart', '/l*v', "`"$(Join-Path $env:OUT $log)`"") + $props
+  $p = Start-Process msiexec.exe -ArgumentList $msiArgs -Wait -PassThru
   Info "$what msiexec exit" $p.ExitCode
   return $p.ExitCode
 }
