@@ -185,6 +185,8 @@ Check 'the Companion started as a quick support file says NeoDesk Companion' { (
 Shot 'companion-quick-support'
 Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$env:RUNNER_TEMP*" -or $_.ProcessName -like 'NeoDesk-QuickSupport*' } | Stop-Process -Force -ErrorAction SilentlyContinue
 # The same with the Companion's name in the file, which the app takes too.
+Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'neodesk*' -and $_.Path -and -not $_.Path.StartsWith($env:ProgramFiles) -and $_.Path -notlike '*neodesk-server*' } | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep 3
 $qs2 = Join-Path $env:RUNNER_TEMP 'NeoDesk-Companion-127.0.0.1_21114_http-ABCDEFGH.exe'
 Copy-Item $cExe.FullName $qs2
 $p = Start-Process $qs2 -PassThru; Start-Sleep 25
