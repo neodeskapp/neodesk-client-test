@@ -1406,7 +1406,11 @@ def linux_pair(c, portal):
     deb = next(iter(sorted(release_dir(DESKTOP_TAG).glob("*.deb"))), None)
     _, depends = sh(f"dpkg-deb -f '{deb}' Depends") if deb else (1, "")
     names = [re.split(r"[\s(]", alt.split("|")[0].strip())[0] for alt in depends.split(",") if alt.strip()]
-    exit_code, out = sh("sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq " + " ".join(names), 600)
+    # Ubuntu 24.04 names some of them with t64, 22.04 without.
+    exit_code, out = sh("missing=''; for p in " + " ".join(names) + "; do "
+                        "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \"$p\" >/dev/null 2>&1 || "
+                        "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \"${p%t64}\" >/dev/null 2>&1 || missing=\"$missing $p\"; "
+                        "done; echo \"missing:$missing\"; [ -z \"$missing\" ]", 900)
     info("b: the package's dependencies", f"exit {exit_code} {names} {out.strip()[-200:]}")
     # The runner has no desktop session: the service's --server as root
     # under Xvfb, as the a part runs NeoDesk Desktop.
