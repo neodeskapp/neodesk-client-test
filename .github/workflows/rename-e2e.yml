@@ -42,6 +42,9 @@ on:
       release_repo:
         description: "console: read the app releases from this repository's published releases through GitHub itself, with the server's built-in keys (empty: this repository's test releases through the stand-in)"
         default: ""
+      console_builds:
+        description: "console: runs serves the Companion of companion_run (its signed release bundle) and the published desktop-v1.6.0-rc.1 of source_repo through the stand-in, checked with the server's built-in keys (empty: the test releases)"
+        default: ""
       console_matrix:
         description: "console: the parts to run, as a JSON list"
         default: >-
@@ -409,6 +412,19 @@ jobs:
           fi
           chmod +x server-new/* server-old/*
           gh release view "${{ inputs.console_server }}" -R neodeskapp/neodesk --json name,targetCommitish -q '"server under test: " + .name + " " + .targetCommitish'
+          if [ "${{ inputs.console_builds }}" = runs ]; then
+            # The Companion as companion_run signed it, under the source
+            # repository's name, so the server checks it with its built-in key.
+            root="releases/$SRC"
+            mkdir -p "$root"
+            gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D bundle
+            tag="$(python .github/test/stand_in_release.py bundle/neodesk-companion-generic-* "$root" "$SRC")"
+            echo "COMPANION_TAG=$tag" >> "$GITHUB_ENV"
+            gh api "repos/$SRC/releases/tags/desktop-v1.6.0-rc.1" > "$root/desktop-v1.6.0-rc.1.json"
+            gh release download desktop-v1.6.0-rc.1 -R "$SRC" -D "$root/desktop-v1.6.0-rc.1" -p SHA256SUMS -p SHA256SUMS.sig -p "neodesk-*-windows-x86_64.exe" -p "neodesk-*-linux-x86_64.deb"
+            find releases -type f | sort
+            exit 0
+          fi
           root="releases/$GITHUB_REPOSITORY"
           REL="${{ inputs.release_repo || github.repository }}"
           mkdir -p "$root"
@@ -435,8 +451,9 @@ jobs:
         env:
           E2E_PART: ${{ matrix.part }}
           E2E_MODE: ${{ matrix.mode }}
-          E2E_REPO: ${{ github.repository }}
+          E2E_REPO: ${{ inputs.console_builds == 'runs' && inputs.source_repo || github.repository }}
           E2E_REAL: ${{ inputs.release_repo != '' && '1' || '' }}
+          E2E_BUILDS: ${{ inputs.console_builds }}
           COMPANION_KEY: ${{ vars.NEODESK_SUPPORT_RELEASE_PUBLIC_KEY }}
           DESKTOP_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
           PYTHONUTF8: "1"

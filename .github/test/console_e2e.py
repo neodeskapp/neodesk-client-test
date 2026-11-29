@@ -12,7 +12,15 @@ main (test repo only). One part per job:
                    approved from the console
     win-connect    a Companion installed by hand, Connect with the console's
                    address in its window, activated from the console
+    linux-pair     the Companion's Linux files put in place by hand, joined
+                   without a token, approved from the console
     mac            quick support from the link's disk image
+    mac-pair       the Companion's app copied to /Applications, joined
+                   without a token, approved from the console
+
+The pairing parts time the approval: from the console's Approve until the
+server takes the device's key (online, takes sessions) and until the app
+says it is approved.
 
 E2E_MODE=upgrade makes the invite and the quick support link on the released
 server (SERVER_OLD) first and then uses them on the new one, on the same
@@ -21,6 +29,10 @@ data folder.
 The new server reads the releases of the test repository from
 fake_github.py on this machine: the job downloaded them with its own token,
 the server gets none.
+
+E2E_BUILDS=runs: the stand-in serves the source repository's releases as
+the build runs signed them (stand_in_release.py), and the server checks
+them with its built-in keys.
 
 Env: E2E_PART, E2E_MODE, SERVER_NEW, SERVER_OLD, RELEASES (the folder fake_github.py
 serves), E2E_REPO (owner/name of the test repository), COMPANION_KEY and
@@ -37,6 +49,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -58,7 +71,10 @@ OLD_COMPANION_TAG = "support-v0.0.12"
 # The published releases of the source repository, read from GitHub itself
 # with the keys the server has built in (no stand-in, no key settings).
 REAL = os.environ.get("E2E_REAL", "") == "1"
-PAIRING = PART in ("win-pair", "win-connect")
+# The releases of the build runs, through the stand-in, with the server's
+# built-in keys: no key settings, no old release.
+RUNS = os.environ.get("E2E_BUILDS", "") == "runs"
+PAIRING = PART in ("win-pair", "win-connect", "linux-pair", "mac-pair")
 WINDOWS = os.name == "nt"
 MAC = sys.platform == "darwin"
 CONSOLE = "http://127.0.0.1:3375"
@@ -231,6 +247,8 @@ class Server:
             [self.binary, "-init-admin-pass", ADMIN_PASS, "-db", "db.sqlite3", "-key-file", "id_ed25519", "-relay-servers", "127.0.0.1"],
             cwd=SRV, env=env, stdout=self.out, stderr=subprocess.STDOUT,
         )
+        global KEYS
+        KEYS = KeyLog(self.log)
         up = wait_for(lambda: fetch(API + "/api/health", timeout=5)[0] == 200, 120, 1)
         console = wait_for(lambda: fetch(CONSOLE + "/api/auth/login-page", timeout=5)[0] == 200, 120, 1)
         check(f"the {self.label} server answers on its API port and its console", bool(up and console))
@@ -256,6 +274,44 @@ class Server:
 
 def server_key():
     return (SRV / "id_ed25519.pub").read_text(encoding="utf-8").strip()
+
+
+class KeyLog(threading.Thread):
+    """Reads the server's log as it grows and notes when it took a device's
+    key ("PK registered for <id>"): from then on the device is online and
+    takes sessions."""
+
+    def __init__(self, path):
+        super().__init__(daemon=True)
+        self.path, self.seen = Path(path), {}
+        self.start()
+
+    def run(self):
+        pos, rest = 0, b""
+        while True:
+            try:
+                with self.path.open("rb") as f:
+                    f.seek(pos)
+                    chunk = f.read()
+            except OSError:
+                chunk = b""
+            if chunk:
+                pos += len(chunk)
+                lines = (rest + chunk).split(b"\n")
+                rest = lines.pop()
+                now = time.monotonic()
+                for line in lines:
+                    m = re.search(rb"PK registered for (\S+)", line)
+                    if m:
+                        self.seen.setdefault(m.group(1).decode(), []).append(now)
+            time.sleep(0.25)
+
+    def first(self, device_id, since):
+        """When the server took the device's key after `since` (monotonic), or None."""
+        return next((t for t in self.seen.get(str(device_id), []) if t >= since), None)
+
+
+KEYS = None  # the KeyLog of the server running now
 
 
 def api_token():
@@ -482,7 +538,7 @@ def import_new_release(c):
     """c, the new names: the test repository's companion-v0.0.13, checked
     with its own key (NEODESK_COMPANION_RELEASE_REPO and _PUBLIC_KEY)."""
     before = listed_releases(c)
-    if not REAL or MODE == "upgrade":
+    if not (REAL or RUNS) or MODE == "upgrade":
         check("c: the release imported before is still listed after the restart", OLD_COMPANION_TAG in before, before)
     status, signing = c.json("GET", "/api/companion-releases/signing-status")
     info("release key with NEODESK_COMPANION_RELEASE_PUBLIC_KEY set", signing)
@@ -501,7 +557,7 @@ def import_new_release(c):
               any("/releases?per_page=30" in line for line in asked) and not any("auth=yes" in line for line in asked),
               f"{len(asked)} requests, first: {asked[:2]}")
     tags = listed_releases(c)
-    if not REAL or MODE == "upgrade":
+    if not (REAL or RUNS) or MODE == "upgrade":
         check("c: both releases are listed, the new one first", tags[:2] == [COMPANION_TAG, OLD_COMPANION_TAG], tags)
     else:
         check("c: the published release is listed", tags[:1] == [COMPANION_TAG], tags)
@@ -523,6 +579,8 @@ def import_new_release(c):
     for path, what in ((f"/downloads/companion/{COMPANION_TAG}/{name}", "the new download address"),
                        (f"/downloads/generic-agent/{COMPANION_TAG}/{name}", "the old download address /downloads/generic-agent/ (links people saved)"),
                        (f"/downloads/generic-agent/{OLD_COMPANION_TAG}/NeoDesk-Support-0.0.12-x64.exe", "the old address of an old release's file")):
+        if OLD_COMPANION_TAG in path and (REAL or RUNS) and MODE != "upgrade":
+            continue  # no old release was imported
         status, _, body = fetch(CONSOLE + path)
         ok = status == 200 and (OLD_COMPANION_TAG in path or sha256(body) == digest)
         check(f"{what} serves the file", ok, f"HTTP {status} {len(body)} bytes {path}")
@@ -627,6 +685,151 @@ def code_limit_pause():
     the checks of pages and downloads count: wait the minute out before an
     app redeems its code from the same address."""
     time.sleep(62)
+
+
+# --- timing ----------------------------------------------------------------
+
+# The option the app keeps what the server last said about the device in,
+# as JSON; empty once it is approved and the signal server took its key.
+# The window's "Waiting for an admin" line reads it.
+STANDING = "neodesk-device-standing"
+# An approval has to reach the app within this many seconds of Approve.
+APPROVED_WITHIN = 20
+# How long the timing waits, so slow apps still get a number.
+APPROVAL_WATCH = 240
+
+
+class Until(threading.Thread):
+    """Seconds from t0 (monotonic) until test() first holds, tried every
+    `every` seconds in a thread of its own; None when it did not within
+    `seconds`."""
+
+    def __init__(self, test, t0, seconds, every=1.0):
+        super().__init__(daemon=True)
+        self.test, self.t0, self.seconds, self.every = test, t0, seconds, every
+        self.after = None
+        self.start()
+
+    def run(self):
+        while time.monotonic() < self.t0 + self.seconds:
+            try:
+                ok = self.test()
+            except Exception:  # noqa: BLE001
+                ok = False
+            if ok:
+                self.after = time.monotonic() - self.t0
+                return
+            time.sleep(self.every)
+
+    def result(self):
+        self.join()
+        return self.after
+
+
+def seconds_text(value, limit=APPROVAL_WATCH):
+    return f"{value:.0f} s" if value is not None else f"more than {limit} s"
+
+
+def key_taken_after(device_id, t0, wait=15):
+    """Seconds from t0 until the server took the device's key, or None."""
+    if not device_id or KEYS is None:
+        return None
+    at = wait_for(lambda: KEYS.first(device_id, t0), wait, 1)
+    return at - t0 if at else None
+
+
+def standing_by(read):
+    """The app's neodesk-device-standing as read(option) prints it: the
+    JSON, "" when it is empty, None when the read failed (a failed read
+    prints nothing too, so an empty answer counts only when the app's key
+    reads back as this server's)."""
+    value = read(STANDING)
+    if value.startswith("{"):
+        return value
+    if value == "" and read("key") == server_key():
+        return ""
+    return None
+
+
+def time_approval(prefix, device_id, activate, standing, waiting_in_window=None):
+    """Approves the waiting device through activate() and times, from that
+    call, (a) the server taking the device's key, so that it is online and
+    takes sessions, and (b) the app saying it is approved: its
+    neodesk-device-standing empty and, where the window can be read
+    (waiting_in_window() is True or False), the window no longer waiting.
+    Checks that (b) comes within APPROVED_WITHIN seconds."""
+    # A device that waits: its own enrollment check has answered pending,
+    # not only the signal server (an approval before that first check would
+    # reach the app with that check, whatever its pace).
+    before = wait_for(lambda: (value := standing()) and '"enrollment":"pending"' in value and value, 150, 2) or standing()
+    check(f"{prefix}: before Approve the app's {STANDING} says its enrollment waits", bool(before) and '"enrollment":"pending"' in before, before)
+    if waiting_in_window:
+        check(f"{prefix}: before Approve the window says it waits for an admin", waiting_in_window() is True)
+    t0 = time.monotonic()
+    if not activate():
+        return None
+    keys = Until(lambda: KEYS is not None and KEYS.first(device_id, t0), t0, APPROVAL_WATCH, 0.5)
+    app = Until(lambda: standing() == "", t0, APPROVAL_WATCH, 1)
+    window = Until(lambda: waiting_in_window() is False, t0, APPROVAL_WATCH, 1) if waiting_in_window else None
+    to_app = app.result()
+    to_window = window.result() if window else None
+    to_online = KEYS.first(device_id, t0) - t0 if keys.result() is not None else None
+    if window:
+        said = max(to_app, to_window) if to_app is not None and to_window is not None else None
+        window_text = f"{seconds_text(to_window)} to the window ({seconds_text(to_app)} to {STANDING} empty)"
+    else:
+        said = to_app
+        window_text = f"{seconds_text(to_app)} to {STANDING} empty, which the window shows (the window itself is not read on this system)"
+    info(f"{prefix}: approval", f"{seconds_text(to_online)} to online, {window_text}")
+    check(f"{prefix}: the app says it is approved within {APPROVED_WITHIN} s of Approve", said is not None and said <= APPROVED_WITHIN,
+          f"{seconds_text(said)}; standing now {standing()!r}")
+    return {"online": to_online, "window": to_window, "standing": to_app}
+
+
+def approve_waiting(c, prefix, device_id, standing, waiting_in_window=None, how=""):
+    """The Companion waits in the console's approval list (managed mode);
+    approves it the way the console's QR scan does, timed (time_approval)."""
+    def pending():
+        _, answer = c.json("GET", "/api/enrollment/pending")
+        return device_id in json.dumps(answer) and answer
+
+    waiting = wait_for(pending, 150, 3)
+    check(f"{prefix}: {how + ', ' if how else ''}the Companion waits for approval in the console (managed mode)", bool(waiting), json.dumps(waiting)[:400] if waiting else "")
+    if not waiting:
+        return None
+    shot(f"{PART}-waiting")
+
+    def activate():
+        status, answer = c.json("POST", "/api/companion-pairing/activate", {"device_id": device_id, "display_name": "E2E Companion"})
+        check(f"{prefix}: /api/companion-pairing/activate approves the waiting Companion under a name", status == 200 and answer.get("success") is True, f"HTTP {status} {answer}")
+        return status == 200
+
+    timing = time_approval(prefix, device_id, activate, standing, waiting_in_window)
+    shot(f"{PART}-approved")
+    if timing is None:
+        return None
+    listed = wait_for(lambda: device_listed(c, device_id), 60, 3)
+    check(f"{prefix}: the Companion is in the device list under the name it was approved with", bool(listed) and "E2E Companion" in json.dumps(listed), short(listed))
+    info(f"{prefix}: the device as the console shows it", short(device_of(c, device_id)))
+    _, still = c.json("GET", "/api/enrollment/pending")
+    check(f"{prefix}: it no longer waits for approval", device_id not in json.dumps(still))
+    return timing
+
+
+def companion_file(portal, system, arch, ext, what):
+    """The Companion's file for a system as the console's download page
+    serves it from the imported release, checked against the manifest."""
+    name, digest = companion_asset(system, arch, ext)
+    url = next((i["url"] for i in portal.get("installers", []) if i.get("url", "").endswith("/" + name)), "") if name else ""
+    url = url or (f"{CONSOLE}/downloads/companion/{COMPANION_TAG}/{name}" if name else "")
+    status, _, body = fetch(url) if url else (0, None, b"")
+    ok = status == 200 and sha256(body) == digest
+    check(f"b: the console serves the Companion's {what} from the imported release", ok, f"HTTP {status} {url}")
+    if not ok:
+        return None
+    file = WORK / name
+    file.write_bytes(body)
+    return file
 
 
 # --- Windows -------------------------------------------------------------
@@ -812,18 +1015,22 @@ def win_quick_support(c, support, label):
     file = WORK / name
     file.write_bytes(body)
     code_limit_pause()
+    t0 = time.monotonic()
     app = subprocess.Popen([str(file)])
+    window_watch = Until(lambda: any(t.endswith(":NeoDesk Companion") for t in windows()), t0, 180, 1)
 
     def state():
         _, answer = c.json("GET", f"/api/support/sessions/{session_id}")
         return answer.get("session") or {}
 
     opened = wait_for(lambda: state().get("status") not in (None, "", "waiting") and state(), 120, 3)
+    to_session = time.monotonic() - t0 if opened else None
     info("d: the session once the app took the link", short(opened, ("status", "device_id", "hostname", "platform", "redeemed_at", "consent_at", "password_ready")))
     check("d: the file starts a quick support session that registers with the server", bool(opened) and opened.get("status") in ("opened", "asking", "allowed"), short(state(), ("status", "redeemed_at")))
     time.sleep(6)
     titles = windows()
     check("d: the quick support window says NeoDesk Companion", any(t.endswith(":NeoDesk Companion") for t in titles), titles)
+    to_window = window_watch.result()
     info("d: processes", processes())
     shot("quick-support-consent")
     texts = ui_dump("NeoDesk Companion", "ui-quick-support.txt")
@@ -844,6 +1051,8 @@ def win_quick_support(c, support, label):
         ready = wait_for(lambda: state().get("password_ready") and state(), 60, 3)
         device_id = state().get("device_id")
         check("d: the session names its device and has its one-time password ready", bool(ready) and bool(device_id), short(state(), ("status", "device_id", "hostname", "platform", "password_ready")))
+        info("d: quick support", f"{seconds_text(to_session, 120)} from the start to the session at the server, "
+             f"{seconds_text(key_taken_after(device_id, t0), 180)} to online (after Allow), {seconds_text(to_window, 180)} to the window")
         check("d: the quick support device is online at the server", online(device_id, 60), short(peer(device_id), ("id", "last_online", "hostname")))
         # Connect in the browser: the Viewer asks the console for the
         # session's one-time password itself, so the test hands it none.
@@ -894,7 +1103,9 @@ def win_silent_install(c):
     folder = WORK / "silent"
     folder.mkdir(exist_ok=True)
     archive.extractall(folder)
+    t0 = time.monotonic()
     exit_code, out = run(["cmd", "/c", "install.cmd"], 600, cwd=folder)
+    to_installed = time.monotonic() - t0
     info("e: install.cmd ran", f"exit {exit_code} {out.replace(token, '<token>')[-400:]}")
     app = PF / "NeoDesk Companion"
     check("e: NeoDesk Companion is installed with its service", bool(wait_for(lambda: service("NeoDesk Companion") == "Running", 120, 3)) and (app / "neodesk.exe").exists(), f"service {service('NeoDesk Companion')}")
@@ -909,6 +1120,9 @@ def win_silent_install(c):
     check("e: the Companion appears in the console's device list, enrolled by its token", bool(listed), short(listed))
     info("e: the device as the console shows it", short(device_of(c, device_id)))
     check("e: the server sees the Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    info("e: silent install", f"{seconds_text(key_taken_after(device_id, t0), 600)} from install.cmd to online (install.cmd took {to_installed:.0f} s)")
+    standing = standing_by(lambda option: cli(app, "--option", option))
+    check(f"e: the Companion does not say it waits ({STANDING} empty)", standing == "", repr(standing))
     _, pending = c.json("GET", "/api/enrollment/pending")
     check("e: it does not wait for approval", device_id not in json.dumps(pending), json.dumps(pending)[:200])
     _, tokens = c.json("GET", "/api/panel/tokens")
@@ -956,25 +1170,27 @@ def win_pair(c, portal):
     status, host = c.json("GET", "/api/panel/pairing/host")
     info("b: the address the pairing page tells people to type", host)
 
-    def pending():
-        _, answer = c.json("GET", "/api/enrollment/pending")
-        return device_id in json.dumps(answer) and answer
+    def standing():
+        return standing_by(lambda option: cli(app, "--option", option))
+
+    def waiting_in_window():
+        """True while the window says it waits for an admin, False once it
+        shows its page without that, None when it cannot be read."""
+        code_, out = ui("dump", title)
+        if code_ != 0 or "\tClose\t" not in out or len(out.splitlines()) < 6:
+            return None
+        return "Waiting for an admin" in out
 
     approved = False
 
     def approve(how):
-        """Approves the waiting Companion the way the console's QR scan does."""
+        """Approves the waiting Companion the way the console's QR scan
+        does, and times how soon the server and the app know."""
         nonlocal approved
-        waiting = wait_for(pending, 120, 5)
-        check(f"b: {how}, the Companion waits for approval in the console (managed mode)", bool(waiting), json.dumps(waiting)[:400] if waiting else "")
-        if not waiting:
-            return
-        shot("companion-waiting")
+        ui_dump(title, "ui-companion-waiting.txt")
+        approved = approve_waiting(c, "b", device_id, standing, waiting_in_window, how) is not None
         status, _ = c.json("POST", "/api/agent-pairing/activate", {"device_id": device_id, "display_name": "E2E Companion"})
         check("the old path /api/agent-pairing/activate is gone (console and CLI only)", status == 404, f"HTTP {status}")
-        status, answer = c.json("POST", "/api/companion-pairing/activate", {"device_id": device_id, "display_name": "E2E Companion"})
-        check("b: /api/companion-pairing/activate approves the waiting Companion under a name", status == 200 and answer.get("success") is True, f"HTTP {status} {answer}")
-        approved = status == 200
 
     # Connect in the window with the console's address, as the console's
     # steps say ("enter this server's address"), then the activation the
@@ -1049,22 +1265,9 @@ def win_pair(c, portal):
         info("b: server set through neodesk.exe --option instead", cli(app, "--option", "custom-rendezvous-server"))
     if not approved:
         approve("after the pairing")
-    listed = wait_for(lambda: device_listed(c, device_id), 60, 3)
-    check("b: the Companion is in the device list under the name it was approved with", bool(listed) and "E2E Companion" in json.dumps(listed), short(listed))
-    info("b: the device as the console shows it", short(device_of(c, device_id)))
-    _, still = c.json("GET", "/api/enrollment/pending")
-    check("b: it no longer waits for approval", device_id not in json.dumps(still))
     check("b: the server sees the paired Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
-
-    # The app asks the server again every two minutes while it waits.
-    def approved_in_window():
-        code_, out = ui("dump", title)
-        return code_ == 0 and "\tThis computer\t" in out and "Waiting for an administrator" not in out
-
-    learned = wait_for(approved_in_window, 240, 15)
     shot("companion-paired")
-    texts = ui_dump(title, "ui-companion-paired.txt")
-    check("b: the Companion's window stops waiting for an administrator within four minutes", bool(learned), texts[:8])
+    ui_dump(title, "ui-companion-paired.txt")
     kill_tree(window.pid)
 
 
@@ -1140,18 +1343,24 @@ def linux_quick_support(c, support, label, page):
     time.sleep(3)
     env = dict(os.environ, DISPLAY=":77")
     log = (OUT / "run-sh.log").open("ab")
+    t0 = time.monotonic()
     app = subprocess.Popen(["bash", "-c", command], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    window_watch = Until(lambda: "NeoDesk Companion" in sh("DISPLAY=:77 xdotool search --name '.' getwindowname %@ 2>/dev/null | sort -u")[1].splitlines(), t0, 240, 1)
 
     def state():
         _, answer = c.json("GET", f"/api/support/sessions/{session_id}")
         return answer.get("session") or {}
 
     opened = wait_for(lambda: state().get("status") not in (None, "", "waiting") and state(), 180, 3)
+    to_session = time.monotonic() - t0 if opened else None
     info("d: the session once the app took the link", short(opened, ("status", "device_id", "hostname", "platform", "redeemed_at", "password_ready")))
     check("d: the run command starts a quick support session that registers with the server", bool(opened) and opened.get("status") in ("opened", "asking", "allowed"), short(state(), ("status", "redeemed_at")))
     time.sleep(8)
     _, titles = sh("DISPLAY=:77 xdotool search --name '.' getwindowname %@ 2>/dev/null | sort -u")
     check("d: the quick support window says NeoDesk Companion", "NeoDesk Companion" in titles.splitlines(), titles.splitlines()[:10])
+    device_id = state().get("device_id")
+    info("d: quick support", f"{seconds_text(to_session, 180)} from the run command to the session at the server, "
+         f"{seconds_text(key_taken_after(device_id, t0), 240)} to online ({device_id or 'no device yet'}), {seconds_text(window_watch.result(), 240)} to the window")
     shot("linux-quick-support")
     _, procs = sh("pgrep -af neodesk | grep -v neodesk-server | cut -c1-200")
     info("d: processes", procs.splitlines())
@@ -1164,6 +1373,72 @@ def linux_quick_support(c, support, label, page):
         os.killpg(app.pid, 15)
     except Exception:  # noqa: BLE001
         pass
+
+
+LINUX_APP = "/usr/share/neodesk/neodesk"
+
+
+def linux_app(*args, timeout=60):
+    """The installed Companion's command line as root: its last line."""
+    _, out = run(ROOT_ENV + [LINUX_APP, *args], timeout)
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def set_server_by_cli(set_option):
+    """The console's server, key and API address, with no token: what the
+    Companion's own setup by hand sets."""
+    for option, value in (("custom-rendezvous-server", "127.0.0.1"), ("relay-server", "127.0.0.1"), ("api-server", API), ("key", server_key())):
+        set_option(option, value)
+
+
+def linux_pair(c, portal):
+    """b on Linux: the Companion's Linux files from the console put in place
+    by hand, joined to the console without a token, so it waits for
+    approval, and approved from the console."""
+    file = companion_file(portal, "linux", "x86_64", "tar.gz", "Linux files")
+    if not file:
+        return
+    unpacked = WORK / "linux-companion"
+    exit_code, out = sh(f"mkdir -p '{unpacked}' && tar -xzf '{file}' -C '{unpacked}' && sudo cp -a '{unpacked}/root/.' /")
+    check("b: the Companion's Linux files go into /usr/share/neodesk", exit_code == 0 and Path(LINUX_APP).exists(), out.strip()[-300:])
+    # What the package would pull in (the same as NeoDesk Desktop's deb).
+    deb = next(iter(sorted(release_dir(DESKTOP_TAG).glob("*.deb"))), None)
+    _, depends = sh(f"dpkg-deb -f '{deb}' Depends") if deb else (1, "")
+    names = [re.split(r"[\s(]", alt.split("|")[0].strip())[0] for alt in depends.split(",") if alt.strip()]
+    # Ubuntu 24.04 names some of them with t64, 22.04 without.
+    exit_code, out = sh("missing=''; for p in " + " ".join(names) + "; do "
+                        "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \"$p\" >/dev/null 2>&1 || "
+                        "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \"${p%t64}\" >/dev/null 2>&1 || missing=\"$missing $p\"; "
+                        "done; echo \"missing:$missing\"; [ -z \"$missing\" ]", 900)
+    info("b: the package's dependencies", f"exit {exit_code} {names} {out.strip()[-200:]}")
+    # The runner has no desktop session: the service's --server as root
+    # under Xvfb, as the a part runs NeoDesk Desktop.
+    sh("Xvfb :77 -screen 0 1280x800x24 >/dev/null 2>&1 &")
+    time.sleep(3)
+    log = OUT / "linux-companion-server.log"
+    device_id = ""
+    for attempt in range(1, 4):
+        sh(f"sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root DISPLAY=:77 nohup {LINUX_APP} --server >> '{log}' 2>&1 &")
+        device_id = wait_for(lambda: re.fullmatch(r"\d{6,}", linux_app("--get-id")) and linux_app("--get-id"), 40, 2) or ""
+        info("b: neodesk --server as root", f"start {attempt}: ID {device_id or 'none'}")
+        if device_id:
+            break
+        sh(f"sudo pkill -f '^{LINUX_APP} --server'; true")
+        time.sleep(3)
+    check("b: the Companion's --server runs and answers on its IPC", bool(device_id), device_id)
+    if not device_id:
+        return
+    set_server_by_cli(lambda option, value: linux_app("--option", option, value))
+    rendezvous, key = linux_app("--option", "custom-rendezvous-server"), linux_app("--option", "key")
+    check("b: the Companion takes the console's server and key through its command line", rendezvous == "127.0.0.1" and key == server_key(), f"ID server {rendezvous!r} key matches: {key == server_key()}")
+    # The window, for the screenshots; its text is not read on Linux.
+    sh(f"sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root DISPLAY=:77 nohup {LINUX_APP} >> '{OUT / 'linux-companion-window.log'}' 2>&1 &")
+    approve_waiting(c, "b", device_id, lambda: standing_by(lambda option: linux_app("--option", option)), how="joined without a token")
+    check("b: the server sees the Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    _, procs = sh("pgrep -af neodesk | grep -v neodesk-server | cut -c1-160")
+    info("b: processes", procs.splitlines())
+    sh(f"sudo pkill -f '^{LINUX_APP}'; true")
 
 
 # --- macOS ---------------------------------------------------------------
@@ -1188,6 +1463,7 @@ def mac_quick_support(c, support, label):
     binary = mount / "NeoDesk Companion.app" / "Contents" / "MacOS" / "NeoDesk Companion"
     log = (OUT / "mac-quick-support.log").open("ab")
     code_limit_pause()
+    t0 = time.monotonic()
     app = subprocess.Popen([str(binary), support["deep_link"]], stdout=log, stderr=subprocess.STDOUT)
 
     def state():
@@ -1195,12 +1471,16 @@ def mac_quick_support(c, support, label):
         return answer.get("session") or {}
 
     opened = wait_for(lambda: state().get("status") not in (None, "", "waiting") and state(), 150, 3)
+    to_session = time.monotonic() - t0 if opened else None
     info("d: the session once the app took the link", short(opened, ("status", "device_id", "hostname", "platform", "redeemed_at", "password_ready")))
     check("d: the app started from the image with the link runs a quick support session that registers with the server", bool(opened) and opened.get("status") in ("opened", "asking", "allowed"), short(state(), ("status", "redeemed_at")))
     time.sleep(10)
     _, listed = run(["swift", str(HERE / "windows.swift"), "neodesk"], 180)
     info("d: windows", listed.splitlines()[:8])
     check("d: the quick support window belongs to NeoDesk Companion", any(line.split("\t")[2:3] == ["NeoDesk Companion"] for line in listed.splitlines()), [line.split("\t")[2:4] for line in listed.splitlines()][:6])
+    device_id = state().get("device_id")
+    info("d: quick support", f"{seconds_text(to_session, 150)} from the start to the session at the server, "
+         f"{seconds_text(key_taken_after(device_id, t0), 150)} to online ({device_id or 'no device yet'}); the window is not timed on macOS")
     shot("mac-quick-support")
     _, procs = run(["pgrep", "-fl", "NeoDesk"], 30)
     info("d: processes", procs.splitlines()[:8])
@@ -1214,6 +1494,59 @@ def mac_quick_support(c, support, label):
     run(["pkill", "-f", "NeoDesk Companion"], 30)
     time.sleep(3)
     run(["hdiutil", "detach", str(mount), "-force"], 60)
+
+
+MAC_APP = Path("/Applications/NeoDesk Companion.app")
+MAC_BIN = MAC_APP / "Contents" / "MacOS" / "NeoDesk Companion"
+
+
+def mac_app(*args, timeout=60):
+    """The installed Companion's command line as root (its IPC reaches the
+    --server of the signed-in user): its last line."""
+    _, out = run(["sudo", str(MAC_BIN), *args], timeout)
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def mac_pair(c, portal):
+    """b on macOS: the Companion's app from the console copied to
+    /Applications, its --server started as the signed-in user, joined to the
+    console without a token, so it waits for approval, and approved from the
+    console."""
+    import platform
+
+    arch = "arm64" if platform.machine() == "arm64" else "x64"
+    file = companion_file(portal, "macos", arch, "tar.gz", "macOS app")
+    if not file:
+        return
+    unpacked = WORK / "mac-companion"
+    unpacked.mkdir(exist_ok=True)
+    exit_code, out = run(["tar", "-xzf", str(file), "-C", str(unpacked)], 300)
+    apps = sorted(unpacked.glob("*/NeoDesk Companion.app"))
+    if apps:
+        exit_code, out = run(["sudo", "cp", "-R", str(apps[0]), "/Applications/"], 300)
+    check("b: NeoDesk Companion.app goes into /Applications", bool(apps) and exit_code == 0 and MAC_BIN.exists(), f"{[str(p) for p in apps]} {out.strip()[-200:]}")
+    if not MAC_BIN.exists():
+        return
+    server = subprocess.Popen([str(MAC_BIN), "--server"], stdout=(OUT / "mac-companion-server.log").open("ab"), stderr=subprocess.STDOUT)
+    device_id = wait_for(lambda: re.fullmatch(r"\d{6,}", mac_app("--get-id")) and mac_app("--get-id"), 90, 3) or ""
+    info("b: this computer's ID", device_id)
+    check("b: the Companion's --server runs and answers on its IPC", bool(device_id), mac_app("--get-id"))
+    if not device_id:
+        server.kill()
+        return
+    set_server_by_cli(lambda option, value: mac_app("--option", option, value))
+    rendezvous, key = mac_app("--option", "custom-rendezvous-server"), mac_app("--option", "key")
+    check("b: the Companion takes the console's server and key through its command line", rendezvous == "127.0.0.1" and key == server_key(), f"ID server {rendezvous!r} key matches: {key == server_key()}")
+    # The window, for the screenshots; its text is not read on macOS.
+    window = subprocess.Popen([str(MAC_BIN)], stdout=(OUT / "mac-companion-window.log").open("ab"), stderr=subprocess.STDOUT)
+    approve_waiting(c, "b", device_id, lambda: standing_by(lambda option: mac_app("--option", option)), how="joined without a token")
+    check("b: the server sees the Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    _, procs = run(["pgrep", "-fl", "NeoDesk"], 30)
+    info("b: processes", procs.splitlines()[:8])
+    window.kill()
+    server.kill()
+    run(["pkill", "-f", "NeoDesk Companion"], 30)
 
 
 def keep_app_logs():
@@ -1239,14 +1572,14 @@ def keep_app_logs():
 
 def main():
     new_binary, old_binary = os.environ["SERVER_NEW"], os.environ.get("SERVER_OLD", "")
-    wants_import = PART in ("linux", "win-companion", "win-pair", "win-connect")
+    wants_import = PART in ("linux", "win-companion") or PAIRING
     made = {}
     info("part and mode", f"{PART} {MODE}")
 
     if MODE == "upgrade":
         with section("g: links made on the released server"):
             made = old_server_phase(old_binary, wants_import and not PAIRING)
-    elif wants_import and not PAIRING and not REAL:
+    elif wants_import and not PAIRING and not REAL and not RUNS:
         with section("c: the old release from GitHub"):
             first = Server(new_binary, "new-default-key")
             first.start()
@@ -1258,7 +1591,7 @@ def main():
     server = None
     try:
         extra = {} if REAL else fake_github_on()
-        if not REAL:
+        if not REAL and not RUNS:
           extra.update({
             "NEODESK_COMPANION_RELEASE_REPO": REPO,
             "NEODESK_COMPANION_RELEASE_PUBLIC_KEY": os.environ["COMPANION_KEY"],
@@ -1318,6 +1651,12 @@ def main():
         elif PART == "mac":
             with section("d: quick support on macOS"):
                 mac_quick_support(c, support, label)
+        elif PART == "linux-pair":
+            with section("b: a Companion on Linux waits for approval"):
+                linux_pair(c, portal)
+        elif PART == "mac-pair":
+            with section("b: a Companion on macOS waits for approval"):
+                mac_pair(c, portal)
         elif PAIRING:
             with section("b: pairing a Companion"):
                 win_pair(c, portal)
