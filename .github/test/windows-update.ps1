@@ -133,7 +133,8 @@ Info 'Desktop neodesk.exe file properties' "$($vi.ProductName) / $($vi.FileDescr
 Check 'the Desktop exe says NeoDesk Desktop in its properties' { $vi.ProductName -eq 'NeoDesk Desktop' }
 Check 'the old folder Program Files\NeoDesk Client is gone' { -not (Test-Path (App $oldDir)) } ((Get-ChildItem $oldDir -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ',')
 Check 'service NeoDesk Desktop runs' { (Get-Service 'NeoDesk Desktop' -ErrorAction Stop).Status -eq 'Running' }
-Check 'the old service NeoDesk Client is gone' { -not (Get-Service 'NeoDesk Client' -ErrorAction SilentlyContinue) }
+Info 'services named NeoDesk after the update' ((Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'NeoDesk*' -or $_.DisplayName -like 'NeoDesk*' } | ForEach-Object { "$($_.Name) [$($_.DisplayName)] $($_.State) $($_.PathName)" }) -join ' | ')
+Check 'the old service NeoDesk Client is gone' { -not (Get-CimInstance Win32_Service -Filter "Name='NeoDesk Client'" -ErrorAction SilentlyContinue) }
 $svc = Get-CimInstance Win32_Service -Filter "Name='NeoDesk Desktop'" -ErrorAction SilentlyContinue
 Info 'service NeoDesk Desktop' "$($svc.PathName) $($svc.StartMode)"
 $entries = @(Uninstall-Entries)
@@ -226,7 +227,8 @@ $file = Get-Content (Join-Path $newCDir 'neodesk-install.txt') -ErrorAction Sile
 Info 'install-time file after the update' ($file -join ' | ')
 Check 'the install-time file moved to the new folder' { ($file -join "`n") -match 'server=127.0.0.1:21116' }
 Check 'service NeoDesk Companion runs' { (Get-Service 'NeoDesk Companion' -ErrorAction Stop).Status -eq 'Running' }
-Check 'the old service NeoDesk Support Agent is gone' { -not (Get-Service 'NeoDesk Support Agent' -ErrorAction SilentlyContinue) }
+Info 'services named NeoDesk after the Companion update' ((Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'NeoDesk*' -or $_.DisplayName -like 'NeoDesk*' } | ForEach-Object { "$($_.Name) [$($_.DisplayName)] $($_.State) $($_.PathName)" }) -join ' | ')
+Check 'the old service NeoDesk Support Agent is gone' { -not (Get-CimInstance Win32_Service -Filter "Name='NeoDesk Support Agent'" -ErrorAction SilentlyContinue) }
 $entries = @(Uninstall-Entries)
 Info 'uninstall entries after the Companion update' ($entries -join '; ')
 Check 'exactly one NeoDesk entry in Apps, named NeoDesk Companion' { $entries.Count -eq 1 -and $entries[0] -match '=NeoDesk Companion ' }
@@ -250,7 +252,7 @@ Get-Process neodesk -ErrorAction SilentlyContinue | Where-Object { $_.MainWindow
 $product = Product-Code 'NeoDesk Companion'
 Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -Wait
 Check 'Companion uninstalls and removes its install-time file' { -not (Test-Path (Join-Path $newCDir 'neodesk-install.txt')) }
-Msi 'new Companion (silent install)' $newC.FullName 'silent-companion.log' ($silent + @('GROUP=Rename test')) | Out-Null
+Msi 'new Companion (silent install)' $newC.FullName 'silent-companion.log' ($silent + @('GROUP="Rename test"')) | Out-Null
 Start-Sleep 15
 $file = Get-Content (Join-Path $newCDir 'neodesk-install.txt') -ErrorAction SilentlyContinue
 Info 'install-time file of the silent install' ($file -join ' | ')
@@ -273,7 +275,7 @@ $oldExeId = Get-Id $oldDir
 Info 'exe install: uninstall entries before' ((Uninstall-Entries) -join '; ')
 Run-Exe $newExe.FullName '--silent-install'; Start-Sleep 25
 Check 'exe update: service NeoDesk Desktop runs' { (Get-Service 'NeoDesk Desktop' -ErrorAction Stop).Status -eq 'Running' }
-Check 'exe update: the old service NeoDesk Client is gone' { -not (Get-Service 'NeoDesk Client' -ErrorAction SilentlyContinue) }
+Check 'exe update: the old service NeoDesk Client is gone' { -not (Get-CimInstance Win32_Service -Filter "Name='NeoDesk Client'" -ErrorAction SilentlyContinue) }
 Check 'exe update: the old folder is gone' { -not (Test-Path (App $oldDir)) }
 $entries = @(Uninstall-Entries)
 Info 'exe update: uninstall entries after' ($entries -join '; ')
