@@ -76,6 +76,16 @@ peer() { # id -> JSON of the peer
     | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or d.get("access_token") or "")' 2>/dev/null)"
   [ -n "$token" ] && curl -fsS -H "Authorization: Bearer $token" "http://127.0.0.1:21114/api/peers/$1" 2>/dev/null
 }
+about_menu() { # process name, screenshot prefix
+  local items
+  items="$(osascript -e "tell application \"System Events\" to tell process \"$1\" to get name of every menu item of menu 1 of menu bar item 2 of menu bar 1" 2>&1)"
+  info "$1 app menu" "$items"
+  check "the app menu offers About $1" sh -c "printf '%s' \"$items\" | grep -q 'About $1'"
+  osascript -e "tell application \"System Events\" to tell process \"$1\" to click menu item \"About $1\" of menu 1 of menu bar item 2 of menu bar 1" >/dev/null 2>&1 || true
+  sleep 3
+  shots "$2-about" "$1"
+  osascript -e "tell application \"System Events\" to key code 53" >/dev/null 2>&1 || true
+}
 quit_app() { osascript -e "quit app \"$1\"" >/dev/null 2>&1 || true; sleep 2; pkill -f "$1.app/Contents/MacOS" 2>/dev/null || true; sleep 1; }
 start_app() { open "$1"; sleep 20; }
 app_processes() { pgrep -fl "$1.app/Contents/MacOS" 2>/dev/null || true; }
@@ -163,6 +173,9 @@ info "processes of the old bundle" "$(app_processes "NeoDesk Client" | tr '\n' '
 check "no process of NeoDesk Client.app runs" test -z "$(app_processes "NeoDesk Client")"
 check "the old bundle NeoDesk Client.app is gone" test ! -e "$OLD_APP"
 shots new-desktop "NeoDesk"
+# The app menu and its About panel, through System Events (needs the
+# runner's accessibility grant for osascript).
+about_menu "NeoDesk Desktop" new-desktop
 quit_app "NeoDesk Desktop"
 
 # --- Companion: NeoDesk Support Agent 0.0.12 -> NeoDesk Companion ---
@@ -227,6 +240,7 @@ check "the old bundle NeoDesk Support Agent.app is gone" test ! -e "$OLD_C"
 info "installed Companion settings" "$(options_of "$nc2")"
 info "Companion config folder before quick support" "$(ls -la "$(dirname "$nc2")" 2>&1 | tr '\n' ';')"
 shots new-companion "NeoDesk"
+about_menu "NeoDesk Companion" new-companion
 quit_app "NeoDesk Companion"
 
 # A quick support start of the downloaded app, with a support link, on the
