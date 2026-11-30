@@ -39,6 +39,12 @@ on:
       console_server:
         description: "console: the NeoDesk server release under test (dev is built from main)"
         default: dev
+      console_server_ref:
+        description: "console: build the server under test from this branch, tag or commit of neodeskapp/neodesk instead of console_server (empty: the release)"
+        default: ""
+      companion_run_next:
+        description: "console, update parts: a run of the Companion release workflow with a higher version than companion_run, the update the server offers"
+        default: ""
       release_repo:
         description: "console: read the app releases from this repository's published releases through GitHub itself, with the server's built-in keys (empty: this repository's test releases through the stand-in)"
         default: ""
@@ -357,7 +363,14 @@ jobs:
     steps:
       - name: The commit of the server release under test
         id: commit
-        run: echo "sha=$(gh release view "${{ inputs.console_server }}" -R neodeskapp/neodesk --json targetCommitish -q .targetCommitish)" >> "$GITHUB_OUTPUT"
+        env:
+          SERVER_REF: ${{ inputs.console_server_ref }}
+        run: |
+          if [ -n "$SERVER_REF" ]; then
+            echo "sha=$SERVER_REF" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=$(gh release view "${{ inputs.console_server }}" -R neodeskapp/neodesk --json targetCommitish -q .targetCommitish)" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v5
         with:
           repository: neodeskapp/neodesk
@@ -380,8 +393,46 @@ jobs:
           name: neodesk-console-server-darwin
           path: neodesk-server-darwin-arm64
 
+  # The server under test built from console_server_ref, for a branch that
+  # has no release yet. The console's pages are not needed: the binary
+  # embeds an empty web app.
+  console-server-build:
+    if: contains(inputs.jobs, 'console') && inputs.console_server_ref != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: neodeskapp/neodesk
+          ref: ${{ inputs.console_server_ref }}
+          path: server
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/neodesk-server/go.mod
+          cache-dependency-path: server/neodesk-server/go.sum
+      - name: Build the server for Linux and Windows
+        working-directory: server/neodesk-server
+        run: |
+          set -euo pipefail
+          mkdir -p console/webui/dist ../../built
+          [ -n "$(ls -A console/webui/dist)" ] || echo '<!doctype html><title>NeoDesk</title>' > console/webui/dist/index.html
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o ../../built/neodesk-server-linux-amd64 .
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o ../../built/neodesk-server-windows-amd64.exe .
+          git rev-parse HEAD > ../../built/commit.txt
+          echo "server under test: ${{ inputs.console_server_ref }} $(cat ../../built/commit.txt)"
+          ls -la ../../built
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neodesk-console-server-built
+          path: built
+
+  # The update parts (win-update, win-update-embedded) install the
+  # Companion of companion_run and let the server update it to the one of
+  # companion_run_next. win-update-embedded has the console build its
+  # embedded Companion through this repository's companion-build.yml, which
+  # it dispatches with the job's token, at this repository's tags of the
+  # two versions (a copy of the client source).
   console:
-    needs: console-server-darwin
+    needs: [console-server-darwin, console-server-build]
     if: always() && contains(inputs.jobs, 'console')
     strategy:
       fail-fast: false
@@ -389,7 +440,10 @@ jobs:
         include: ${{ fromJSON(inputs.console_matrix) }}
     name: console ${{ matrix.part }} ${{ matrix.mode }} ${{ matrix.n }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.part == 'win-update-embedded' && 330 || 60 }}
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v5
         with:
@@ -399,6 +453,9 @@ jobs:
           python-version: "3.12"
       - name: Fetch the servers and the test releases
         shell: bash
+        env:
+          SERVER_REF: ${{ inputs.console_server_ref }}
+          COMPANION_RUN_NEXT: ${{ inputs.companion_run_next }}
         run: |
           set -euo pipefail
           suffix=linux-amd64
@@ -407,11 +464,19 @@ jobs:
             gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n neodesk-console-server-darwin -D server-new
             mkdir -p server-old && cp server-new/neodesk-server-darwin-arm64 server-old/
           else
-            gh release download "${{ inputs.console_server }}" -R neodeskapp/neodesk -D server-new -p "neodesk-server-$suffix"
+            if [ -n "$SERVER_REF" ]; then
+              gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n neodesk-console-server-built -D server-built
+              mkdir -p server-new && cp "server-built/neodesk-server-$suffix" server-new/
+              echo "server under test: $SERVER_REF $(cat server-built/commit.txt)"
+            else
+              gh release download "${{ inputs.console_server }}" -R neodeskapp/neodesk -D server-new -p "neodesk-server-$suffix"
+            fi
             gh release download "${{ inputs.server_ref }}" -R neodeskapp/neodesk -D server-old -p "neodesk-server-$suffix"
           fi
           chmod +x server-new/* server-old/*
-          gh release view "${{ inputs.console_server }}" -R neodeskapp/neodesk --json name,targetCommitish -q '"server under test: " + .name + " " + .targetCommitish'
+          if [ -z "$SERVER_REF" ]; then
+            gh release view "${{ inputs.console_server }}" -R neodeskapp/neodesk --json name,targetCommitish -q '"server under test: " + .name + " " + .targetCommitish'
+          fi
           if [ "${{ inputs.console_builds }}" = runs ]; then
             # The Companion as companion_run signed it, under the source
             # repository's name, so the server checks it with its built-in key.
@@ -420,6 +485,13 @@ jobs:
             gh run download "${{ inputs.companion_run }}" -R "$SRC" -p "neodesk-companion-generic-*" -D bundle
             tag="$(python .github/test/stand_in_release.py bundle/neodesk-companion-generic-* "$root" "$SRC")"
             echo "COMPANION_TAG=$tag" >> "$GITHUB_ENV"
+            if [ -n "$COMPANION_RUN_NEXT" ]; then
+              # The update, which the update parts hand to the stand-in
+              # once the first version is installed.
+              gh run download "$COMPANION_RUN_NEXT" -R "$SRC" -p "neodesk-companion-generic-*" -D bundle-next
+              next="$(python .github/test/stand_in_release.py bundle-next/neodesk-companion-generic-* "releases-next/$SRC" "$SRC")"
+              echo "COMPANION_NEXT_TAG=$next" >> "$GITHUB_ENV"
+            fi
             gh api "repos/$SRC/releases/tags/desktop-v1.6.0-rc.1" > "$root/desktop-v1.6.0-rc.1.json"
             gh release download desktop-v1.6.0-rc.1 -R "$SRC" -D "$root/desktop-v1.6.0-rc.1" -p SHA256SUMS -p SHA256SUMS.sig -p "neodesk-*-windows-x86_64.exe" -p "neodesk-*-linux-x86_64.deb"
             find releases -type f | sort
@@ -454,17 +526,30 @@ jobs:
           E2E_REPO: ${{ inputs.console_builds == 'runs' && inputs.source_repo || github.repository }}
           E2E_REAL: ${{ inputs.release_repo != '' && '1' || '' }}
           E2E_BUILDS: ${{ inputs.console_builds }}
+          E2E_CLIENT_REPO: ${{ github.repository }}
+          E2E_GITHUB_TOKEN: ${{ matrix.part == 'win-update-embedded' && github.token || '' }}
           COMPANION_KEY: ${{ vars.NEODESK_SUPPORT_RELEASE_PUBLIC_KEY }}
           DESKTOP_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
           PYTHONUTF8: "1"
         run: |
-          export OUT="$PWD/out" RELEASES="$PWD/releases"
+          export OUT="$PWD/out" RELEASES="$PWD/releases" NEXT_RELEASES="$PWD/releases-next"
           export SERVER_NEW="$(ls "$PWD"/server-new/neodesk-server-*)" SERVER_OLD="$(ls "$PWD"/server-old/neodesk-server-*)"
           if [ "$RUNNER_OS" = Windows ]; then
-            export OUT="$(cygpath -w "$OUT")" RELEASES="$(cygpath -w "$RELEASES")"
+            export OUT="$(cygpath -w "$OUT")" RELEASES="$(cygpath -w "$RELEASES")" NEXT_RELEASES="$(cygpath -w "$NEXT_RELEASES")"
             export SERVER_NEW="$(cygpath -w "$SERVER_NEW")" SERVER_OLD="$(cygpath -w "$SERVER_OLD")"
           fi
+          # A custom.txt signing seed for this job only (win-update-embedded)
+          NEODESK_E2E_SEED="$(python -c 'import base64, os; print(base64.b64encode(os.urandom(32)).decode())')"
+          echo "::add-mask::$NEODESK_E2E_SEED"
+          export NEODESK_E2E_SEED
           python .github/test/console_e2e.py
+      - name: Stop the embedded builds that still run
+        if: always() && matrix.part == 'win-update-embedded'
+        shell: bash
+        run: |
+          for id in $(gh run list -R "$GITHUB_REPOSITORY" -w companion-build.yml -e workflow_dispatch -L 20 --json databaseId,status -q '.[] | select(.status != "completed") | .databaseId'); do
+            gh run cancel "$id" -R "$GITHUB_REPOSITORY" || true
+          done
       - name: Put the hosts file back
         if: always()
         shell: bash

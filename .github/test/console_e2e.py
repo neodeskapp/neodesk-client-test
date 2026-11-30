@@ -17,6 +17,15 @@ main (test repo only). One part per job:
     mac            quick support from the link's disk image
     mac-pair       the Companion's app copied to /Applications, joined
                    without a token, approved from the console
+    win-update     a generic Companion of COMPANION_TAG installed with its
+                   MSI through the console's Silent install (E2E_MODE=msi)
+                   or with its exe (exe), updated by the server to
+                   COMPANION_NEXT_TAG after the console imported it
+    win-update-embedded
+                   an embedded Companion the console built at
+                   COMPANION_TAG through GitHub Actions in E2E_CLIENT_REPO,
+                   installed from its zip, updated to the console's build
+                   at COMPANION_NEXT_TAG after the import
 
 The pairing parts time the approval: from the console's Approve until the
 server takes the device's key (online, takes sessions) and until the app
@@ -37,6 +46,10 @@ them with its built-in keys.
 Env: E2E_PART, E2E_MODE, SERVER_NEW, SERVER_OLD, RELEASES (the folder fake_github.py
 serves), E2E_REPO (owner/name of the test repository), COMPANION_KEY and
 DESKTOP_KEY (the public halves of the test repository's release keys), OUT.
+The update parts: COMPANION_TAG and COMPANION_NEXT_TAG, NEXT_RELEASES (the
+next release, laid out as RELEASES), and for win-update-embedded
+E2E_CLIENT_REPO, E2E_GITHUB_TOKEN (allowed to dispatch its workflows) and
+NEODESK_E2E_SEED (a throwaway custom.txt signing seed, base64).
 """
 
 import hashlib
@@ -83,6 +96,7 @@ FILE_HOST = "127.0.0.1_3375_http"
 ADMIN_PASS = f"E2e-Console-{random.randrange(10**8, 10**9)}!x"
 HOSTS = Path(r"C:\Windows\System32\drivers\etc\hosts") if WINDOWS else Path("/etc/hosts")
 HOSTS_LINE = "127.0.0.1 api.github.com github.com # neodesk-fake-github"
+HOSTS_API_LINE = "127.0.0.1 api.github.com # neodesk-fake-github"
 CA_NAME = "NeoDesk test job CA (not GitHub)"
 
 OUT.mkdir(parents=True, exist_ok=True)
@@ -237,7 +251,7 @@ class Server:
 
     def start(self):
         SRV.mkdir(parents=True, exist_ok=True)
-        env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN", "NEODESK_GITHUB_TOKEN", "COMPANION_KEY", "DESKTOP_KEY", "OUT", "RELEASES")}
+        env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN", "NEODESK_GITHUB_TOKEN", "E2E_GITHUB_TOKEN", "COMPANION_KEY", "DESKTOP_KEY", "OUT", "RELEASES")}
         env.update({"DATA_DIR": str(SRV / "console"), "METRICS_PUBLIC": "Y"})
         env.update(self.extra)
         self.out = self.log.open("ab")
@@ -348,20 +362,29 @@ FAKE = WORK / "fake-github"
 fake_proc = None
 
 
-def fake_github_on():
+def fake_github_on(upstream=False):
+    """The stand-in for GitHub on this machine. With upstream (Windows
+    only) only api.github.com leads here, and what the stand-in has no
+    releases for goes on to the real API (the console's client builder);
+    github.com stays the real one, for the builder's git clone."""
     global fake_proc
     code, out = run([sys.executable, str(HERE / "fake_github.py"), "make-cert", str(FAKE)], 120)
     if code != 0:
         raise RuntimeError(f"make-cert: {out[-400:]}")
     extra = {}
     if WINDOWS:
+        address = []
+        if upstream:
+            import socket
+
+            address = [socket.gethostbyname("api.github.com")]
         code, out = run(["certutil", "-addstore", "-f", "Root", str(FAKE / "ca.pem")], 60)
         info("certutil -addstore", f"exit {code}")
         with HOSTS.open("a", encoding="ascii") as f:
-            f.write("\n" + HOSTS_LINE + "\n")
+            f.write("\n" + (HOSTS_API_LINE if upstream else HOSTS_LINE) + "\n")
         run(["ipconfig", "/flushdns"], 30)
         fake_proc = subprocess.Popen(
-            [sys.executable, str(HERE / "fake_github.py"), "serve", str(RELEASES), str(FAKE), "443"],
+            [sys.executable, str(HERE / "fake_github.py"), "serve", str(RELEASES), str(FAKE), "443", *address],
             stdout=(OUT / "fake-github.log").open("ab"), stderr=subprocess.STDOUT,
         )
     else:
@@ -1549,12 +1572,500 @@ def mac_pair(c, portal):
     run(["pkill", "-f", "NeoDesk Companion"], 30)
 
 
+# --- Companion updates -----------------------------------------------------
+
+# The release the update parts update to: a second build run's signed
+# bundle, which the stand-in serves only once the part publishes it
+# (NEXT_RELEASES has the layout of RELEASES).
+COMPANION_NEXT_TAG = os.environ.get("COMPANION_NEXT_TAG", "")
+NEXT_RELEASES = Path(os.environ.get("NEXT_RELEASES", "") or WORK / "no-next-releases")
+# win-update-embedded: the repository the console builds embedded
+# Companions from (this one, a copy of the client source with the tags
+# COMPANION_TAG and COMPANION_NEXT_TAG) and the job's token for its build
+# workflow.
+CLIENT_REPO = os.environ.get("E2E_CLIENT_REPO", "")
+UPDATE_PARTS = ("win-update", "win-update-embedded")
+SERVER_OPTIONS = ("custom-rendezvous-server", "relay-server", "api-server", "key")
+# How long an installed Companion may take from the restart of its service
+# to running the new version: its update window opens 30 s after the
+# start, then the download and the install.
+UPDATE_WITHIN = 8 * 60
+# An embedded build on GitHub Actions, from the dispatch to the files.
+BUILD_WITHIN = 170 * 60
+
+
+def tag_version(tag):
+    return tag.split("-v", 1)[1] if "-v" in tag else ""
+
+
+def manifest_asset(manifest, platform, arch, ext):
+    arch = {"x64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
+    for a in manifest.get("assets", []):
+        if a.get("platform") == platform and a.get("arch") == arch and a["name"].lower().endswith("." + ext):
+            return a
+    return {}
+
+
+def publish_next_release():
+    """Puts COMPANION_NEXT_TAG where the stand-in serves it, published now."""
+    source = NEXT_RELEASES / REPO
+    target = RELEASES / REPO
+    shutil.copytree(source / COMPANION_NEXT_TAG, target / COMPANION_NEXT_TAG, dirs_exist_ok=True)
+    release = json.loads((source / f"{COMPANION_NEXT_TAG}.json").read_text(encoding="utf-8"))
+    import datetime
+
+    release["published_at"] = release["created_at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    release["id"] = 2
+    (target / f"{COMPANION_NEXT_TAG}.json").write_text(json.dumps(release, indent=1), encoding="utf-8")
+
+
+def api_host_downloads(folder):
+    """The release files at api.github.com, which leads to the stand-in,
+    instead of github.com, which stays GitHub's (the import takes both)."""
+    for file in Path(folder).rglob("*.json"):
+        text = file.read_text(encoding="utf-8")
+        if '"browser_download_url"' in text:
+            file.write_text(text.replace('"https://github.com/', '"https://api.github.com/'), encoding="utf-8")
+
+
+def auto_import(c):
+    status, answer = c.json("GET", "/api/companion-releases/auto-import")
+    return answer if status == 200 else {}
+
+
+def version_counts(answer, kind):
+    return {v.get("version"): v.get("count") for v in answer.get("versions", []) if v.get("kind") == kind}
+
+
+def import_release(c, tag, prefix):
+    """POST /api/companion-releases/sync imports tag; the automatic import
+    a minute after the start may have taken it first (409)."""
+    status, answer = c.json("POST", "/api/companion-releases/sync", {}, timeout=900)
+    taken = status == 201 and answer.get("tag") == tag
+    if status == 409:
+        taken = listed_releases(c)[:1] == [tag]
+        info(f"{prefix}: the automatic import had taken {tag} already", answer.get("error"))
+    check(f"{prefix}: the console imports {tag}", taken, f"HTTP {status} tag {answer.get('tag')} error {answer.get('error')}")
+    state = auto_import(c)
+    check(f"{prefix}: /api/companion-releases/auto-import offers {tag} to installed Companions", state.get("offered") == tag,
+          f"offered {state.get('offered')} last import {state.get('last_import')} paused {state.get('paused')}")
+    return taken
+
+
+def zip_programs(data):
+    """The .exe and .dll files of a Windows build's zip, by their path below
+    the folder that holds neodesk.exe: {path: sha256}."""
+    archive = zipfile.ZipFile(io.BytesIO(data))
+    names = archive.namelist()
+    exe = next((n for n in names if n.replace("\\", "/").rsplit("/", 1)[-1].lower() == "neodesk.exe"), "")
+    if not exe:
+        return {}
+    prefix = exe[: len(exe) - len("neodesk.exe")]
+    return {n[len(prefix):]: sha256(archive.read(n)) for n in names
+            if n.startswith(prefix) and not n.endswith("/") and n.lower().endswith((".exe", ".dll"))}
+
+
+def differing(app, programs):
+    """The files of programs that the install folder does not have as they are."""
+    out = []
+    for rel, digest in programs.items():
+        file = Path(app) / rel
+        if not file.is_file() or sha256(file.read_bytes()) != digest:
+            out.append(rel)
+    return out
+
+
+def server_settings(app):
+    return {option: cli(app, "--option", option) for option in SERVER_OPTIONS}
+
+
+def uninstall_entries():
+    return ps("foreach ($root in 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall', 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall') { "
+              "Get-ChildItem $root -ErrorAction SilentlyContinue | ForEach-Object { Get-ItemProperty $_.PSPath } | "
+              "Where-Object { $_.DisplayName -like 'NeoDesk*' } | ForEach-Object { \"$($_.PSChildName)=$($_.DisplayName) $($_.DisplayVersion)\" } }").splitlines()
+
+
+def app_log_lines(pattern=r"Companion update|checking for updates|update_me|--update|manifest", limit=40):
+    """The Companion's own log lines about its update, from every folder the
+    apps log to."""
+    roots = [Path(r"C:\Windows\System32\config\systemprofile\AppData\Roaming"), Path(r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming"),
+             Path(os.environ.get("APPDATA", ""))]
+    lines = []
+    for root in roots:
+        try:
+            for file in sorted(root.glob("NeoDesk*/log/**/*")):
+                if file.is_file():
+                    for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if re.search(pattern, line, re.I):
+                            lines.append(f"{file.parent.name}: {line.strip()[:300]}")
+        except OSError:
+            continue
+    return lines[-limit:]
+
+
+def approve_if_waiting(c, prefix, device_id):
+    """A Companion that joined without a token waits for approval (managed
+    mode): approves it the way the console's QR scan does."""
+    def pending():
+        _, answer = c.json("GET", "/api/enrollment/pending")
+        return device_id in json.dumps(answer)
+
+    def known():
+        return pending() or device_listed(c, device_id)
+
+    wait_for(known, 150, 3)
+    if pending():
+        status, answer = c.json("POST", "/api/companion-pairing/activate", {"device_id": device_id, "display_name": "E2E Companion"})
+        check(f"{prefix}: the console approves the waiting Companion", status == 200 and answer.get("success") is True, f"HTTP {status} {answer}")
+    else:
+        info(f"{prefix}: the Companion does not wait for approval", short(device_listed(c, device_id)))
+
+
+def restart_and_update(c, prefix, kind, app, device_id, settings, old_version, new_version, new_programs, old_programs):
+    """Restarts the Companion's service and waits until it runs the new
+    version: the heartbeats say so, the program files are the new build's,
+    and it kept its ID and its server."""
+    t0 = time.monotonic()
+    out = ps("Restart-Service -Name 'NeoDesk Companion' -Force -ErrorAction Continue; (Get-Service -Name 'NeoDesk Companion').Status", 180)
+    info(f"{prefix}: the Companion's service restarted", out)
+
+    def updated():
+        counts = version_counts(auto_import(c), kind)
+        return counts.get(new_version) and not counts.get(old_version) and not differing(app, new_programs)
+
+    done = wait_for(updated, UPDATE_WITHIN, 10)
+    took = time.monotonic() - t0
+    counts = version_counts(auto_import(c), kind)
+    info(f"{prefix}: from the restart to the new version", f"{took:.0f} s" if done else f"more than {UPDATE_WITHIN} s")
+    check(f"{prefix}: the heartbeats name {kind} {new_version} and none {old_version}", counts.get(new_version) and not counts.get(old_version),
+          f"versions {auto_import(c).get('versions')}")
+    left = differing(app, new_programs)
+    check(f"{prefix}: the installed program files are the {new_version} build's", new_programs and not left,
+          f"{len(new_programs)} programs, {len(left)} not the new build's: {left[:6]}; still the old build's: {[r for r in left if r in old_programs and not differing(app, {r: old_programs[r]})][:6]}")
+    wait_for(lambda: service("NeoDesk Companion") == "Running", 120, 3)
+    check(f"{prefix}: the service NeoDesk Companion runs after the update", service("NeoDesk Companion") == "Running", service("NeoDesk Companion"))
+    after = cli(app, "--get-id")
+    check(f"{prefix}: the Companion keeps its ID", after == device_id, f"before {device_id} after {after}")
+    now = server_settings(app)
+    check(f"{prefix}: the Companion keeps its server settings", now == settings and now.get("key") == server_key(),
+          f"before {settings} after {now}")
+    check(f"{prefix}: the server sees the updated Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    info(f"{prefix}: processes after the update", processes())
+    info(f"{prefix}: the Companion's log about the update", app_log_lines())
+    return done
+
+
+def win_update_generic(c):
+    """A generic Companion of COMPANION_TAG installed with its MSI (the
+    console's Silent install) or its exe, updated to COMPANION_NEXT_TAG
+    from the server after the import."""
+    prefix = f"u {MODE}"
+    t_start = time.monotonic()
+    if not import_release(c, COMPANION_TAG, prefix):
+        return
+    app = PF / "NeoDesk Companion"
+    old_manifest = companion_manifest()
+    old_zip = manifest_asset(old_manifest, "windows", "x64", "zip")
+    old_programs = zip_programs((release_dir(COMPANION_TAG) / old_zip["name"]).read_bytes()) if old_zip else {}
+    if MODE == "msi":
+        device_id = win_silent_install(c)
+        for line in processes():
+            if "neodesk.exe" in line and "--" not in line.split(" ", 1)[-1]:
+                kill_tree(line.split("/", 1)[0])
+    else:
+        name = manifest_asset(old_manifest, "windows", "x64", "exe").get("name", "")
+        exe = release_dir(COMPANION_TAG) / name
+        exit_code, out = run([str(exe), "--silent-install"], 420)
+        info(f"{prefix}: {name} --silent-install", f"exit {exit_code} {out[-300:]}")
+        check(f"{prefix}: the exe installs NeoDesk Companion with its service",
+              bool(wait_for(lambda: service("NeoDesk Companion") == "Running", 120, 3)) and (app / "neodesk.exe").exists(), f"service {service('NeoDesk Companion')}")
+        time.sleep(8)
+        for option, value in (("custom-rendezvous-server", "127.0.0.1"), ("relay-server", "127.0.0.1"), ("api-server", API), ("key", server_key())):
+            cli(app, "--option", option, value)
+        device_id = cli(app, "--get-id")
+        info(f"{prefix}: this computer's ID", device_id)
+        approve_if_waiting(c, prefix, device_id)
+        check(f"{prefix}: the server sees the Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    if not device_id:
+        return
+    check(f"{prefix}: the installed program files are the {tag_version(COMPANION_TAG)} build's", old_programs and not differing(app, old_programs),
+          f"{len(old_programs)} programs, not the build's: {differing(app, old_programs)[:6]}")
+    settings = server_settings(app)
+    info(f"{prefix}: server settings before the update", settings)
+    old_version, new_version = tag_version(COMPANION_TAG), tag_version(COMPANION_NEXT_TAG)
+    seen = wait_for(lambda: version_counts(auto_import(c), "generic").get(old_version), 240, 5)
+    check(f"{prefix}: the Companion's heartbeats name generic {old_version}", seen, f"versions {auto_import(c).get('versions')}")
+    entries_before = uninstall_entries()
+    info(f"{prefix}: uninstall entries before", entries_before)
+    info(f"{prefix}: install and first heartbeat", f"{time.monotonic() - t_start:.0f} s since the part's import")
+
+    publish_next_release()
+    if not import_release(c, COMPANION_NEXT_TAG, prefix):
+        return
+    new_manifest = json.loads((release_dir(COMPANION_NEXT_TAG) / "manifest.json").read_text(encoding="utf-8"))
+    new_zip = manifest_asset(new_manifest, "windows", "x64", "zip")
+    new_programs = zip_programs((release_dir(COMPANION_NEXT_TAG) / new_zip["name"]).read_bytes()) if new_zip else {}
+    check(f"{prefix}: the two builds' neodesk.exe differ (the version is compiled in)",
+          new_programs.get("neodesk.exe") and new_programs.get("neodesk.exe") != old_programs.get("neodesk.exe"))
+    for name in ("manifest.json", "manifest.sig"):
+        status, _, body = fetch(f"{API}/api/companion-update/generic/{COMPANION_NEXT_TAG}/{name}")
+        want = (release_dir(COMPANION_NEXT_TAG) / name).read_bytes()
+        check(f"{prefix}: the API port serves the release's signed {name}", status == 200 and body == want, f"HTTP {status} {len(body)} bytes")
+    restart_and_update(c, prefix, "generic", app, device_id, settings, old_version, new_version, new_programs, old_programs)
+    entries = uninstall_entries()
+    info(f"{prefix}: uninstall entries after", entries)
+    check(f"{prefix}: one uninstall entry, NeoDesk Companion", len(entries) == 1 and "=NeoDesk Companion" in entries[0], entries)
+    info(f"{prefix}: the part", f"{(time.monotonic() - t_start) / 60:.1f} min")
+
+
+# --- embedded ---
+
+def builder(c):
+    status, answer = c.json("GET", "/api/generator/module/status", timeout=180)
+    return (answer.get("data") or {}) if status == 200 else {}
+
+
+def tag_commit(tag):
+    code, out = run(["git", "ls-remote", f"https://github.com/{CLIENT_REPO}.git", f"refs/tags/{tag}"], 120)
+    return out.split()[0] if code == 0 and out.strip() else ""
+
+
+def wait_builder(c, prefix, commit, seconds=20 * 60):
+    """Waits until the client builder has the source of commit in place."""
+    def synced():
+        state = builder(c)
+        return state.get("installedCommit") == commit and state.get("status") == "ready" and state
+    state = wait_for(synced, seconds, 20)
+    last = builder(c)
+    check(f"{prefix}: the client builder has the source of {commit[:12]} ({last.get('ref')})", bool(state),
+          {k: last.get(k) for k in ("ref", "installedCommit", "status", "phase", "error", "ready", "buildReady")})
+    return bool(state)
+
+
+def server_log_has(text, since=0):
+    try:
+        return text in (OUT / "server-new.log").read_text(encoding="utf-8", errors="replace")[since:]
+    except OSError:
+        return False
+
+
+def server_log_size():
+    try:
+        return len((OUT / "server-new.log").read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return 0
+
+
+def build_runs():
+    """The build workflow's dispatched runs in CLIENT_REPO, newest first."""
+    import ssl
+
+    req = urllib.request.Request(f"https://api.github.com/repos/{CLIENT_REPO}/actions/workflows/companion-build.yml/runs?event=workflow_dispatch&per_page=5",
+                                 headers={"Authorization": f"Bearer {os.environ.get('E2E_GITHUB_TOKEN', '')}", "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60, context=ssl.create_default_context(cafile=str(FAKE / "ca.pem"))) as resp:
+            runs = json.loads(resp.read()).get("workflow_runs", [])
+    except Exception as err:  # noqa: BLE001
+        return [repr(err)]
+    return [f"{r.get('id')} {r.get('head_branch')} {r.get('head_sha', '')[:12]} {r.get('status')} {r.get('conclusion')} {r.get('created_at')}" for r in runs]
+
+
+def embedded_release(bundle_id, public_key):
+    """The update the API port offers the profile: its manifest, checked
+    with the console's key, or {}."""
+    status, _, body = fetch(f"{API}/api/companion-update/embedded/{bundle_id}/manifest.json")
+    sig_status, _, signature = fetch(f"{API}/api/companion-update/embedded/{bundle_id}/manifest.sig")
+    if status != 200 or sig_status != 200:
+        return {}
+    import base64
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    try:
+        Ed25519PublicKey.from_public_bytes(base64.b64decode(public_key)).verify(base64.b64decode(signature.strip()), body)
+        manifest = json.loads(body)
+    except Exception:  # noqa: BLE001
+        return {"_invalid": True}
+    return manifest
+
+
+def wait_embedded_build(c, prefix, bundle_id, version, public_key, since):
+    """Waits until the profile hands out a build with the manifest of
+    version; stops early when the server logs a failed build."""
+    t0 = time.monotonic()
+    last = {"note": 0.0}
+
+    def ready():
+        if server_log_has("embedded build FAILED", since):
+            return "failed"
+        manifest = embedded_release(bundle_id, public_key)
+        if manifest.get("version") == version:
+            return manifest
+        if time.monotonic() - last["note"] > 600:
+            last["note"] = time.monotonic()
+            _, answer = c.json("GET", f"/api/generator/bundles/{bundle_id}")
+            bundle = (answer.get("data") or {}).get("bundle") or {}
+            print(f"   waiting for the {version} build after {(time.monotonic() - t0) / 60:.0f} min: "
+                  f"branding {str(bundle.get('branding_hash'))[:12]} active {str(bundle.get('active_generation_hash'))[:12]} "
+                  f"builds {[(b.get('status'), b.get('progress_phase'), b.get('error_message')) for b in bundle.get('builds', [])]} "
+                  f"runs {build_runs()[:2]}", flush=True)
+        return None
+
+    result = wait_for(ready, BUILD_WITHIN, 30)
+    took = (time.monotonic() - t0) / 60
+    info(f"{prefix}: the embedded build of {version}", f"{took:.0f} min; build runs {build_runs()[:3]}")
+    _, answer = c.json("GET", f"/api/generator/bundles/{bundle_id}")
+    bundle = (answer.get("data") or {}).get("bundle") or {}
+    ok = isinstance(result, dict)
+    check(f"{prefix}: the console builds the profile at {version} and offers it with a manifest signed with its key", ok,
+          f"{'the server logged a failed build' if result == 'failed' else ''} manifest {embedded_release(bundle_id, public_key)} "
+          f"bundle commit {bundle.get('client_commit')} builds {[(b.get('status'), b.get('error_message')) for b in bundle.get('builds', [])]}")
+    if not ok:
+        return None
+    check(f"{prefix}: the manifest is of the profile, kind embedded, with a Windows x64 zip",
+          result.get("bundle") == bundle_id and result.get("kind") == "embedded" and result.get("sku") == "neodesk-companion-embedded"
+          and any(a.get("platform") == "windows" and a.get("format") == "portable" for a in result.get("assets", [])),
+          json.dumps(result)[:600])
+    asset = next((a for a in result.get("assets", []) if a.get("platform") == "windows" and a.get("format") == "portable"), {})
+    status, _, data = fetch(f"{API}/api/companion-update/embedded/{bundle_id}/{asset.get('name', 'none')}")
+    check(f"{prefix}: the API port serves the build's zip as the manifest names it",
+          status == 200 and sha256(data) == asset.get("sha256") and len(data) == asset.get("size"), f"HTTP {status} {len(data)} bytes {asset.get('name')}")
+    return data if status == 200 else None
+
+
+def win_update_embedded(c):
+    """An embedded Companion built by the console at COMPANION_TAG through
+    GitHub Actions, installed from its zip, updated to the console's build
+    at COMPANION_NEXT_TAG after the import."""
+    import base64
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    prefix = "u embedded"
+    t_start = time.monotonic()
+    seed = base64.b64decode(os.environ["NEODESK_E2E_SEED"])
+    public_key = base64.b64encode(Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()).decode()
+    old_version, new_version = tag_version(COMPANION_TAG), tag_version(COMPANION_NEXT_TAG)
+    old_commit, new_commit = tag_commit(COMPANION_TAG), tag_commit(COMPANION_NEXT_TAG)
+    info(f"{prefix}: the tags in {CLIENT_REPO}", f"{COMPANION_TAG} {old_commit} {COMPANION_NEXT_TAG} {new_commit}")
+    if not (old_commit and new_commit and old_commit != new_commit):
+        check(f"{prefix}: {CLIENT_REPO} has both tags on two commits", False)
+        return
+    status, answer = c.json("POST", "/api/generator/module/accept-terms", {})
+    check(f"{prefix}: the console takes the client's licence terms", status == 200, f"HTTP {status} {answer.get('error')}")
+    state = wait_for(lambda: (s := builder(c)).get("status") == "ready" and s.get("installedCommit") and s, 20 * 60, 20)
+    last = builder(c)
+    info(f"{prefix}: the client builder after the start", {k: last.get(k) for k in ("repo", "ref", "installedCommit", "status", "phase", "error", "signingPublicKey", "buildReady")})
+    check(f"{prefix}: the builder signs with the seed the job set", last.get("signingPublicKey") == public_key, f"{last.get('signingPublicKey')} vs {public_key}")
+    check(f"{prefix}: the builder syncs the source and builds through GitHub Actions for Windows x64",
+          bool(state) and (last.get("buildCapabilities") or {}).get("provider") == "github-actions" and last.get("buildReady"),
+          (last.get("buildCapabilities") or {}).get("targets"))
+    if not state:
+        return
+    if not import_release(c, COMPANION_TAG, prefix) or not wait_builder(c, prefix, old_commit):
+        return
+    since = server_log_size()
+    status, answer = c.json("POST", "/api/generator/bundles", {
+        "name": "E2E embedded",
+        "branding": {"server_host": "127.0.0.1", "relay_host": "127.0.0.1", "api_server": API, "use_https": False, "api_port": "21114"},
+    })
+    bundle = (answer.get("data") or {}).get("bundle") or {}
+    bundle_id = bundle.get("bundle_id", "")
+    check(f"{prefix}: the console makes an embedded profile at {COMPANION_TAG}'s commit", status == 200 and bundle_id and bundle.get("client_commit") == old_commit,
+          f"HTTP {status} {answer.get('error') or answer.get('code')} {short(bundle, ('bundle_id', 'slug', 'client_commit', 'branding_hash'))}")
+    if not bundle_id:
+        return
+    t_build = time.monotonic()
+    old_zip = wait_embedded_build(c, prefix, bundle_id, old_version, public_key, since)
+    info(f"{prefix}: first build", f"{(time.monotonic() - t_build) / 60:.0f} min")
+    if not old_zip:
+        return
+    old_programs = zip_programs(old_zip)
+    folder = WORK / "embedded"
+    zipfile.ZipFile(io.BytesIO(old_zip)).extractall(folder)
+    exe = next(folder.rglob("neodesk.exe"), None)
+    if not exe:
+        check(f"{prefix}: the zip has neodesk.exe", False, [p.name for p in folder.rglob("*")][:20])
+        return
+    app = PF / "NeoDesk Companion"
+    exit_code, out = run([str(exe), "--silent-install"], 420)
+    info(f"{prefix}: neodesk.exe --silent-install from the zip", f"exit {exit_code} {out[-300:]}")
+    check(f"{prefix}: the zip's program installs NeoDesk Companion with its service",
+          bool(wait_for(lambda: service("NeoDesk Companion") == "Running", 180, 3)) and (app / "neodesk.exe").exists(), f"service {service('NeoDesk Companion')}")
+    time.sleep(10)
+    device_id = cli(app, "--get-id")
+    info(f"{prefix}: this computer's ID", device_id)
+    if not device_id:
+        return
+    approve_if_waiting(c, prefix, device_id)
+    check(f"{prefix}: the server sees the embedded Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    check(f"{prefix}: the installed program files are the {old_version} build's", old_programs and not differing(app, old_programs),
+          f"{len(old_programs)} programs, not the build's: {differing(app, old_programs)[:6]}")
+    settings = server_settings(app)
+    info(f"{prefix}: server settings before the update", settings)
+    seen = wait_for(lambda: version_counts(auto_import(c), "embedded").get(old_version), 240, 5)
+    check(f"{prefix}: the Companion's heartbeats name embedded {old_version}", seen, f"versions {auto_import(c).get('versions')}")
+
+    publish_next_release()
+    since = server_log_size()
+    if not import_release(c, COMPANION_NEXT_TAG, prefix) or not wait_builder(c, prefix, new_commit):
+        return
+    t_build = time.monotonic()
+    new_zip = wait_embedded_build(c, prefix, bundle_id, new_version, public_key, since)
+    info(f"{prefix}: rebuild", f"{(time.monotonic() - t_build) / 60:.0f} min")
+    if not new_zip:
+        return
+    new_programs = zip_programs(new_zip)
+    check(f"{prefix}: the two builds' neodesk.exe differ", new_programs.get("neodesk.exe") and new_programs.get("neodesk.exe") != old_programs.get("neodesk.exe"))
+    restart_and_update(c, prefix, "embedded", app, device_id, settings, old_version, new_version, new_programs, old_programs)
+    info(f"{prefix}: the part", f"{(time.monotonic() - t_start) / 60:.1f} min")
+
+
+def update_main(new_binary):
+    """The update parts: their own server, no invite or quick support."""
+    embedded = PART == "win-update-embedded"
+    server = None
+    try:
+        if embedded:
+            api_host_downloads(RELEASES)
+            api_host_downloads(NEXT_RELEASES)
+        extra = fake_github_on(upstream=embedded)
+        if embedded:
+            extra.update({
+                "NEODESK_CLIENT_GENERATOR_MODE": "embedded",
+                "NEODESK_CLIENT_REPO": CLIENT_REPO,
+                "NEODESK_CLIENT_ALLOWED_REPOS": CLIENT_REPO,
+                "NEODESK_GITHUB_TOKEN": os.environ["E2E_GITHUB_TOKEN"],
+                "NEODESK_CLIENT_GITHUB_ACTIONS": "on",
+                "NEODESK_CLIENT_PROVIDER_TARGETS_JSON": json.dumps([{"platform": "windows", "arch": "x64", "format": "portable"}]),
+                "NEODESK_CUSTOM_CLIENT_SIGNING_SEED": os.environ["NEODESK_E2E_SEED"],
+                "NEODESK_CLIENT_BUILD_TIMEOUT_MS": str(BUILD_WITHIN * 1000),
+            })
+        info("releases", f"{COMPANION_TAG}, then {COMPANION_NEXT_TAG}, of {REPO}")
+        server = Server(new_binary, "new", extra)
+        server.start()
+        c = sign_in("new")
+        if embedded:
+            with section("u: an embedded Companion updates"):
+                win_update_embedded(c)
+        else:
+            with section(f"u: a generic Companion installed with its {MODE} updates"):
+                win_update_generic(c)
+    finally:
+        keep_app_logs()
+        info("processes at the end", processes())
+        if server:
+            server.stop()
+        fake_github_off()
+
+
 def keep_app_logs():
     """The apps' own logs, next to the results."""
     target = OUT / "app-logs"
     try:
         if WINDOWS:
-            roots = [Path(os.environ.get("APPDATA", "")), Path(os.environ.get("ProgramData", "")), Path(r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming")]
+            roots = [Path(os.environ.get("APPDATA", "")), Path(os.environ.get("ProgramData", "")), Path(r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming"),
+                     Path(r"C:\Windows\System32\config\systemprofile\AppData\Roaming")]
             folders = [p for root in roots if root.is_dir() for p in root.glob("NeoDesk*") if (p / "log").is_dir()]
             for folder in folders:
                 shutil.copytree(folder / "log", target / folder.parent.name / folder.name, dirs_exist_ok=True)
@@ -1575,6 +2086,9 @@ def main():
     wants_import = PART in ("linux", "win-companion") or PAIRING
     made = {}
     info("part and mode", f"{PART} {MODE}")
+    if PART in UPDATE_PARTS:
+        update_main(new_binary)
+        return summary()
 
     if MODE == "upgrade":
         with section("g: links made on the released server"):
@@ -1667,7 +2181,10 @@ def main():
         if server:
             server.stop()
         fake_github_off()
+    return summary()
 
+
+def summary():
     print("== results")
     text = RESULTS.read_text(encoding="utf-8")
     failed = [line for line in text.splitlines() if line.startswith("FAIL")]
