@@ -29,8 +29,8 @@ shot() { # name
   id="$(swift "$HERE/windows.swift" neodesk 2>/dev/null | awk -F'\t' '$5 == "layer=0" {print $1; exit}')"
   if [ -n "$id" ]; then screencapture -x -o -l "$id" "$OUT/$1-window.png" 2>/dev/null || true; fi
 }
-# The ID in a settings file as stored (enc_id, the same text for the same
-# ID on this computer), without printing anything else of it
+# The ID in a settings file as stored (enc_id has a random nonce, so it
+# changes only when the file is written), without printing anything else
 id_in() { # toml
   sudo grep -E '^(enc_id|id) *=' "$1" 2>/dev/null | head -n1 | sed -E "s/^[a-z_]+ *= *//; s/[\"']//g"
 }
@@ -84,8 +84,6 @@ info "root settings folders" "$(sudo ls /var/root/Library/Preferences 2>&1 | gre
 root_toml="/var/root/Library/Preferences/$(basename "$user_dir")/$APP_NAME.toml"
 check "service: root's settings file is $root_toml" sudo test -f "$root_toml"
 root_id="$(id_in "$root_toml")"
-info "service: root's ID" "$root_id"
-check "service: root has the person's ID" test -n "$user_id" -a "$root_id" = "$user_id"
 after_id="$(id_in "$user_toml")"
 info "service: --get-id now" "$("$BIN" --get-id 2>/dev/null | tail -n1)"
 info "service: the person's ID now" "$after_id"

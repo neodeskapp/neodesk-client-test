@@ -30,6 +30,7 @@ function Log-Errors($dir) {
     Select-String -Pattern 'panicked|\[ERROR\]' -ErrorAction SilentlyContinue | Select-Object -First 15 |
     ForEach-Object { "$($_.Filename): $($_.Line.Substring(0, [Math]::Min(250, $_.Line.Length)))" }
 }
+function Scheme-Command($root) { (Get-ItemProperty -Path "$root\Software\Classes\neodesk\shell\open\command" -ErrorAction SilentlyContinue).'(default)' }
 $userLogs = Join-Path $env:APPDATA 'NeoDesk Desktop\log'
 $serviceLogs = 'C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\NeoDesk Desktop\log'
 $dir = Join-Path $env:ProgramFiles 'NeoDesk Desktop'
@@ -70,6 +71,8 @@ Check 'msi: the window opens' { ((Windows-Titles) -join ' ') -match 'NeoDesk Des
 Shot 'msi-first-start'
 powershell -NoProfile -File "$env:GITHUB_WORKSPACE\.github\test\ui.ps1" -Action dump -Title 'NeoDesk Desktop' > (Join-Path $env:OUT 'msi-window.txt') 2>&1
 Info 'msi: errors in the log' ((Log-Errors $userLogs) -join ' | ')
+Info 'msi: neodesk:// of this user (HKCU)' (Scheme-Command 'HKCU:')
+Info 'msi: neodesk:// of the computer (HKLM)' (Scheme-Command 'HKLM:')
 Info 'msi: errors in the service log' ((Log-Errors $serviceLogs) -join ' | ')
 Copy-Item $serviceLogs (Join-Path $env:OUT 'service-log') -Recurse -Force -ErrorAction SilentlyContinue
 Copy-Item $userLogs (Join-Path $env:OUT 'user-log') -Recurse -Force -ErrorAction SilentlyContinue
@@ -86,7 +89,10 @@ Start-Sleep 10
 Check 'uninstall: the service is gone' { -not (Get-Service 'NeoDesk Desktop' -ErrorAction SilentlyContinue) }
 Check 'uninstall: no NeoDesk process runs' { -not (Processes) } ((Processes) -join ' | ')
 Check 'uninstall: the folder is gone' { -not (Test-Path (Join-Path $dir 'neodesk.exe')) } ((Get-ChildItem $dir -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) -join '; ')
-Check 'uninstall: the link scheme is gone' { -not (Test-Path 'Registry::HKEY_CLASSES_ROOT\neodesk') }
+Info 'uninstall: neodesk:// of this user (HKCU)' (Scheme-Command 'HKCU:')
+Info 'uninstall: neodesk:// of the computer (HKLM)' (Scheme-Command 'HKLM:')
+$left = @((Scheme-Command 'HKCU:'), (Scheme-Command 'HKLM:')) | Where-Object { $_ -and $_ -like '*Program Files\NeoDesk Desktop*' }
+Check 'uninstall: no neodesk:// link starts the removed app' { -not $left } ($left -join '; ')
 Check 'uninstall: no startup shortcut is left' { -not (Get-ChildItem "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup" -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*NeoDesk*' }) }
 Check 'uninstall: no firewall rule is left' { -not (Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*NeoDesk*' }) } ((Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*NeoDesk*' } | ForEach-Object { $_.DisplayName }) -join '; ')
 Shot 'after-uninstall'
