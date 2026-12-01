@@ -95,6 +95,21 @@ done
 info "root log errors" "$(sudo grep -rhi -E 'panick|\[ERROR\]' "/var/root/Library/Logs/$APP_NAME" 2>/dev/null | head -n 20 | cut -c1-300 | tr '\n' ';')"
 shot after-service
 
+# 2b. An administrator's sudo neodesk --option: sudo keeps the person's
+#     HOME, so the root command line stores the person's settings files.
+#     They stay the person's, and the setting survives the agent's restart.
+sudo "$BIN" --option update-channel beta > "$OUT/sudo-option.log" 2>&1
+info "sudo --option exit" "$? $(tr '\n' ' ' < "$OUT/sudo-option.log" | head -c 200)"
+sleep 5
+info "sudo --option: the person's settings files" "$(ls -l "$user_dir" 2>&1 | tail -n +2 | awk '{print $1, $3, $NF}' | tr '\n' ';')"
+check "sudo --option: the person's settings files stay theirs" test -z "$(find "$user_dir" -maxdepth 1 -type f ! -user "$USER_NAME" 2>/dev/null)"
+launchctl bootout "gui/$UID_N/sk.neode.neodesk_server" >/dev/null 2>&1 || true
+sleep 3
+launchctl load -w "$AGENT" >/dev/null 2>&1 || true
+sleep 20
+info "sudo --option: update-channel after the agent's restart" "person: $(grep -h update-channel "$user_dir/${APP_NAME}2.toml" 2>&1) root: $(sudo grep -h update-channel "/var/root/Library/Preferences/$(basename "$user_dir")/${APP_NAME}2.toml" 2>&1)"
+check "sudo --option: the setting survives the agent's restart" sh -c "grep -q \"^update-channel = 'beta'\" \"$user_dir/${APP_NAME}2.toml\" && test \"\$(sudo -H \"$BIN\" --option update-channel 2>/dev/null | tail -n1)\" = beta"
+
 # 3. Home with a server set (none answers): the permission cards the
 #    runner's Mac shows, as root sets options for the person's server
 pkill -f "$APP_NAME.app/Contents/MacOS/$APP_NAME\$" || true
