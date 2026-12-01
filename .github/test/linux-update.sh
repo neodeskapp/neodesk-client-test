@@ -81,6 +81,19 @@ check "a setting is kept (rename-test-marker)" test "$(sudo env -i PATH=/usr/sbi
 info "root config folders after" "$(sudo ls /root/.config | tr '\n' ' ')"
 check "the service's config moved to /root/.config/neodeskdesktop" sudo test -f "/root/.config/neodeskdesktop/NeoDesk Desktop2.toml"
 join_once "NeoDesk Desktop" "$NEW_ID"
+# The settings commands end with 1 when they change nothing, so a deployment
+# script sees it; with 0 when they do
+as_root() { sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root neodesk "$@"; }
+exit_code() { "$@" > /dev/null 2>&1; echo $?; }
+check "--set-unlock-pin with a PIN too short ends with 1" test "$(exit_code as_root --set-unlock-pin 12)" = 1
+check "--set-unlock-pin without the PIN ends with 1" test "$(exit_code as_root --set-unlock-pin)" = 1
+check "--option without a name ends with 1" test "$(exit_code as_root --option)" = 1
+check "--option without administrator rights ends with 1" test "$(exit_code neodesk --option enable-keyboard N)" = 1
+check "--set-id with an ID it can't take ends with 1" test "$(exit_code as_root --set-id 12)" = 1
+check "--config with a string it can't read ends with 1" test "$(exit_code as_root --config not-a-config)" = 1
+# join_once stopped the server process, so nothing takes the PIN here
+check "--set-unlock-pin with no server process to take it ends with 1" test "$(exit_code as_root --set-unlock-pin 482913)" = 1
+check "--option setting a value ends with 0" test "$(exit_code as_root --option rename-test-marker kept)" = 0
 sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq neodesk > "$OUT/apt-purge.log" 2>&1
 check "purge removes the old and new config folders" sudo sh -c '! test -e /root/.config/neodeskclient && ! test -e /root/.config/neodeskdesktop'
 
