@@ -241,6 +241,40 @@ fi
 check "no process of NeoDesk Client.app runs after the install" test -z "$(app_processes "NeoDesk Client")"
 check "the service runs from NeoDesk Desktop.app" sh -c "pgrep -fl 'NeoDesk Desktop.app/Contents/MacOS/service' | grep -q ."
 check "NeoDesk Desktop with its service joins the server" joined "$NEW_ID"
+# The tray of the agent (--server): "Stop accepting connections" on macOS
+# too, through System Events like the app menu above. The server's
+# live_online says whether the computer is registered with it; last_online
+# also moves on the app's HTTP calls, which a pause keeps.
+live_online() { peer "$1" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("live_online")).lower())' 2>/dev/null; }
+live_becomes() { # id, true|false: within 90 seconds
+  for _ in $(seq 1 30); do [ "$(live_online "$1")" = "$2" ] && return 0; sleep 3; done
+  return 1
+}
+tray() { # agent pid, AppleScript lines run with the tray's menu open
+  local pid="$1"; shift
+  local args=(-e "tell application \"System Events\" to tell (first process whose unix id is $pid)" -e "click menu bar item 1 of menu bar 2" -e "delay 1")
+  for line in "$@"; do args+=(-e "$line"); done
+  args+=(-e "end tell")
+  osascript "${args[@]}" 2>&1
+}
+agent_pid="$(pgrep -f 'NeoDesk Desktop.app/Contents/MacOS/NeoDesk Desktop --server' | head -n1)"
+info "tray: agent process" "$agent_pid"
+check "tray: before the pause, the server sees the computer" live_becomes "$NEW_ID" true
+items="$(tray "$agent_pid" "set names to name of every menu item of menu 1 of menu bar item 1 of menu bar 2" "delay 1" "return names")"
+screencapture -x "$OUT/tray-screen.png" || true
+osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+info "tray: menu" "$items"
+check "tray: the menu offers Stop accepting connections" sh -c "printf '%s' \"$items\" | grep -q 'Stop accepting connections'"
+tray "$agent_pid" "click menu item \"Stop accepting connections\" of menu 1 of menu bar item 1 of menu bar 2" > "$OUT/tray-stop.log"
+check "tray: paused, the server no longer sees the computer" live_becomes "$NEW_ID" false
+info "tray: stop-service in the person's and root's settings" "$(grep -h stop-service "$HOME/Library/Preferences/sk.neode.NeoDesk-Desktop/NeoDesk Desktop2.toml" 2>&1) / $(sudo grep -h stop-service "/var/root/Library/Preferences/sk.neode.NeoDesk-Desktop/NeoDesk Desktop2.toml" 2>&1)"
+items="$(tray "$agent_pid" "set names to name of every menu item of menu 1 of menu bar item 1 of menu bar 2" "delay 1" "return names")"
+screencapture -x "$OUT/tray-paused-screen.png" || true
+osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+info "tray: menu, paused" "$items"
+check "tray: paused, the menu offers Accept connections" sh -c "printf '%s' \"$items\" | grep -q 'Accept connections'"
+tray "$agent_pid" "click menu item \"Accept connections\" of menu 1 of menu bar item 1 of menu bar 2" > "$OUT/tray-accept.log"
+check "tray: Accept connections, the server sees the computer again" live_becomes "$NEW_ID" true
 shots daemon-after-install "NeoDesk"
 quit_app "NeoDesk Desktop"
 sudo launchctl bootout system "$DAEMON" >/dev/null 2>&1 || true
