@@ -233,6 +233,9 @@ if [ -e "$OLD_APP" ]; then
   sleep 8
   info "old bundle left: log lines naming it" "$(grep -rh 'NeoDesk Client.app\|retire\|bundle' "$HOME/Library/Logs/NeoDesk Desktop" 2>/dev/null | tail -n 12 | tr '\n' ' ')"
   info "old bundle left: log files" "$(ls -la "$HOME/Library/Logs/NeoDesk Desktop" 2>&1 | tr '\n' ' ')"
+  for log in "$HOME/Library/Logs/NeoDesk Desktop"/*.log; do
+    info "old bundle left: $(basename "$log")" "$(tr '\n' ' ' < "$log" | cut -c1-3000)"
+  done
   start_app "$NEW_APP"
 fi
 check "no process of NeoDesk Client.app runs after the install" test -z "$(app_processes "NeoDesk Client")"
