@@ -54,6 +54,13 @@ function Log-Lines($pattern) {
       Select-String -Pattern $pattern -ErrorAction SilentlyContinue | ForEach-Object { $_.Line }
   }
 }
+# Installers and partial downloads of the updater in the temp folders of
+# SYSTEM (the updater's) and of the person.
+function Temp-Files {
+  Get-ChildItem "$env:WINDIR\SystemTemp", "$env:WINDIR\Temp", $env:TEMP -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like 'neodesk-*' -or $_.Name -like '.neodesk-*' -or $_.Name -like 'neodesk_verified*' } |
+    ForEach-Object { "$($_.FullName) $($_.Length) $($_.LastWriteTime.ToString('HH:mm:ss'))" }
+}
 function Restart-App {
   Restart-Service $service -Force -ErrorAction SilentlyContinue
   Start-Sleep 5
@@ -110,8 +117,10 @@ function Run-Stages($kind) {
     Info "$kind uninstall entries" ($entries -join '; ')
     Check "$kind one NeoDesk entry in Apps, of $($env:TARGET)" { $entries.Count -eq 1 -and ($entries[0] -match [regex]::Escape($env:TARGET.Split('-')[0])) }
     Info "$kind processes" ((Processes) -join ' | ')
-    $left = Get-ChildItem $env:WINDIR\Temp, $env:TEMP -Filter 'neodesk-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
-    Info "$kind update files left in the temp folders" ($left -join ', ')
+    Restart-App
+    Start-Sleep 30
+    Info "$kind update files in the temp folders after another start" ((Temp-Files) -join ', ')
+    Info "$kind update files in the temp folders" ((Temp-Files) -join ', ')
   }
 }
 
