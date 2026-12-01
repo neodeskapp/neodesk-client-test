@@ -482,6 +482,115 @@ jobs:
           name: console-${{ matrix.part }}-${{ matrix.mode }}${{ matrix.n }}-results
           path: out
 
+  # The first start of NeoDesk Desktop on macOS and the service install as
+  # the app runs it (platform-macos.sh), on Apple silicon and Intel.
+  platform-macos:
+    if: contains(inputs.jobs, 'first-mac')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, arch: aarch64 }
+          - { os: macos-15-intel, arch: x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/test
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.client_ref || 'main' }}
+          path: src
+          sparse-checkout: src/platform
+      - name: Fetch the build
+        run: gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n "neodesk-unsigned-macos-${{ matrix.arch }}" -D new
+      - name: First start and service
+        env:
+          OUT: ${{ github.workspace }}/out
+          HERE: ${{ github.workspace }}/.github/test
+          SRC: ${{ github.workspace }}/src
+        run: |
+          export DMG="$(find "$PWD/new" -name '*.dmg' | head -n1)"
+          bash .github/test/platform-macos.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-macos-${{ matrix.arch }}
+          path: out
+
+  # The first start of NeoDesk Desktop on Windows: the exe, the MSI with its
+  # service and tray, and the uninstall (platform-windows.ps1), on x64 and
+  # ARM64.
+  platform-windows:
+    if: contains(inputs.jobs, 'first-win')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, arch: x86_64 }
+          - { os: windows-11-arm, arch: aarch64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/test
+      - name: Fetch the build
+        shell: bash
+        run: gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n "neodesk-windows-installers-${{ matrix.arch }}" -D new
+      - name: First start
+        shell: pwsh
+        env:
+          NEW_DESKTOP: ${{ github.workspace }}\new
+          ARCH: ${{ matrix.arch }}
+          OUT: ${{ github.workspace }}\out
+        run: ./.github/test/platform-windows.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-windows-${{ matrix.arch }}
+          path: out
+
+  # NeoDesk Headless in a Windows Server Core container (platform-core.ps1).
+  # desktop_run is here a run of neodesk-headless.yml.
+  platform-core:
+    if: contains(inputs.jobs, 'first-core')
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/test
+      - name: Fetch the zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n neodesk-headless-windows-x86_64 -D dl
+          mkdir -p ndh/zip
+          unzip -q dl/*.zip -d ndh/zip
+          cp .github/test/platform-core.ps1 ndh/
+          find ndh -maxdepth 3 | head
+      - name: Server Core
+        shell: pwsh
+        run: |
+          $dumpbin = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like '*\Hostx64\x64\dumpbin.exe' } | Select-Object -First 1
+          $exe = Get-ChildItem ndh\zip -Recurse -Filter neodesk.exe | Select-Object -First 1
+          & $dumpbin.FullName /nologo /dependents $exe.FullName | Where-Object { $_ -match '^\s+\S+\.dll$' } | ForEach-Object { $_.Trim() } | Set-Content ndh\deps.txt
+          Get-Content ndh\deps.txt
+          Start-Service docker -ErrorAction SilentlyContinue
+          Get-Service docker | Format-Table -AutoSize | Out-String | Write-Output
+          docker pull -q mcr.microsoft.com/windows/servercore:ltsc2022
+          docker run --rm -v "${{ github.workspace }}\ndh:C:\ndh" mcr.microsoft.com/windows/servercore:ltsc2022 powershell -NoProfile -ExecutionPolicy Bypass -File C:\ndh\platform-core.ps1
+          Get-Content ndh\out\results.txt
+          if (Select-String -Path ndh\out\results.txt -Pattern '^FAIL' -Quiet) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-core
+          path: ndh/out
+
   # The quick support window of a macOS build, as a screenshot: the app of
   # desktop_run started from its disk image with a support link no server
   # answers.
