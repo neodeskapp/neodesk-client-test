@@ -65,7 +65,23 @@ logs="$HOME/Library/Logs/$APP_NAME"
 info "first start: errors in the log" "$(grep -rhi -E 'panick|\[ERROR\]| ERROR ' "$logs" 2>/dev/null | head -n 20 | cut -c1-300 | tr '\n' ';')"
 
 # 2. The service, as the app's install button runs it (the person's
-#    settings exist now)
+#    settings exist now). A setting of the person's that the install
+#    copies to root's folder before the service starts:
+config2="$user_dir/${APP_NAME}2.toml"
+python3 - "$config2" <<'PY'
+import re, sys
+path = sys.argv[1]
+try:
+    text = open(path, encoding="utf-8").read()
+except FileNotFoundError:
+    text = ""
+line = "enable-lan-discovery = 'N'\n"
+if re.search(r"^\[options\]\s*$", text, re.M):
+    text = re.sub(r"^\[options\]\s*$\n?", "[options]\n" + line, text, count=1, flags=re.M)
+else:
+    text = text.rstrip("\n") + "\n\n[options]\n" + line
+open(path, "w", encoding="utf-8").write(text)
+PY
 script="$(filled "$SRC/src/platform/privileges_scripts/install.scpt")"
 daemon="$(filled "$SRC/src/platform/privileges_scripts/daemon.plist")"
 agent="$(filled "$SRC/src/platform/privileges_scripts/agent.plist")"
@@ -77,6 +93,8 @@ else
   sudo osascript -e "$script" "$daemon" "$agent" "$USER_NAME" "" > "$OUT/install.log" 2>&1
 fi
 info "install script exit" "$? $(tr '\n' ' ' < "$OUT/install.log" | head -c 300)"
+root_config2="/var/root/Library/Preferences/$(basename "$user_dir")/${APP_NAME}2.toml"
+check "service: the install copied the person's settings to root's" sudo grep -q "^enable-lan-discovery = 'N'" "$root_config2"
 launchctl bootout "gui/$UID_N/sk.neode.neodesk_server" >/dev/null 2>&1 || true
 launchctl load -w "$AGENT" >/dev/null 2>&1 || true
 sleep 30
