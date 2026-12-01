@@ -48,6 +48,14 @@ save_logs() { # stage
   sudo cp /var/log/*service.err /var/log/*service.out "$OUT/logs-$1/" 2>/dev/null || true
   sudo chown -R "$USER_NAME" "$OUT/logs-$1" 2>/dev/null || true
 }
+config_state() { # stage: who owns the config files and which update options they hold
+  for dir in "$HOME/Library/Preferences/sk.neode.NeoDesk-Desktop" /var/root/Library/Preferences/sk.neode.NeoDesk-Desktop; do
+    info "$1: $dir" "$(sudo ls -la "$dir" 2>&1 | tr '\n' ' ')"
+    for f in "$dir/NeoDesk Desktop2.toml"; do
+      info "$1: $f options" "$(sudo grep -E '^(update-channel|allow-auto-update|updater-test-marker) ' "$f" 2>&1 | tr '\n' ' ')"
+    done
+  done
+}
 update_lines() { sudo grep -rh "root-update" /var/root/Library/Logs/"NeoDesk Desktop" 2>/dev/null | tail -n 30 | tr '\n' ' '; }
 
 # Install the dev build with its service, as the app's install button does.
@@ -73,6 +81,7 @@ set_opt updater-test-marker kept
 set_opt update-channel beta
 set_opt allow-auto-update N
 info "channel / auto update" "$(opt update-channel) / $(opt allow-auto-update)"
+config_state "before the update"
 restart_service
 sleep 120
 check "Beta with automatic updates off keeps the dev build" test "$(bundle_build)" = "$START"
@@ -89,6 +98,7 @@ done
 sleep 20
 save_logs beta
 info "root-update lines" "$(update_lines)"
+config_state "after the update"
 info "bundle after the wait" "$(bundle_version) / $(bundle_build) / $(app_version)"
 check "Beta installs $TARGET by itself" test "$updated" = 1
 if [ "$updated" = 1 ]; then
