@@ -1168,6 +1168,32 @@ def win_silent_install(c):
     return device_id
 
 
+def locked_after_pairing(title):
+    """b: the installed Companion's Server page is locked until Unlock. With
+    no server yet Pair with code worked without it (the pairing above); now
+    that the pairing set a server, Pair with code and Join a server open
+    nothing, without leaving the page. Accessibility does not say whether a
+    Flutter button is off, so this clicks them."""
+    # The window gets narrow once paired; wide again, the buttons show.
+    info("b: maximize the window", " ".join(ui("click", title, "Maximize")[1].split()))
+    time.sleep(4)
+    shot("companion-server-locked")
+    texts = ui_dump(title, "ui-companion-server-locked.txt")
+    has_server = any(t.startswith(("Connected to", "Not connected to")) for t in texts)
+    opened = {}
+    for button, mark in (("Pair with code", "Code"), ("Join a server", "Cancel")):
+        info(f"b: click on {button} after the pairing", " ".join(ui("click", title, button)[1].split()))
+        time.sleep(4)
+        after = ui_dump(title, f"ui-companion-{button.split()[0].lower()}-after-pairing.txt")
+        opened[button] = mark in after
+        if opened[button]:
+            shot(f"companion-{button.split()[0].lower()}-after-pairing")
+            ui("keys", title, text="{ESC}")
+            time.sleep(2)
+    check("b: once paired, the locked Server page opens neither Pair with code nor Join a server until Unlock",
+          has_server and not any(opened.values()), f"server shown: {has_server}; opened: {opened}")
+
+
 def win_pair(c, portal):
     """b: a Companion installed by hand, paired with a code from the console
     and approved there."""
@@ -1280,6 +1306,8 @@ def win_pair(c, portal):
             check("b: the Companion takes the server address and the pairing code: its window says Paired", paired_in_window, [t for t in texts if "air" in t or "code" in t.lower()][:6])
             ui("keys", title, text="{ESC}")
             time.sleep(2)
+            if paired_in_window:
+                locked_after_pairing(title)
             info("b: back to the home page", " ".join(ui("click", title, "Back")[1].split()))
         else:
             info("b: no Pair with code in the window", "the code was not typed into the app")
