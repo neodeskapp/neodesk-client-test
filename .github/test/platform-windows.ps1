@@ -68,7 +68,7 @@ Start-Sleep 25
 Info 'msi: windows' ((Windows-Titles) -join '; ')
 Check 'msi: the window opens' { ((Windows-Titles) -join ' ') -match 'NeoDesk Desktop' }
 Shot 'msi-first-start'
-& "$env:GITHUB_WORKSPACE\.github\test\ui.ps1" -Action dump -Title 'NeoDesk Desktop' > (Join-Path $env:OUT 'msi-window.txt') 2>&1
+powershell -NoProfile -File "$env:GITHUB_WORKSPACE\.github\test\ui.ps1" -Action dump -Title 'NeoDesk Desktop' > (Join-Path $env:OUT 'msi-window.txt') 2>&1
 Info 'msi: errors in the log' ((Log-Errors $userLogs) -join ' | ')
 Info 'msi: errors in the service log' ((Log-Errors $serviceLogs) -join ' | ')
 Copy-Item $serviceLogs (Join-Path $env:OUT 'service-log') -Recurse -Force -ErrorAction SilentlyContinue

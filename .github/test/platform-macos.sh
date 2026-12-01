@@ -29,9 +29,10 @@ shot() { # name
   id="$(swift "$HERE/windows.swift" neodesk 2>/dev/null | awk -F'\t' '$5 == "layer=0" {print $1; exit}')"
   if [ -n "$id" ]; then screencapture -x -o -l "$id" "$OUT/$1-window.png" 2>/dev/null || true; fi
 }
-# The ID in a settings file, without printing anything else of it
+# The ID in a settings file as stored (enc_id, the same text for the same
+# ID on this computer), without printing anything else of it
 id_in() { # toml
-  sudo sed -n 's/^id *= *'"'"'\{0,1\}"\{0,1\}\([^"'"'"']*\).*/\1/p' "$1" 2>/dev/null | head -n1
+  sudo grep -E '^(enc_id|id) *=' "$1" 2>/dev/null | head -n1 | sed -E "s/^[a-z_]+ *= *//; s/[\"']//g"
 }
 filled() { # file
   python3 - "$1" "$APP_NAME" <<'PY'
@@ -86,6 +87,7 @@ root_id="$(id_in "$root_toml")"
 info "service: root's ID" "$root_id"
 check "service: root has the person's ID" test -n "$user_id" -a "$root_id" = "$user_id"
 after_id="$(id_in "$user_toml")"
+info "service: --get-id now" "$("$BIN" --get-id 2>/dev/null | tail -n1)"
 info "service: the person's ID now" "$after_id"
 check "service: the person's ID stays" test -n "$user_id" -a "$after_id" = "$user_id"
 info "service processes" "$(pgrep -fl "$APP_NAME.app/Contents/MacOS/" | tr '\n' ';')"
