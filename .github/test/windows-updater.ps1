@@ -92,6 +92,22 @@ function Run-Stages($kind) {
   Check "$kind Stable keeps the dev build" { (Installed-Version) -eq $start } (Installed-Version)
   Save-Logs "$kind-stable"
 
+  # What an update leaves in SYSTEM's temp folder (the installer, the
+  # verified copy msiexec ran, a partial download of an updater ended
+  # mid-download), older than the hour a start leaves alone: the next start
+  # of the build under test removes it.
+  $sysTemp = @("$env:WINDIR\SystemTemp", "$env:WINDIR\Temp") | Where-Object { Test-Path $_ } | Select-Object -First 1
+  foreach ($name in @("neodesk-$($env:TARGET)-windows-x86_64.msi", "neodesk-verified-4321-1234567.msi", ".neodesk-$($env:TARGET)-windows-x86_64.exe.4321.1234567.download")) {
+    $f = Join-Path $sysTemp $name
+    Set-Content -Path $f -Value 'left over' -ErrorAction SilentlyContinue
+    try { (Get-Item $f -Force).LastWriteTime = (Get-Date).AddHours(-2) } catch { }
+  }
+  Info "$kind leftovers planted" ((Temp-Files) -join ', ')
+  Restart-App
+  Start-Sleep 30
+  $after = @(Temp-Files | Where-Object { $_ -notlike "$env:TEMP*" })
+  Check "$kind a start removes the updater's leftovers from SYSTEM's temp folder" { $after.Count -eq 0 } ($after -join ', ')
+
   # Beta with Install updates automatically off: no update.
   Set-Opt 'update-channel' 'beta'
   Set-Opt 'allow-auto-update' 'N'
@@ -119,21 +135,7 @@ function Run-Stages($kind) {
     Info "$kind uninstall entries" ($entries -join '; ')
     Check "$kind one NeoDesk entry in Apps, of $($env:TARGET)" { $entries.Count -eq 1 -and ($entries[0] -match [regex]::Escape($env:TARGET.Split('-')[0])) }
     Info "$kind processes" ((Processes) -join ' | ')
-    # The next start removes leftovers older than an hour: age them, plant a
-    # partial download as an updater ended mid-download leaves it, restart.
-    $sysTemp = @("$env:WINDIR\SystemTemp", "$env:WINDIR\Temp") | Where-Object { Test-Path $_ } | Select-Object -First 1
-    $planted = Join-Path $sysTemp ".neodesk-$($env:TARGET)-windows-x86_64.msi.4321.1234567.download"
-    Set-Content -Path $planted -Value 'partial' -ErrorAction SilentlyContinue
-    Get-ChildItem "$env:WINDIR\SystemTemp", "$env:WINDIR\Temp" -Force -ErrorAction SilentlyContinue |
-      Where-Object { $_.Name -like 'neodesk-*' -or $_.Name -like '.neodesk-*' } |
-      ForEach-Object { try { $_.LastWriteTime = (Get-Date).AddHours(-2) } catch { } }
-    Info "$kind aged update files before another start" ((Temp-Files) -join ', ')
-    Restart-App
-    Start-Sleep 30
-    $after = @(Temp-Files | Where-Object { $_ -notlike "$env:TEMP*" })
-    Info "$kind update files in the temp folders after another start" ($after -join ', ')
-    Check "$kind the next start removes the updater's installers and partial downloads" { $after.Count -eq 0 } ($after -join ', ')
-    Info "$kind update files in the temp folders" ((Temp-Files) -join ', ')
+    Info "$kind update files in the temp folders after the update" ((Temp-Files) -join ', ')
   }
 }
 
@@ -151,6 +153,11 @@ $code = (Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstal
 if ($code) { Start-Process msiexec.exe -ArgumentList @('/x', $code, '/qn', '/norestart') -Wait }
 Start-Sleep 5
 Info 'after the MSI uninstall' "$((Uninstall-Entries) -join '; ') / $(Test-Path $app)"
+# The exe stage starts as a new computer: no settings of the MSI stage
+# (removal keeps them) and nothing in the temp folders.
+Remove-Item -Recurse -Force "$env:ProgramData\NeoDesk Desktop" -ErrorAction SilentlyContinue
+Get-ChildItem "$env:WINDIR\SystemTemp", "$env:WINDIR\Temp" -Force -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -like 'neodesk-*' -or $_.Name -like '.neodesk-*' } | Remove-Item -Force -ErrorAction SilentlyContinue
 
 # --- exe ---
 $p = Start-Process $exe.FullName -ArgumentList '--silent-install' -PassThru
