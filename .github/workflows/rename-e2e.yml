@@ -401,10 +401,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "$RUNNER_OS" = Windows ]; then
-            gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n neodesk-windows-installers-x86_64 -D new-desktop
-          else
-            gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n neodesk-unsigned-macos-aarch64 -D new-desktop
+          name=neodesk-unsigned-macos-aarch64
+          if [ "$RUNNER_OS" = Windows ]; then name=neodesk-windows-installers-x86_64; fi
+          # A run of one platform has no build for the other system
+          if ! gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n "$name" -D new-desktop; then
+            echo "::notice::desktop_run has no $name, skipped"
+            echo "SKIP=1" >> "$GITHUB_ENV"
+            exit 0
           fi
           find new-desktop -type f | sort
           # The newest desktop release, which Beta takes
@@ -420,14 +423,14 @@ jobs:
           echo "TARGET=$target" >> "$GITHUB_ENV"
           echo "Beta should reach $target"
       - name: Updater test (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && env.SKIP != '1'
         shell: pwsh
         env:
           NEW_DESKTOP: ${{ github.workspace }}\new-desktop
           OUT: ${{ github.workspace }}\out
         run: ./.github/test/windows-updater.ps1
       - name: Updater test (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && env.SKIP != '1'
         env:
           OUT: ${{ github.workspace }}/out
           NEW_SRC: ${{ github.workspace }}/new-src
