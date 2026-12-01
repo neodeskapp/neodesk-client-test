@@ -175,7 +175,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 artifact["archive_download_url"] = location
         return json.dumps(listing).encode()
 
+    def origin_form(self):
+        """The request's path without scheme and host: the console's client
+        builder sends its requests to GitHub in absolute form
+        (https://api.github.com/repos/...)."""
+        m = re.match(r"^https?://[^/]+(/.*)?$", self.path)
+        if m:
+            self.path = m.group(1) or "/"
+
     def do_POST(self):  # noqa: N802
+        self.origin_form()
         if self.upstream:
             return self.forward()
         return self.send_json(404, {"message": "Not Found"})
@@ -183,6 +192,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     do_PUT = do_PATCH = do_DELETE = do_POST
 
     def do_GET(self):  # noqa: N802
+        self.origin_form()
         path = self.path.split("?", 1)[0]
         parts = [p for p in path.split("/") if p]
         if self.upstream and not self.local(parts):
