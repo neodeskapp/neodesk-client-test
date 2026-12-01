@@ -575,6 +575,8 @@ jobs:
       - name: Server Core
         shell: pwsh
         run: |
+          Start-Service docker -ErrorAction SilentlyContinue
+          Get-Service docker | Format-Table -AutoSize | Out-String | Write-Output
           docker pull -q mcr.microsoft.com/windows/servercore:ltsc2022
           docker run --rm -v "${{ github.workspace }}\ndh:C:\ndh" mcr.microsoft.com/windows/servercore:ltsc2022 powershell -NoProfile -ExecutionPolicy Bypass -File C:\ndh\platform-core.ps1
           Get-Content ndh\out\results.txt
