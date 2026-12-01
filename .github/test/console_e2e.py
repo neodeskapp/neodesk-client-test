@@ -941,6 +941,24 @@ def ui_click(title, name, x, y):
     return " ".join(out.split())
 
 
+def ui_enabled(title, names, file):
+    """Whether each element of [names] takes a click, as accessibility says
+    (MSAA state without 1, unavailable): True, False, or None when the
+    window has no element of that name."""
+    code, out = ui("dump", title)
+    (OUT / file).write_text(out, encoding="utf-8")
+    found = {}
+    for line in out.splitlines()[1:]:
+        parts = line.split("\t")
+        name = parts[1].strip() if len(parts) >= 5 else ""
+        if name in names and name not in found:
+            try:
+                found[name] = not int(parts[-1]) & 1
+            except ValueError:
+                pass
+    return {n: found.get(n) for n in names}
+
+
 def kill_tree(pid):
     run(["taskkill", "/PID", str(pid), "/T", "/F"], 30)
 
@@ -1264,7 +1282,13 @@ def win_pair(c, portal):
             time.sleep(4)
             shot("companion-settings-server")
             texts = ui_dump(title, "ui-companion-settings-server.txt")
+        # The installed Companion's Server page is locked until Unlock. With
+        # no server yet its buttons still set one up, for anyone; once it
+        # has one they wait for Unlock.
+        server_buttons = ("Join a server", "Set up by hand", "Pair with code")
         if any(t.startswith("Pair with") for t in texts):
+            before = ui_enabled(title, server_buttons, "ui-companion-server-buttons.txt")
+            check("b: with no server yet Join a server, Set up by hand and Pair with code take a click without Unlock", all(before.values()), before)
             exit_code, out = ui("click", title, "Pair with*")
             info("b: click on Pair with code", " ".join(out.split()))
             time.sleep(4)
@@ -1280,6 +1304,12 @@ def win_pair(c, portal):
             check("b: the Companion takes the server address and the pairing code: its window says Paired", paired_in_window, [t for t in texts if "air" in t or "code" in t.lower()][:6])
             ui("keys", title, text="{ESC}")
             time.sleep(2)
+            if paired_in_window:
+                time.sleep(3)
+                shot("companion-server-locked")
+                after = ui_enabled(title, server_buttons, "ui-companion-server-buttons-paired.txt")
+                check("b: once paired the locked Server page keeps Join a server, Set up by hand and Pair with code off until Unlock, without leaving it",
+                      all(v is False for v in after.values()), after)
             info("b: back to the home page", " ".join(ui("click", title, "Back")[1].split()))
         else:
             info("b: no Pair with code in the window", "the code was not typed into the app")
