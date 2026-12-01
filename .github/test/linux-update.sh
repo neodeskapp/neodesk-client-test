@@ -32,11 +32,18 @@ sys.exit(0 if (datetime.datetime.now(datetime.timezone.utc) - seen).total_second
   return 1
 }
 join_once() { # name, id
+  # With nobody signed in, the service kills every --server it didn't start
+  # (force_stop_server in the client's src/platform/linux.rs), so this one
+  # lived only as long as the next turn of the service's loop and the join
+  # passed only when it beat that. The service stops while it runs.
+  sudo systemctl stop neodesk
   sudo pkill -f 'neodesk --server' 2>/dev/null || true
   sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root nohup xvfb-run -a neodesk --server > "$OUT/server-$1.log" 2>&1 &
   if joined "$2"; then record PASS "$1 joins the server"; else record FAIL "$1 joins the server"; fi
+  check "$1: the test's --server is still running after the join" pgrep -f '^/usr/share/neodesk/neodesk --server|^neodesk --server'
   sudo pkill -f 'neodesk --server' 2>/dev/null || true
   sleep 3
+  sudo systemctl start neodesk
 }
 
 mkdir -p "$RUNNER_TEMP/server"
