@@ -1,0 +1,100 @@
+#!/bin/bash
+# The first start of NeoDesk Desktop on macOS and the service install as
+# the app runs it (platform job). Steps:
+#   1. The app from its disk image in /Applications, started as a person
+#      would: its window, the permission card, its settings folder and ID.
+#   2. The service through the app's install.scpt and plists (filled as
+#      correct_app_name does), run as root like macos-service.sh: the
+#      settings the root service starts with and the ID afterwards.
+# Env: DMG, SRC (source checkout of the build), OUT, HERE.
+set -u
+mkdir -p "$OUT"
+RESULTS="$OUT/results.txt"
+: > "$RESULTS"
+record() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" | tee -a "$RESULTS"; }
+check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then record PASS "$name"; else record FAIL "$name"; fi; }
+info() { record INFO "$1" "${2:-}"; }
+APP_NAME="NeoDesk Desktop"
+APP="/Applications/$APP_NAME.app"
+BIN="$APP/Contents/MacOS/$APP_NAME"
+DAEMON=/Library/LaunchDaemons/sk.neode.neodesk_service.plist
+AGENT=/Library/LaunchAgents/sk.neode.neodesk_server.plist
+USER_NAME="$(id -un)"
+UID_N="$(id -u)"
+PREFS="$HOME/Library/Preferences"
+
+shot() { # name
+  screencapture -x "$OUT/$1.png" 2>/dev/null || true
+  local id
+  id="$(swift "$HERE/windows.swift" neodesk 2>/dev/null | awk -F'\t' '$5 == "layer=0" {print $1; exit}')"
+  if [ -n "$id" ]; then screencapture -x -o -l "$id" "$OUT/$1-window.png" 2>/dev/null || true; fi
+}
+# The ID in a settings file, without printing anything else of it
+id_in() { # toml
+  sudo sed -n 's/^id *= *'"'"'\{0,1\}"\{0,1\}\([^"'"'"']*\).*/\1/p' "$1" 2>/dev/null | head -n1
+}
+filled() { # file
+  python3 - "$1" "$APP_NAME" <<'PY'
+import sys
+s = open(sys.argv[1], encoding="utf-8").read()
+s = s.replace("com.carriez.rustdesk", "sk.neode.neodesk").replace("rustdesk", sys.argv[2].lower()).replace("RustDesk", sys.argv[2])
+sys.stdout.write(s)
+PY
+}
+
+# 1. First start
+mnt="$(mktemp -d)"
+hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$DMG" >/dev/null
+ditto "$mnt/$APP_NAME.app" "$APP"
+hdiutil detach "$mnt" -force >/dev/null
+xattr -cr "$APP" || true
+open -a "$APP"
+sleep 30
+shot first-start
+info "processes" "$(pgrep -fl "$APP_NAME.app/Contents/MacOS/" | tr '\n' ';')"
+info "settings folders" "$(ls "$PREFS" | grep -i neode | tr '\n' ';')"
+user_dir="$(find "$PREFS" -maxdepth 1 -type d -name 'sk.neode.*' | head -n1)"
+user_toml="$user_dir/$APP_NAME.toml"
+check "first start: the settings file is $user_toml" test -f "$user_toml"
+user_id="$(id_in "$user_toml")"
+info "first start: ID" "$user_id"
+cli_id="$("$BIN" --get-id 2>/dev/null | tail -n1)"
+info "first start: --get-id" "$cli_id"
+logs="$HOME/Library/Logs/$APP_NAME"
+info "first start: errors in the log" "$(grep -rhi -E 'panick|\[ERROR\]| ERROR ' "$logs" 2>/dev/null | head -n 20 | cut -c1-300 | tr '\n' ';')"
+
+# 2. The service, as the app's install button runs it (the person's
+#    settings exist now)
+script="$(filled "$SRC/src/platform/privileges_scripts/install.scpt")"
+daemon="$(filled "$SRC/src/platform/privileges_scripts/daemon.plist")"
+agent="$(filled "$SRC/src/platform/privileges_scripts/agent.plist")"
+# install.scpt with the prefs folder as the app passes it, where it takes one
+nargs="$(sed -n 's/^on run {\(.*\)}.*/\1/p' "$SRC/src/platform/privileges_scripts/install.scpt" | tr ',' '\n' | wc -l | tr -d ' ')"
+if [ "$nargs" -ge 5 ]; then
+  sudo osascript -e "$script" "$daemon" "$agent" "$USER_NAME" "" "$user_dir" > "$OUT/install.log" 2>&1
+else
+  sudo osascript -e "$script" "$daemon" "$agent" "$USER_NAME" "" > "$OUT/install.log" 2>&1
+fi
+info "install script exit" "$? $(tr '\n' ' ' < "$OUT/install.log" | head -c 300)"
+launchctl bootout "gui/$UID_N/sk.neode.neodesk_server" >/dev/null 2>&1 || true
+launchctl load -w "$AGENT" >/dev/null 2>&1 || true
+sleep 30
+info "root settings folders" "$(sudo ls /var/root/Library/Preferences 2>&1 | grep -i neode | tr '\n' ';')"
+root_toml="/var/root/Library/Preferences/$(basename "$user_dir")/$APP_NAME.toml"
+check "service: root's settings file is $root_toml" sudo test -f "$root_toml"
+root_id="$(id_in "$root_toml")"
+info "service: root's ID" "$root_id"
+check "service: root has the person's ID" test -n "$user_id" -a "$root_id" = "$user_id"
+after_id="$(id_in "$user_toml")"
+info "service: the person's ID now" "$after_id"
+check "service: the person's ID stays" test -n "$user_id" -a "$after_id" = "$user_id"
+info "service processes" "$(pgrep -fl "$APP_NAME.app/Contents/MacOS/" | tr '\n' ';')"
+for log in /var/log/*service.err; do
+  [ -f "$log" ] && info "$(basename "$log")" "$(sudo tail -n 5 "$log" | tr '\n' ' ')"
+done
+info "root log errors" "$(sudo grep -rhi -E 'panick|\[ERROR\]' "/var/root/Library/Logs/$APP_NAME" 2>/dev/null | head -n 20 | cut -c1-300 | tr '\n' ';')"
+shot after-service
+
+echo "== results"; cat "$RESULTS"
+grep -q '^FAIL' "$RESULTS" && exit 1
+exit 0

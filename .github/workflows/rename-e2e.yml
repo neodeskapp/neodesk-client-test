@@ -482,6 +482,44 @@ jobs:
           name: console-${{ matrix.part }}-${{ matrix.mode }}${{ matrix.n }}-results
           path: out
 
+  # The first start of NeoDesk Desktop on macOS and the service install as
+  # the app runs it (platform-macos.sh), on Apple silicon and Intel.
+  platform-macos:
+    if: contains(inputs.jobs, 'first-mac')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, arch: aarch64 }
+          - { os: macos-15-intel, arch: x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/test
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.client_ref || 'main' }}
+          path: src
+          sparse-checkout: src/platform
+      - name: Fetch the build
+        run: gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n "neodesk-unsigned-macos-${{ matrix.arch }}" -D new
+      - name: First start and service
+        env:
+          OUT: ${{ github.workspace }}/out
+          HERE: ${{ github.workspace }}/.github/test
+          SRC: ${{ github.workspace }}/src
+        run: |
+          export DMG="$(find "$PWD/new" -name '*.dmg' | head -n1)"
+          bash .github/test/platform-macos.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-macos-${{ matrix.arch }}
+          path: out
+
   # The quick support window of a macOS build, as a screenshot: the app of
   # desktop_run started from its disk image with a support link no server
   # answers.
