@@ -264,6 +264,10 @@ info "tray: stop-service in root's settings" "$(sudo grep -h stop-service "/var/
 paused_at="$(last_online "$NEW_ID")"
 sleep 60
 info "tray: last seen by the server, paused" "$paused_at / $(last_online "$NEW_ID")"
+info "tray: stop-service in the person's settings" "$(grep -h stop-service "$HOME/Library/Preferences/sk.neode.NeoDesk-Desktop/NeoDesk Desktop2.toml" 2>&1)"
+info "tray: agent log, paused" "$(grep -rh -i -E 'stop|rendezvous|restart|register|pause' "$HOME/Library/Logs/NeoDesk Desktop/server" 2>/dev/null | tail -n 25 | cut -c1-200 | tr '\n' ';')"
+info "tray: service log, paused" "$(sudo grep -rh -i -E 'stop|rendezvous|restart|register|pause' "/var/root/Library/Logs/NeoDesk Desktop" 2>/dev/null | tail -n 25 | cut -c1-200 | tr '\n' ';')"
+info "tray: processes, paused" "$(ps -axo pid,user,lstart,args | grep 'NeoDesk Desktop.app/Contents/MacOS' | grep -v grep | tr -s ' ' | tr '\n' ';')"
 check "tray: paused, the server stops seeing the computer" test -n "$paused_at" -a "$(last_online "$NEW_ID")" = "$paused_at"
 items="$(tray "$agent_pid" "set names to name of every menu item of menu 1 of menu bar item 1 of menu bar 2" "delay 1" "return names")"
 screencapture -x "$OUT/tray-paused-screen.png" || true
