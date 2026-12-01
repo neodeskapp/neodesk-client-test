@@ -5,18 +5,29 @@ releases without a token: the job downloads them with its own GITHUB_TOKEN
 and this serves them the way GitHub does.
 
     fake_github.py make-cert <dir>
-    fake_github.py serve <root> <dir> [port]
+    fake_github.py serve <root> <dir> [port] [upstream address]
 
 <root>/<owner>/<repo>/<tag>.json is a release as GET
 /repos/<owner>/<repo>/releases/tags/<tag> answers it, and
 <root>/<owner>/<repo>/<tag>/ holds its files. <dir> holds the certificate
 make-cert wrote: ca.pem (to trust), server.pem and server.key (for
 api.github.com and github.com). Every request is a line in <dir>/requests.log.
+
+With an upstream address (the real api.github.com's, looked up before the
+hosts file led the name here), every request for a repository that has no
+releases in <root>, and every request that is not about releases, goes on
+to the real API with its headers, token included. Run artifact lists come
+back with each archive_download_url replaced by the signed address GitHub
+redirects it to: the console downloads artifacts only from addresses that
+are not on this machine.
 """
 
 import datetime
+import http.client
 import http.server
 import json
+import re
+import socket
 import ssl
 import sys
 import threading
@@ -78,9 +89,29 @@ def make_cert(out: Path) -> None:
     )
 
 
+class Upstream(http.client.HTTPSConnection):
+    """A connection to the real api.github.com at an address looked up
+    before the hosts file changed."""
+
+    def __init__(self, address):
+        super().__init__("api.github.com", 443, timeout=120, context=ssl.create_default_context())
+        self.address = address
+
+    def connect(self):
+        sock = socket.create_connection((self.address, 443), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname="api.github.com")
+
+
+# Headers that belong to one connection, not to the request or answer.
+HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
+       "transfer-encoding", "upgrade", "host", "accept-encoding", "content-length"}
+ARTIFACTS = re.compile(r"^/repos/[^/]+/[^/]+/actions/runs/\d+/artifacts$")
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     root: Path
     log_file: Path
+    upstream = ""
     lock = threading.Lock()
     protocol_version = "HTTP/1.1"
 
@@ -105,9 +136,67 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def upstream_request(self, method, path, body, headers):
+        conn = Upstream(self.upstream)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, resp.getheaders(), resp.read()
+        finally:
+            conn.close()
+
+    def forward(self):
+        """The request as it came, answered by the real API."""
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else None
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+        headers["Host"] = "api.github.com"
+        status, answer_headers, data = self.upstream_request(self.command, self.path, body, headers)
+        path = self.path.split("?", 1)[0]
+        if self.command == "GET" and status == 200 and ARTIFACTS.match(path):
+            data = self.signed_archives(data, headers)
+        self.send_response(status)
+        for k, v in answer_headers:
+            if k.lower() not in HOP:
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def signed_archives(self, data, headers):
+        listing = json.loads(data)
+        for artifact in listing.get("artifacts", []):
+            url = artifact.get("archive_download_url", "")
+            if not url.startswith("https://api.github.com/"):
+                continue
+            status, answer_headers, _ = self.upstream_request("GET", url[len("https://api.github.com"):], None, headers)
+            location = dict((k.lower(), v) for k, v in answer_headers).get("location", "")
+            if 300 <= status < 400 and location.startswith("https://"):
+                artifact["archive_download_url"] = location
+        return json.dumps(listing).encode()
+
+    def origin_form(self):
+        """The request's path without scheme and host: the console's client
+        builder sends its requests to GitHub in absolute form
+        (https://api.github.com/repos/...)."""
+        m = re.match(r"^https?://[^/]+(/.*)?$", self.path)
+        if m:
+            self.path = m.group(1) or "/"
+
+    def do_POST(self):  # noqa: N802
+        self.origin_form()
+        if self.upstream:
+            return self.forward()
+        return self.send_json(404, {"message": "Not Found"})
+
+    do_PUT = do_PATCH = do_DELETE = do_POST
+
     def do_GET(self):  # noqa: N802
+        self.origin_form()
         path = self.path.split("?", 1)[0]
         parts = [p for p in path.split("/") if p]
+        if self.upstream and not self.local(parts):
+            return self.forward()
         if len(parts) >= 4 and parts[0] == "repos" and parts[3] == "releases":
             owner, repo = parts[1], parts[2]
             releases = self.releases(owner, repo)
@@ -137,9 +226,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return None
         return self.send_json(404, {"message": "Not Found"})
 
+    def local(self, parts):
+        """Whether this serves the request itself: the releases of a
+        repository it has releases of, and their files."""
+        if len(parts) >= 4 and parts[0] == "repos" and parts[3] == "releases":
+            return (self.root / parts[1] / parts[2]).is_dir()
+        if len(parts) == 6 and parts[2] == "releases" and parts[3] == "download":
+            return ".." not in parts and (self.root / parts[0] / parts[1] / parts[4] / parts[5]).is_file()
+        return False
 
-def serve(root: Path, cert_dir: Path, port: int) -> None:
+
+def serve(root: Path, cert_dir: Path, port: int, upstream: str = "") -> None:
     Handler.root = root
+    Handler.upstream = upstream
     Handler.log_file = cert_dir / "requests.log"
     Handler.log_file.write_text("", encoding="utf-8")
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
@@ -154,6 +253,6 @@ if __name__ == "__main__":
     if sys.argv[1] == "make-cert":
         make_cert(Path(sys.argv[2]))
     elif sys.argv[1] == "serve":
-        serve(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]) if len(sys.argv) > 4 else 443)
+        serve(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]) if len(sys.argv) > 4 else 443, sys.argv[5] if len(sys.argv) > 5 else "")
     else:
         sys.exit(__doc__)
