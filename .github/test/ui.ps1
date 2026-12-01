@@ -12,8 +12,8 @@
 # window: below 1 a share of its width or height, else pixels from its
 # top left corner. type and text send the characters themselves (Unicode
 # input): of keys sent with Shift, as capitals and the colon are, the
-# Flutter fields take none. Prints one line per element (dump: role, name,
-# place, value and the MSAA state, where 1 is unavailable) or what it did.
+# Flutter fields take none. Prints one line per element (dump) or what it
+# did.
 param(
   [Parameter(Mandatory = $true)][string]$Action,
   [Parameter(Mandatory = $true)][string]$Title,
@@ -93,13 +93,12 @@ public static class NdUi {
   static void Walk(IAccessible a, int depth, List<string> lines) {
     if (depth > 60 || lines.Count > 800) return;
     string name = "", role = "", value = "";
-    int x = 0, y = 0, w = 0, h = 0, state = 0;
+    int x = 0, y = 0, w = 0, h = 0;
     try { name = a.get_accName(0); } catch { }
     try { role = Convert.ToString(a.get_accRole(0)); } catch { }
     try { value = a.get_accValue(0); } catch { }
     try { a.accLocation(out x, out y, out w, out h, 0); } catch { }
-    try { state = Convert.ToInt32(a.get_accState(0)); } catch { }
-    lines.Add(role + "\t" + (name ?? "").Replace("\r", " ").Replace("\n", " ").Replace("\t", " ") + "\t" + x + "," + y + "," + w + "," + h + "\t" + (value ?? "").Replace("\n", " ").Replace("\t", " ") + "\t" + state);
+    lines.Add(role + "\t" + (name ?? "").Replace("\r", " ").Replace("\n", " ").Replace("\t", " ") + "\t" + x + "," + y + "," + w + "," + h + "\t" + (value ?? "").Replace("\n", " "));
     int count = 0;
     try { count = a.accChildCount; } catch { }
     if (count <= 0) return;
