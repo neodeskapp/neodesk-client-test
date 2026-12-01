@@ -1204,7 +1204,9 @@ def join_link_needs_unlock(app, title):
     time.sleep(10)
     shot("companion-join-link")
     texts = ui_dump(title, "ui-companion-join-link.txt")
-    asks = [t for t in texts if "desk2.example.com" in t]
+    # The dump's names in full (ui_dump shortens them)
+    full = (OUT / "ui-companion-join-link.txt").read_text(encoding="utf-8")
+    asks = [line.split("	")[1] for line in full.splitlines() if "desk2.example.com" in line and line.count("	") >= 2]
     check("b: a join link to another server asks for Unlock first (administrator rights or the PIN)",
           any("needs administrator rights" in t for t in asks) and "Unlock" in texts, asks)
     info("b: click on Cancel", " ".join(ui("click", title, "Cancel")[1].split()))
