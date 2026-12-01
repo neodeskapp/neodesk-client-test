@@ -221,6 +221,23 @@ check "the plists start NeoDesk Desktop.app" sh -c "grep -q 'NeoDesk Desktop.app
 start_app "$NEW_APP"
 sleep 10
 check "with the jobs on the new bundle, the old bundle is removed" test ! -e "$OLD_APP"
+if [ -e "$OLD_APP" ]; then
+  info "old bundle left: files not the person's" "$(find "$OLD_APP" ! -user "$(id -un)" 2>/dev/null | head -n 10 | tr '\n' ' ')"
+  info "old bundle left: its id" "$(plist "$OLD_APP" CFBundleIdentifier) / new $(plist "$NEW_APP" CFBundleIdentifier)"
+  info "old bundle left: the app's log" "$(grep -rh -i "bundle\|retire\|stays\|Removed" "$HOME/Library/Logs/NeoDesk Desktop" 2>/dev/null | tail -n 10 | tr '\n' ' ')"
+  info "old bundle left: processes" "$(pgrep -fl 'NeoDesk Client.app' | tr '\n' ';')"
+  info "old bundle left: now" "$(date -u '+%F %T')"
+  info "old bundle left: NeoDesk Desktop processes" "$(ps -axo pid,lstart,args | grep 'NeoDesk Desktop.app/Contents/MacOS' | grep -v grep | tr -s ' ' | tr '\n' ';')"
+  # The log reaches the file when the app ends
+  osascript -e 'quit app "NeoDesk Desktop"' >/dev/null 2>&1 || true
+  sleep 8
+  info "old bundle left: log lines naming it" "$(grep -rh 'NeoDesk Client.app\|retire\|bundle' "$HOME/Library/Logs/NeoDesk Desktop" 2>/dev/null | tail -n 12 | tr '\n' ' ')"
+  info "old bundle left: log files" "$(ls -la "$HOME/Library/Logs/NeoDesk Desktop" 2>&1 | tr '\n' ' ')"
+  for log in "$HOME/Library/Logs/NeoDesk Desktop"/*.log; do
+    info "old bundle left: $(basename "$log")" "$(tr '\n' ' ' < "$log" | cut -c1-3000)"
+  done
+  start_app "$NEW_APP"
+fi
 check "no process of NeoDesk Client.app runs after the install" test -z "$(app_processes "NeoDesk Client")"
 check "the service runs from NeoDesk Desktop.app" sh -c "pgrep -fl 'NeoDesk Desktop.app/Contents/MacOS/service' | grep -q ."
 check "NeoDesk Desktop with its service joins the server" joined "$NEW_ID"
