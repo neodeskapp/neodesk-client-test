@@ -121,6 +121,21 @@ sleep 10
 open -a "$APP"
 sleep 25
 shot home
+# 4. With screen recording and accessibility allowed (the runner's TCC
+#    database takes them), the card that comes next: input monitoring
+pkill -f "$APP_NAME.app/Contents/MacOS/$APP_NAME\$" || true
+bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
+now="$(date +%s)"
+for service in kTCCServiceScreenCapture kTCCServiceAccessibility; do
+  sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" \
+    "INSERT OR REPLACE INTO access VALUES('$service','$bundle_id',0,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now);" \
+    > "$OUT/tcc-$service.log" 2>&1
+  info "allowed $service for $bundle_id" "$? $(head -c 200 "$OUT/tcc-$service.log")"
+done
+sleep 3
+open -a "$APP"
+sleep 25
+shot home-permissions-allowed
 
 echo "== results"; cat "$RESULTS"
 grep -q '^FAIL' "$RESULTS" && exit 1
