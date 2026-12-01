@@ -117,9 +117,20 @@ function Run-Stages($kind) {
     Info "$kind uninstall entries" ($entries -join '; ')
     Check "$kind one NeoDesk entry in Apps, of $($env:TARGET)" { $entries.Count -eq 1 -and ($entries[0] -match [regex]::Escape($env:TARGET.Split('-')[0])) }
     Info "$kind processes" ((Processes) -join ' | ')
+    # The next start removes leftovers older than an hour: age them, plant a
+    # partial download as an updater ended mid-download leaves it, restart.
+    $sysTemp = @("$env:WINDIR\SystemTemp", "$env:WINDIR\Temp") | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $planted = Join-Path $sysTemp ".neodesk-$($env:TARGET)-windows-x86_64.msi.4321.1234567.download"
+    Set-Content -Path $planted -Value 'partial' -ErrorAction SilentlyContinue
+    Get-ChildItem "$env:WINDIR\SystemTemp", "$env:WINDIR\Temp" -Force -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -like 'neodesk-*' -or $_.Name -like '.neodesk-*' } |
+      ForEach-Object { try { $_.LastWriteTime = (Get-Date).AddHours(-2) } catch { } }
+    Info "$kind aged update files before another start" ((Temp-Files) -join ', ')
     Restart-App
     Start-Sleep 30
-    Info "$kind update files in the temp folders after another start" ((Temp-Files) -join ', ')
+    $after = @(Temp-Files | Where-Object { $_ -notlike "$env:TEMP*" })
+    Info "$kind update files in the temp folders after another start" ($after -join ', ')
+    Check "$kind the next start removes the updater's installers and partial downloads" { $after.Count -eq 0 } ($after -join ', ')
     Info "$kind update files in the temp folders" ((Temp-Files) -join ', ')
   }
 }
