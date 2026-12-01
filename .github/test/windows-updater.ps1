@@ -21,7 +21,8 @@ $service = 'NeoDesk Desktop'
 function Opt($key) { (& $app --option $key 2>$null | Select-Object -Last 1) }
 function Set-Opt($key, $value) { & $app --option $key $value 2>$null | Out-Null }
 function Get-Id { (& $app --get-id 2>$null | Select-Object -Last 1) }
-function Installed-Version { (Get-Item $app -ErrorAction SilentlyContinue).VersionInfo.ProductVersion }
+# The version the app reports; the exe's file version has no pre-release suffix.
+function Installed-Version { (& $app --version 2>$null | Select-Object -Last 1) }
 function Uninstall-Entries {
   foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') {
     Get-ChildItem $root -ErrorAction SilentlyContinue | ForEach-Object { Get-ItemProperty $_.PSPath } |
@@ -34,12 +35,13 @@ function Processes {
 }
 # The app's logs: the service and its --server run as SYSTEM.
 $logRoots = @(
+  "$env:ProgramData\NeoDesk Desktop\log",
   "$env:WINDIR\System32\config\systemprofile\AppData\Roaming\NeoDesk Desktop\log",
   "$env:WINDIR\ServiceProfiles\LocalService\AppData\Roaming\NeoDesk Desktop\log",
   "$env:APPDATA\NeoDesk Desktop\log"
 )
 function Save-Logs($stage) {
-  $to = Join-Path $env:OUT "logs-$stage"
+  $to = Join-Path $env:OUT ("logs-$stage" -replace '[^A-Za-z0-9-]', '')
   New-Item -ItemType Directory -Force -Path $to | Out-Null
   foreach ($root in $logRoots) {
     if (Test-Path $root) {
