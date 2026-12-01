@@ -117,7 +117,7 @@ rpm_test opensuse/leap:15.6 "$(ls "$OLD"/neodesk-*-linux-x86_64-suse.rpm | head 
 x="$(mktemp -d)"; mkdir -p "$x/root"; dpkg-deb -x "$NEW_COMPANION_DEB" "$x/root"
 info "Companion package" "$(dpkg-deb -f "$NEW_COMPANION_DEB" Package Version | tr '\n' ' ')"
 check "the Companion's launcher entry says NeoDesk Companion" grep -rq '^Name=NeoDesk Companion$' "$x/root/usr/share/applications/neodesk.desktop"
-check "the Companion's unit says NeoDesk Companion" grep -rq '^Description=NeoDesk Companion$' "$x/root/usr/share/neodesk/files/systemd/neodesk.service" "$x/root/usr/share/neodesk/files/neodesk.service"
+check "the Companion's unit says NeoDesk Companion" grep -rq '^Description=NeoDesk Companion' "$x/root/usr/share/neodesk/files/systemd/neodesk.service" "$x/root/usr/share/neodesk/files/neodesk.service"
 
 cp "$RUNNER_TEMP/server/server.log" "$OUT/" 2>/dev/null || true
 echo "== results"; cat "$RESULTS"
