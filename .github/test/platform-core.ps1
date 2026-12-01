@@ -27,8 +27,7 @@ $usage = Run $exe @()
 Info 'unpacked: exit code of a bare start' ('0x{0:X8}' -f $LASTEXITCODE)
 # The DLLs the program imports (deps.txt, from dumpbin on the runner) that
 # this system doesn't have
-$deps = Get-Content 'C:
-dh\deps.txt' -ErrorAction SilentlyContinue | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' }
+$deps = Get-Content 'C:\ndh\deps.txt' -ErrorAction SilentlyContinue | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' }
 $missing = $deps | Where-Object { -not (Test-Path (Join-Path $env:WINDIR "System32\$_")) -and -not (Test-Path (Join-Path $dir.FullName $_)) }
 Info 'unpacked: imported DLLs' ($deps -join ' ')
 Check 'unpacked: every imported DLL is on this system' { -not $missing } ($missing -join ' ')
