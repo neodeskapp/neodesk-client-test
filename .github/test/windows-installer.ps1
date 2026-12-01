@@ -71,7 +71,11 @@ function Leftovers($kind) {
   if (Test-Path $startMenu) { $left += 'Start menu folder' }
   if (Get-ChildItem "$env:PUBLIC\Desktop" -Filter 'NeoDesk*' -ErrorAction SilentlyContinue) { $left += 'desktop shortcut' }
   if (@(Uninstall-Entries).Count -gt 0) { $left += "Apps entry: $((Uninstall-Entries) -join ';')" }
-  if (Test-Path 'Registry::HKEY_CLASSES_ROOT\neodesk') { $left += 'HKCR\neodesk' }
+  if (Test-Path 'HKLM:\SOFTWARE\Classes\neodesk') { $left += 'HKLM\SOFTWARE\Classes\neodesk' }
+  # The window registers neodesk:// for the person as well; it overrides the
+  # machine's entry of any later install.
+  $userLink = (Get-ItemProperty 'HKCU:\Software\Classes\neodesk\shell\open\command' -ErrorAction SilentlyContinue).'(default)'
+  if ($userLink) { $left += "HKCU\Software\Classes\neodesk ($userLink)" }
   if (Test-Path 'Registry::HKEY_CLASSES_ROOT\.neodesk desktop') { $left += 'HKCR\.neodesk desktop' }
   $rules = @(Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*NeoDesk*' })
   if ($rules.Count) { $left += "firewall: $(($rules | ForEach-Object { $_.DisplayName }) -join ',')" }
