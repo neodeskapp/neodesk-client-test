@@ -91,7 +91,8 @@ check "--option without a name ends with 1" test "$(exit_code as_root --option)"
 check "--option without administrator rights ends with 1" test "$(exit_code neodesk --option enable-keyboard N)" = 1
 check "--set-id with an ID it can't take ends with 1" test "$(exit_code as_root --set-id 12)" = 1
 check "--config with a string it can't read ends with 1" test "$(exit_code as_root --config not-a-config)" = 1
-check "--set-unlock-pin with a good PIN ends with 0" test "$(exit_code as_root --set-unlock-pin 482913)" = 0
+# join_once stopped the server process, so nothing takes the PIN here
+check "--set-unlock-pin with no server process to take it ends with 1" test "$(exit_code as_root --set-unlock-pin 482913)" = 1
 check "--option setting a value ends with 0" test "$(exit_code as_root --option rename-test-marker kept)" = 0
 sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq neodesk > "$OUT/apt-purge.log" 2>&1
 check "purge removes the old and new config folders" sudo sh -c '! test -e /root/.config/neodeskclient && ! test -e /root/.config/neodeskdesktop'
