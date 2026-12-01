@@ -48,8 +48,7 @@ serves), E2E_REPO (owner/name of the test repository), COMPANION_KEY and
 DESKTOP_KEY (the public halves of the test repository's release keys), OUT.
 The update parts: COMPANION_TAG and COMPANION_NEXT_TAG, NEXT_RELEASES (the
 next release, laid out as RELEASES), and for win-update-embedded
-E2E_CLIENT_REPO, E2E_GITHUB_TOKEN (allowed to dispatch its workflows) and
-NEODESK_E2E_SEED (a throwaway custom.txt signing seed, base64).
+E2E_CLIENT_REPO and E2E_GITHUB_TOKEN (allowed to dispatch its workflows).
 """
 
 import hashlib
@@ -1585,6 +1584,13 @@ NEXT_RELEASES = Path(os.environ.get("NEXT_RELEASES", "") or WORK / "no-next-rele
 # workflow.
 CLIENT_REPO = os.environ.get("E2E_CLIENT_REPO", "")
 UPDATE_PARTS = ("win-update", "win-update-embedded")
+# The console's client API port, which the apps talk to (the Silent
+# install's API property). The API port (API) answers this machine with
+# the whole API, which has no update files.
+CLIENT_API = "http://127.0.0.1:21121"
+# win-update-embedded: the console's custom.txt signing seed, made for this
+# job only.
+SEED = ""
 SERVER_OPTIONS = ("custom-rendezvous-server", "relay-server", "api-server", "key")
 # How long an installed Companion may take from the restart of its service
 # to running the new version: its update window opens 30 s after the
@@ -1685,18 +1691,18 @@ def uninstall_entries():
               "Where-Object { $_.DisplayName -like 'NeoDesk*' } | ForEach-Object { \"$($_.PSChildName)=$($_.DisplayName) $($_.DisplayVersion)\" } }").splitlines()
 
 
-def app_log_lines(pattern=r"Companion update|checking for updates|update_me|--update|manifest", limit=40):
+def app_log_lines(pattern=r"update|manifest", limit=40):
     """The Companion's own log lines about its update, from every folder the
     apps log to."""
-    roots = [Path(r"C:\Windows\System32\config\systemprofile\AppData\Roaming"), Path(r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming"),
+    roots = [Path(os.environ.get("ProgramData", r"C:\ProgramData")), Path(r"C:\Windows\System32\config\systemprofile\AppData\Roaming"),
              Path(os.environ.get("APPDATA", ""))]
     lines = []
     for root in roots:
         try:
-            for file in sorted(root.glob("NeoDesk*/log/**/*")):
+            for file in sorted([*root.glob("NeoDesk*/log/**/*"), *root.glob("NeoDesk*/*/*.log")]):
                 if file.is_file():
                     for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
-                        if re.search(pattern, line, re.I):
+                        if re.search(pattern, line, re.I) and "sysinfo updated" not in line:
                             lines.append(f"{file.parent.name}: {line.strip()[:300]}")
         except OSError:
             continue
@@ -1780,7 +1786,7 @@ def win_update_generic(c):
         check(f"{prefix}: the exe installs NeoDesk Companion with its service",
               bool(wait_for(lambda: service("NeoDesk Companion") == "Running", 120, 3)) and (app / "neodesk.exe").exists(), f"service {service('NeoDesk Companion')}")
         time.sleep(8)
-        for option, value in (("custom-rendezvous-server", "127.0.0.1"), ("relay-server", "127.0.0.1"), ("api-server", API), ("key", server_key())):
+        for option, value in (("custom-rendezvous-server", "127.0.0.1"), ("relay-server", "127.0.0.1"), ("api-server", CLIENT_API), ("key", server_key())):
             cli(app, "--option", option, value)
         device_id = cli(app, "--get-id")
         info(f"{prefix}: this computer's ID", device_id)
@@ -1807,10 +1813,13 @@ def win_update_generic(c):
     new_programs = zip_programs((release_dir(COMPANION_NEXT_TAG) / new_zip["name"]).read_bytes()) if new_zip else {}
     check(f"{prefix}: the two builds' neodesk.exe differ (the version is compiled in)",
           new_programs.get("neodesk.exe") and new_programs.get("neodesk.exe") != old_programs.get("neodesk.exe"))
+    base = settings.get("api-server") or CLIENT_API
     for name in ("manifest.json", "manifest.sig"):
-        status, _, body = fetch(f"{API}/api/companion-update/generic/{COMPANION_NEXT_TAG}/{name}")
+        status, _, body = fetch(f"{base}/api/companion-update/generic/{COMPANION_NEXT_TAG}/{name}")
         want = (release_dir(COMPANION_NEXT_TAG) / name).read_bytes()
-        check(f"{prefix}: the API port serves the release's signed {name}", status == 200 and body == want, f"HTTP {status} {len(body)} bytes")
+        check(f"{prefix}: the Companion's API server ({base}) serves the release's signed {name}", status == 200 and body == want, f"HTTP {status} {len(body)} bytes")
+    status, _, _ = fetch(f"{API}/api/companion-update/generic/{COMPANION_NEXT_TAG}/manifest.json")
+    info(f"{prefix}: the API port {API} to this machine for the update's manifest.json", f"HTTP {status}")
     restart_and_update(c, prefix, "generic", app, device_id, settings, old_version, new_version, new_programs, old_programs)
     entries = uninstall_entries()
     info(f"{prefix}: uninstall entries after", entries)
@@ -1873,8 +1882,8 @@ def build_runs():
 def embedded_release(bundle_id, public_key):
     """The update the API port offers the profile: its manifest, checked
     with the console's key, or {}."""
-    status, _, body = fetch(f"{API}/api/companion-update/embedded/{bundle_id}/manifest.json")
-    sig_status, _, signature = fetch(f"{API}/api/companion-update/embedded/{bundle_id}/manifest.sig")
+    status, _, body = fetch(f"{CLIENT_API}/api/companion-update/embedded/{bundle_id}/manifest.json")
+    sig_status, _, signature = fetch(f"{CLIENT_API}/api/companion-update/embedded/{bundle_id}/manifest.sig")
     if status != 200 or sig_status != 200:
         return {}
     import base64
@@ -1927,8 +1936,8 @@ def wait_embedded_build(c, prefix, bundle_id, version, public_key, since):
           and any(a.get("platform") == "windows" and a.get("format") == "portable" for a in result.get("assets", [])),
           json.dumps(result)[:600])
     asset = next((a for a in result.get("assets", []) if a.get("platform") == "windows" and a.get("format") == "portable"), {})
-    status, _, data = fetch(f"{API}/api/companion-update/embedded/{bundle_id}/{asset.get('name', 'none')}")
-    check(f"{prefix}: the API port serves the build's zip as the manifest names it",
+    status, _, data = fetch(f"{CLIENT_API}/api/companion-update/embedded/{bundle_id}/{asset.get('name', 'none')}")
+    check(f"{prefix}: the client API port serves the build's zip as the manifest names it",
           status == 200 and sha256(data) == asset.get("sha256") and len(data) == asset.get("size"), f"HTTP {status} {len(data)} bytes {asset.get('name')}")
     return data if status == 200 else None
 
@@ -1943,7 +1952,7 @@ def win_update_embedded(c):
 
     prefix = "u embedded"
     t_start = time.monotonic()
-    seed = base64.b64decode(os.environ["NEODESK_E2E_SEED"])
+    seed = base64.b64decode(SEED)
     public_key = base64.b64encode(Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()).decode()
     old_version, new_version = tag_version(COMPANION_TAG), tag_version(COMPANION_NEXT_TAG)
     old_commit, new_commit = tag_commit(COMPANION_TAG), tag_commit(COMPANION_NEXT_TAG)
@@ -1967,7 +1976,7 @@ def win_update_embedded(c):
     since = server_log_size()
     status, answer = c.json("POST", "/api/generator/bundles", {
         "name": "E2E embedded",
-        "branding": {"server_host": "127.0.0.1", "relay_host": "127.0.0.1", "api_server": API, "use_https": False, "api_port": "21114"},
+        "branding": {"server_host": "127.0.0.1", "relay_host": "127.0.0.1", "api_server": CLIENT_API, "use_https": False, "api_port": "21121"},
     })
     bundle = (answer.get("data") or {}).get("bundle") or {}
     bundle_id = bundle.get("bundle_id", "")
@@ -2023,7 +2032,11 @@ def win_update_embedded(c):
 
 def update_main(new_binary):
     """The update parts: their own server, no invite or quick support."""
+    global SEED
+    import base64
+
     embedded = PART == "win-update-embedded"
+    SEED = base64.b64encode(os.urandom(32)).decode()
     server = None
     try:
         if embedded:
@@ -2038,7 +2051,7 @@ def update_main(new_binary):
                 "NEODESK_GITHUB_TOKEN": os.environ["E2E_GITHUB_TOKEN"],
                 "NEODESK_CLIENT_GITHUB_ACTIONS": "on",
                 "NEODESK_CLIENT_PROVIDER_TARGETS_JSON": json.dumps([{"platform": "windows", "arch": "x64", "format": "portable"}]),
-                "NEODESK_CUSTOM_CLIENT_SIGNING_SEED": os.environ["NEODESK_E2E_SEED"],
+                "NEODESK_CUSTOM_CLIENT_SIGNING_SEED": SEED,
                 "NEODESK_CLIENT_BUILD_TIMEOUT_MS": str(BUILD_WITHIN * 1000),
             })
         info("releases", f"{COMPANION_TAG}, then {COMPANION_NEXT_TAG}, of {REPO}")
