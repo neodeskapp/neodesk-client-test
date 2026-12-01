@@ -33,14 +33,17 @@ bundle_version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString
 # Dev build and release candidate have the same bundle version: tell them
 # apart by the binary.
 bundle_build() { shasum -a 256 "$BIN" 2>/dev/null | cut -c1-16; }
-app_version() { sudo "$BIN" --version 2>/dev/null | tail -n1; }
+app_version() { sudo -H "$BIN" --version 2>/dev/null | tail -n1; }
 restart_service() {
   sudo launchctl kickstart -k system/sk.neode.neodesk_service >/dev/null 2>&1 || true
   sleep 5
   info "service after the restart" "$(sudo launchctl print system/sk.neode.neodesk_service 2>&1 | grep -E 'state =|pid =' | tr -s ' \n' ' ')"
 }
-opt() { sudo "$BIN" --option "$1" 2>/dev/null | tail -n1; }
-set_opt() { sudo "$BIN" --option "$1" "$2" >/dev/null 2>&1; }
+# sudo -H: with the person's HOME, a root CLI writes the person's config
+# file as root and the agent can no longer read it (see the report of
+# the sweep of 1 Dec 2026).
+opt() { sudo -H "$BIN" --option "$1" 2>/dev/null | tail -n1; }
+set_opt() { sudo -H "$BIN" --option "$1" "$2" >/dev/null 2>&1; }
 save_logs() { # stage
   mkdir -p "$OUT/logs-$1"
   sudo cp -R /var/root/Library/Logs/"NeoDesk Desktop" "$OUT/logs-$1/root" 2>/dev/null || true
