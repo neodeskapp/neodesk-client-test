@@ -97,10 +97,27 @@ shot after-service
 
 # 3. Home with a server set (none answers): the permission cards the
 #    runner's Mac shows, as root sets options for the person's server
-sudo "$BIN" --option custom-rendezvous-server 127.0.0.1:9 > "$OUT/option.log" 2>&1
-info "option set" "$(tr '\n' ' ' < "$OUT/option.log" | head -c 200)"
 pkill -f "$APP_NAME.app/Contents/MacOS/$APP_NAME\$" || true
+launchctl bootout "gui/$UID_N/sk.neode.neodesk_server" >/dev/null 2>&1 || true
 sleep 3
+config2="$user_dir/${APP_NAME}2.toml"
+python3 - "$config2" <<'PY'
+import re, sys
+path = sys.argv[1]
+try:
+    text = open(path, encoding="utf-8").read()
+except FileNotFoundError:
+    text = ""
+line = "custom-rendezvous-server = '127.0.0.1:9'\n"
+if re.search(r"^\[options\]\s*$", text, re.M):
+    text = re.sub(r"^\[options\]\s*$\n?", "[options]\n" + line, text, count=1, flags=re.M)
+else:
+    text = text.rstrip("\n") + "\n\n[options]\n" + line
+open(path, "w", encoding="utf-8").write(text)
+PY
+info "server option in the settings" "$(grep -c custom-rendezvous-server "$config2")"
+launchctl load -w "$AGENT" >/dev/null 2>&1 || true
+sleep 10
 open -a "$APP"
 sleep 25
 shot home
