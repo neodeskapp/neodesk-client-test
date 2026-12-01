@@ -44,6 +44,9 @@ permissions:
 jobs:
   prepare:
     name: Name the release
+    # The test copy in neodeskapp/neodesk-client-test: its companion-v tags
+    # are update test sources and publish nothing.
+    if: github.event_name != 'push' || github.repository != 'neodeskapp/neodesk-client-test'
     runs-on: ubuntu-22.04
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
