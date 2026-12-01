@@ -21,6 +21,14 @@ main (test repo only). One part per job:
                    MSI through the console's Silent install (E2E_MODE=msi)
                    or with its exe (exe), updated by the server to
                    COMPANION_NEXT_TAG after the console imported it
+    mac-update-embedded
+                   win-update-embedded on macOS: the console's build of the
+                   profile for this Mac, from its tar.gz to /Applications,
+                   updated by the root service
+    mac-update     a generic Companion of COMPANION_TAG copied from its dmg to
+                   /Applications, its background service installed with
+                   --install-service as root, updated by the root service
+                   to COMPANION_NEXT_TAG after the console imported it
     win-update-embedded
                    an embedded Companion the console built at
                    COMPANION_TAG through GitHub Actions in E2E_CLIENT_REPO,
@@ -362,21 +370,21 @@ fake_proc = None
 
 
 def fake_github_on(upstream=False):
-    """The stand-in for GitHub on this machine. With upstream (Windows
-    only) only api.github.com leads here, and what the stand-in has no
-    releases for goes on to the real API (the console's client builder);
-    github.com stays the real one, for the builder's git clone."""
+    """The stand-in for GitHub on this machine. With upstream only
+    api.github.com leads here, and what the stand-in has no releases for
+    goes on to the real API (the console's client builder); github.com
+    stays the real one, for the builder's git clone and the tag lookup."""
     global fake_proc
     code, out = run([sys.executable, str(HERE / "fake_github.py"), "make-cert", str(FAKE)], 120)
     if code != 0:
         raise RuntimeError(f"make-cert: {out[-400:]}")
     extra = {}
-    if WINDOWS:
-        address = []
-        if upstream:
-            import socket
+    address = []
+    if upstream:
+        import socket
 
-            address = [socket.gethostbyname("api.github.com")]
+        address = [socket.gethostbyname("api.github.com")]
+    if WINDOWS:
         code, out = run(["certutil", "-addstore", "-f", "Root", str(FAKE / "ca.pem")], 60)
         info("certutil -addstore", f"exit {code}")
         with HOSTS.open("a", encoding="ascii") as f:
@@ -394,11 +402,11 @@ def fake_github_on(upstream=False):
             bundle = FAKE / "bundle.pem"
             bundle.write_bytes(Path("/etc/ssl/certs/ca-certificates.crt").read_bytes() + b"\n" + (FAKE / "ca.pem").read_bytes())
             extra["SSL_CERT_FILE"] = str(bundle)
-        run(["sudo", "sh", "-c", f"echo '{HOSTS_LINE}' >> /etc/hosts"], 30)
+        run(["sudo", "sh", "-c", f"echo '{HOSTS_API_LINE if upstream else HOSTS_LINE}' >> /etc/hosts"], 30)
         if MAC:
             run(["sudo", "dscacheutil", "-flushcache"], 30)
         fake_proc = subprocess.Popen(
-            ["sudo", "python3", str(HERE / "fake_github.py"), "serve", str(RELEASES), str(FAKE), "443"],
+            ["sudo", "python3", str(HERE / "fake_github.py"), "serve", str(RELEASES), str(FAKE), "443", *address],
             stdout=(OUT / "fake-github.log").open("ab"), stderr=subprocess.STDOUT,
         )
     wait_for(lambda: (FAKE / "ready").exists(), 30, 1)
@@ -1583,7 +1591,7 @@ NEXT_RELEASES = Path(os.environ.get("NEXT_RELEASES", "") or WORK / "no-next-rele
 # COMPANION_TAG and COMPANION_NEXT_TAG) and the job's token for its build
 # workflow.
 CLIENT_REPO = os.environ.get("E2E_CLIENT_REPO", "")
-UPDATE_PARTS = ("win-update", "win-update-embedded")
+UPDATE_PARTS = ("win-update", "win-update-embedded", "mac-update", "mac-update-embedded")
 # The console's client API port, which the apps talk to (the Silent
 # install's API property). The API port (API) answers this machine with
 # the whole API, which has no update files.
@@ -1835,6 +1843,155 @@ def win_update_generic(c):
     info(f"{prefix}: the part", f"{(time.monotonic() - t_start) / 60:.1f} min")
 
 
+# --- macOS ---
+
+MAC_DAEMON = "system/sk.neode.neodesk_service"
+# The target of the macOS embedded build: this runner's.
+MAC_TARGET = {"platform": "macos", "arch": "arm64" if os.uname().machine == "arm64" else "x64", "format": "portable"} if MAC else {}
+
+
+def mac_bundle_programs(dmg):
+    """The programs of the dmg's NeoDesk Companion.app (Contents/MacOS and
+    the libraries in Contents/Frameworks), by their path in the bundle:
+    {path: sha256}."""
+    mnt = WORK / f"dmg-{random.randrange(1 << 30)}"
+    mnt.mkdir()
+    code, out = run(["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mnt), str(dmg)], 300)
+    if code != 0:
+        info("hdiutil attach failed", out[-300:])
+        return {}
+    try:
+        app = mnt / "NeoDesk Companion.app"
+        files = [p for p in (app / "Contents" / "MacOS").iterdir() if p.is_file() and not p.is_symlink()]
+        files += [p for p in (app / "Contents" / "Frameworks").glob("*.dylib") if p.is_file() and not p.is_symlink()]
+        return {str(p.relative_to(app)): sha256(p.read_bytes()) for p in files}
+    finally:
+        run(["hdiutil", "detach", str(mnt), "-force"], 120)
+
+
+def mac_install_dmg(dmg):
+    """Copies the dmg's NeoDesk Companion.app to /Applications, as a person
+    does from Finder."""
+    mnt = WORK / f"dmg-{random.randrange(1 << 30)}"
+    mnt.mkdir()
+    run(["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mnt), str(dmg)], 300)
+    try:
+        code, _ = run(["sudo", "ditto", str(mnt / "NeoDesk Companion.app"), str(MAC_APP)], 300)
+    finally:
+        run(["hdiutil", "detach", str(mnt), "-force"], 120)
+    run(["sudo", "xattr", "-cr", str(MAC_APP)], 60)
+    return code == 0
+
+
+def mac_daemon_state():
+    """The root service's launchd state and program."""
+    _, out = run(["sudo", "launchctl", "print", MAC_DAEMON], 30)
+    state = re.search(r"^\s*state = (\S+)", out, re.M)
+    program = re.search(r"^\s*program = (.+)$", out, re.M)
+    return (state.group(1) if state else "", program.group(1).strip() if program else "")
+
+
+def mac_processes():
+    _, out = run(["pgrep", "-fl", "NeoDesk"], 30)
+    return out.splitlines()[:12]
+
+
+def mac_root_log_lines(pattern=r"root-update|Companion update", limit=40):
+    """The root service's log lines about its update."""
+    _, out = run(["sudo", "sh", "-c", "cat /var/root/Library/Logs/NeoDesk*/*service* /var/root/Library/Logs/NeoDesk*/*/*.log 2>/dev/null"], 60)
+    return [line.strip()[:300] for line in out.splitlines() if re.search(pattern, line, re.I)][-limit:]
+
+
+def mac_wait_id(seconds=120):
+    return wait_for(lambda: re.fullmatch(r"\d{6,}", mac_app("--get-id")) and mac_app("--get-id"), seconds, 3) or ""
+
+
+def mac_update_generic(c):
+    """A generic Companion of COMPANION_TAG copied from its dmg to
+    /Applications, its background service installed with --install-service
+    as root (what an MDM runs; the window asks for the password instead),
+    updated by the root service to COMPANION_NEXT_TAG from the server after
+    the import."""
+    import platform
+
+    prefix = "u mac"
+    t_start = time.monotonic()
+    if not import_release(c, COMPANION_TAG, prefix):
+        return
+    arch = "arm64" if platform.machine() == "arm64" else "x64"
+    old_manifest = companion_manifest()
+    old_dmg = manifest_asset(old_manifest, "macos", arch, "dmg")
+    check(f"{prefix}: {COMPANION_TAG} has a macOS {arch} dmg", bool(old_dmg), [a.get("name") for a in old_manifest.get("assets", [])])
+    if not old_dmg:
+        return
+    old_programs = mac_bundle_programs(release_dir(COMPANION_TAG) / old_dmg["name"])
+    installed = mac_install_dmg(release_dir(COMPANION_TAG) / old_dmg["name"])
+    check(f"{prefix}: NeoDesk Companion.app goes into /Applications", installed and MAC_BIN.exists())
+    if not MAC_BIN.exists():
+        return
+    check(f"{prefix}: the installed programs are the {tag_version(COMPANION_TAG)} build's", old_programs and not differing(MAC_APP, old_programs),
+          f"{len(old_programs)} programs, not the build's: {differing(MAC_APP, old_programs)[:6]}")
+    code, out = run(["sudo", str(MAC_BIN), "--install-service"], 300)
+    info(f"{prefix}: --install-service as root", f"exit {code} {out.strip()[-300:]}")
+    state = wait_for(lambda: (s := mac_daemon_state())[0] == "running" and s, 90, 3)
+    check(f"{prefix}: --install-service as root installs the background service of NeoDesk Companion.app without asking",
+          code == 0 and bool(state) and str(MAC_APP) in (state or ("", ""))[1], f"exit {code} daemon {mac_daemon_state()}")
+    device_id = mac_wait_id()
+    info(f"{prefix}: this computer's ID", device_id)
+    check(f"{prefix}: the Companion's agent runs for the signed-in user and answers on its IPC", bool(device_id), f"{mac_app('--get-id')} {mac_processes()}")
+    if not device_id:
+        return
+    set_server_by_cli(lambda option, value: mac_app("--option", option, value))
+    settings = {option: mac_app("--option", option) for option in SERVER_OPTIONS}
+    info(f"{prefix}: server settings before the update", settings)
+    approve_if_waiting(c, prefix, device_id)
+    check(f"{prefix}: the server sees the Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    old_version, new_version = tag_version(COMPANION_TAG), tag_version(COMPANION_NEXT_TAG)
+    seen = wait_for(lambda: version_counts(auto_import(c), "generic").get(old_version), 240, 5)
+    check(f"{prefix}: the Companion's heartbeats name generic {old_version}", seen, f"versions {auto_import(c).get('versions')}")
+    info(f"{prefix}: install and first heartbeat", f"{time.monotonic() - t_start:.0f} s since the part's import")
+
+    publish_next_release()
+    if not import_release(c, COMPANION_NEXT_TAG, prefix):
+        return
+    new_manifest = json.loads((release_dir(COMPANION_NEXT_TAG) / "manifest.json").read_text(encoding="utf-8"))
+    new_dmg = manifest_asset(new_manifest, "macos", arch, "dmg")
+    new_programs = mac_bundle_programs(release_dir(COMPANION_NEXT_TAG) / new_dmg["name"]) if new_dmg else {}
+    changed = [rel for rel, digest in new_programs.items() if old_programs.get(rel) != digest]
+    check(f"{prefix}: the two builds' programs differ (the version is compiled in)", bool(changed), changed[:6])
+    base = settings.get("api-server") or API
+    for name in ("manifest.json", "manifest.sig"):
+        status, _, body = fetch(f"{base}/api/companion-update/generic/latest/{name}")
+        want = (release_dir(COMPANION_NEXT_TAG) / name).read_bytes()
+        check(f"{prefix}: {base} serves the newest release's signed {name} under latest", status == 200 and body == want, f"HTTP {status} {len(body)} bytes")
+    t0 = time.monotonic()
+    code, out = run(["sudo", "launchctl", "kickstart", "-k", MAC_DAEMON], 60)
+    info(f"{prefix}: the root service restarted", f"exit {code} {out.strip()[-200:]}")
+
+    def updated():
+        counts = version_counts(auto_import(c), "generic")
+        return counts.get(new_version) and not counts.get(old_version) and not differing(MAC_APP, new_programs)
+
+    done = wait_for(updated, UPDATE_WITHIN, 10)
+    took = time.monotonic() - t0
+    info(f"{prefix}: from the restart to the new version", f"{took:.0f} s" if done else f"more than {UPDATE_WITHIN} s")
+    counts = version_counts(auto_import(c), "generic")
+    check(f"{prefix}: the heartbeats name generic {new_version} and none {old_version}", counts.get(new_version) and not counts.get(old_version),
+          f"versions {auto_import(c).get('versions')}")
+    left = differing(MAC_APP, new_programs)
+    check(f"{prefix}: the installed programs are the {new_version} build's", new_programs and not left, f"{len(new_programs)} programs, not the new build's: {left[:6]}")
+    state = wait_for(lambda: (s := mac_daemon_state())[0] == "running" and s, 120, 3)
+    check(f"{prefix}: the background service runs after the update", bool(state), mac_daemon_state())
+    after = mac_wait_id() or mac_app("--get-id")
+    check(f"{prefix}: the Companion keeps its ID", after == device_id, f"before {device_id} after {after}")
+    now = {option: mac_app("--option", option) for option in SERVER_OPTIONS}
+    check(f"{prefix}: the Companion keeps its server settings", now == settings and now.get("key") == server_key(), f"before {settings} after {now}")
+    check(f"{prefix}: the server sees the updated Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    info(f"{prefix}: processes after the update", mac_processes())
+    info(f"{prefix}: the root service's log about the update", mac_root_log_lines())
+    info(f"{prefix}: the part", f"{(time.monotonic() - t_start) / 60:.1f} min")
+
+
 # --- embedded ---
 
 def builder(c):
@@ -1906,9 +2063,10 @@ def embedded_release(bundle_id, public_key):
     return manifest
 
 
-def wait_embedded_build(c, prefix, bundle_id, version, public_key, since):
+def wait_embedded_build(c, prefix, bundle_id, version, public_key, since, platform="windows"):
     """Waits until the profile hands out a build with the manifest of
-    version; stops early when the server logs a failed build."""
+    version and a package for platform; stops early when the server logs a
+    failed build."""
     t0 = time.monotonic()
     last = {"note": 0.0}
 
@@ -1939,27 +2097,25 @@ def wait_embedded_build(c, prefix, bundle_id, version, public_key, since):
           f"bundle commit {bundle.get('client_commit')} builds {[(b.get('status'), b.get('error_message')) for b in bundle.get('builds', [])]}")
     if not ok:
         return None
-    check(f"{prefix}: the manifest is of the profile, kind embedded, with a Windows x64 zip",
+    check(f"{prefix}: the manifest is of the profile, kind embedded, with a {platform} package",
           result.get("bundle") == bundle_id and result.get("kind") == "embedded" and result.get("sku") == "neodesk-companion-embedded"
-          and any(a.get("platform") == "windows" and a.get("format") == "portable" for a in result.get("assets", [])),
+          and any(a.get("platform") == platform and a.get("format") == "portable" for a in result.get("assets", [])),
           json.dumps(result)[:600])
-    asset = next((a for a in result.get("assets", []) if a.get("platform") == "windows" and a.get("format") == "portable"), {})
+    asset = next((a for a in result.get("assets", []) if a.get("platform") == platform and a.get("format") == "portable"), {})
     status, _, data = fetch(f"{CLIENT_API}/api/companion-update/embedded/{bundle_id}/{asset.get('name', 'none')}")
-    check(f"{prefix}: the client API port serves the build's zip as the manifest names it",
+    check(f"{prefix}: the client API port serves the build's package as the manifest names it",
           status == 200 and sha256(data) == asset.get("sha256") and len(data) == asset.get("size"), f"HTTP {status} {len(data)} bytes {asset.get('name')}")
     return data if status == 200 else None
 
 
-def win_update_embedded(c):
-    """An embedded Companion built by the console at COMPANION_TAG through
-    GitHub Actions, installed from its zip, updated to the console's build
-    at COMPANION_NEXT_TAG after the import."""
+def embedded_first_build(c, prefix, platform):
+    """What both embedded parts start with: the console's builder synced to
+    COMPANION_TAG, a profile, and its build for platform through GitHub
+    Actions. Returns the part's facts and the build's package, or None."""
     import base64
 
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-    prefix = "u embedded"
-    t_start = time.monotonic()
     seed = base64.b64decode(SEED)
     public_key = base64.b64encode(Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()).decode()
     old_version, new_version = tag_version(COMPANION_TAG), tag_version(COMPANION_NEXT_TAG)
@@ -1967,20 +2123,20 @@ def win_update_embedded(c):
     info(f"{prefix}: the tags in {CLIENT_REPO}", f"{COMPANION_TAG} {old_commit} {COMPANION_NEXT_TAG} {new_commit}")
     if not (old_commit and new_commit and old_commit != new_commit):
         check(f"{prefix}: {CLIENT_REPO} has both tags on two commits", False)
-        return
+        return None
     status, answer = c.json("POST", "/api/generator/module/accept-terms", {})
     check(f"{prefix}: the console takes the client's licence terms", status == 200, f"HTTP {status} {answer.get('error')}")
     state = wait_for(lambda: (s := builder(c)).get("status") == "ready" and s.get("installedCommit") and s, 20 * 60, 20)
     last = builder(c)
     info(f"{prefix}: the client builder after the start", {k: last.get(k) for k in ("repo", "ref", "installedCommit", "status", "phase", "error", "signingPublicKey", "buildReady")})
     check(f"{prefix}: the builder signs with the seed the job set", last.get("signingPublicKey") == public_key, f"{last.get('signingPublicKey')} vs {public_key}")
-    check(f"{prefix}: the builder syncs the source and builds through GitHub Actions for Windows x64",
+    check(f"{prefix}: the builder syncs the source and builds through GitHub Actions for {platform}",
           bool(state) and (last.get("buildCapabilities") or {}).get("provider") == "github-actions" and last.get("buildReady"),
           (last.get("buildCapabilities") or {}).get("targets"))
     if not state:
-        return
+        return None
     if not import_release(c, COMPANION_TAG, prefix) or not wait_builder(c, prefix, old_commit):
-        return
+        return None
     since = server_log_size()
     status, answer = c.json("POST", "/api/generator/bundles", {
         "name": "E2E embedded",
@@ -1991,12 +2147,39 @@ def win_update_embedded(c):
     check(f"{prefix}: the console makes an embedded profile at {COMPANION_TAG}'s commit", status == 200 and bundle_id and bundle.get("client_commit") == old_commit,
           f"HTTP {status} {answer.get('error') or answer.get('code')} {short(bundle, ('bundle_id', 'slug', 'client_commit', 'branding_hash'))}")
     if not bundle_id:
-        return
+        return None
     t_build = time.monotonic()
-    old_zip = wait_embedded_build(c, prefix, bundle_id, old_version, public_key, since)
+    package = wait_embedded_build(c, prefix, bundle_id, old_version, public_key, since, platform)
     info(f"{prefix}: first build", f"{(time.monotonic() - t_build) / 60:.0f} min")
-    if not old_zip:
+    if not package:
+        return None
+    return {"bundle_id": bundle_id, "public_key": public_key, "old_version": old_version, "new_version": new_version,
+            "new_commit": new_commit, "package": package}
+
+
+def embedded_next_build(c, prefix, part, platform):
+    """COMPANION_NEXT_TAG published and imported, and the profile's build at
+    it: the new package, or None."""
+    publish_next_release()
+    since = server_log_size()
+    if not import_release(c, COMPANION_NEXT_TAG, prefix) or not wait_builder(c, prefix, part["new_commit"]):
+        return None
+    t_build = time.monotonic()
+    package = wait_embedded_build(c, prefix, part["bundle_id"], part["new_version"], part["public_key"], since, platform)
+    info(f"{prefix}: rebuild", f"{(time.monotonic() - t_build) / 60:.0f} min")
+    return package
+
+
+def win_update_embedded(c):
+    """An embedded Companion built by the console at COMPANION_TAG through
+    GitHub Actions, installed from its zip, updated to the console's build
+    at COMPANION_NEXT_TAG after the import."""
+    prefix = "u embedded"
+    t_start = time.monotonic()
+    part = embedded_first_build(c, prefix, "windows")
+    if not part:
         return
+    old_zip, old_version, new_version = part["package"], part["old_version"], part["new_version"]
     old_programs = zip_programs(old_zip)
     folder = WORK / "embedded"
     zipfile.ZipFile(io.BytesIO(old_zip)).extractall(folder)
@@ -2023,13 +2206,7 @@ def win_update_embedded(c):
     seen = wait_for(lambda: version_counts(auto_import(c), "embedded").get(old_version), 240, 5)
     check(f"{prefix}: the Companion's heartbeats name embedded {old_version}", seen, f"versions {auto_import(c).get('versions')}")
 
-    publish_next_release()
-    since = server_log_size()
-    if not import_release(c, COMPANION_NEXT_TAG, prefix) or not wait_builder(c, prefix, new_commit):
-        return
-    t_build = time.monotonic()
-    new_zip = wait_embedded_build(c, prefix, bundle_id, new_version, public_key, since)
-    info(f"{prefix}: rebuild", f"{(time.monotonic() - t_build) / 60:.0f} min")
+    new_zip = embedded_next_build(c, prefix, part, "windows")
     if not new_zip:
         return
     new_programs = zip_programs(new_zip)
@@ -2038,12 +2215,104 @@ def win_update_embedded(c):
     info(f"{prefix}: the part", f"{(time.monotonic() - t_start) / 60:.1f} min")
 
 
+def mac_tar_app(data, folder):
+    """Unpacks an embedded macOS build's tar.gz into folder and returns its
+    .app, or None."""
+    archive = folder.with_suffix(".tar.gz")
+    archive.write_bytes(data)
+    folder.mkdir(parents=True, exist_ok=True)
+    run(["tar", "-xzf", str(archive), "-C", str(folder)], 300)
+    apps = sorted(folder.glob("*.app")) + sorted(folder.glob("*/*.app"))
+    return apps[0] if len(apps) == 1 else None
+
+
+def app_programs(app):
+    """{path in the bundle: sha256} of an unpacked .app's programs."""
+    app = Path(app)
+    files = [p for p in (app / "Contents" / "MacOS").iterdir() if p.is_file() and not p.is_symlink()]
+    files += [p for p in (app / "Contents" / "Frameworks").glob("*.dylib") if p.is_file() and not p.is_symlink()]
+    return {str(p.relative_to(app)): sha256(p.read_bytes()) for p in files}
+
+
+def mac_update_embedded(c):
+    """An embedded Companion built by the console at COMPANION_TAG for
+    macOS through GitHub Actions, copied from its tar.gz to /Applications,
+    its background service installed with --install-service as root,
+    updated by the root service to the console's build at
+    COMPANION_NEXT_TAG after the import."""
+    global MAC_APP, MAC_BIN
+    prefix = "u mac embedded"
+    t_start = time.monotonic()
+    part = embedded_first_build(c, prefix, "macos")
+    if not part:
+        return
+    old_version, new_version = part["old_version"], part["new_version"]
+    unpacked = mac_tar_app(part["package"], WORK / "mac-embedded-old")
+    check(f"{prefix}: the build's tar.gz has one .app", bool(unpacked), [str(p) for p in (WORK / "mac-embedded-old").rglob("*.app")][:4])
+    if not unpacked:
+        return
+    old_programs = app_programs(unpacked)
+    MAC_APP = Path("/Applications") / unpacked.name
+    MAC_BIN = MAC_APP / "Contents" / "MacOS" / unpacked.name[: -len(".app")]
+    code, out = run(["sudo", "ditto", str(unpacked), str(MAC_APP)], 300)
+    run(["sudo", "xattr", "-cr", str(MAC_APP)], 60)
+    check(f"{prefix}: {unpacked.name} goes into /Applications", code == 0 and MAC_BIN.exists(), out.strip()[-200:])
+    if not MAC_BIN.exists():
+        return
+    code, out = run(["sudo", str(MAC_BIN), "--install-service"], 300)
+    info(f"{prefix}: --install-service as root", f"exit {code} {out.strip()[-300:]}")
+    state = wait_for(lambda: (s := mac_daemon_state())[0] == "running" and s, 90, 3)
+    check(f"{prefix}: --install-service as root installs the background service of {unpacked.name} without asking",
+          code == 0 and bool(state) and str(MAC_APP) in (state or ("", ""))[1], f"exit {code} daemon {mac_daemon_state()}")
+    device_id = mac_wait_id()
+    info(f"{prefix}: this computer's ID", device_id)
+    check(f"{prefix}: the embedded Companion's agent runs and answers on its IPC", bool(device_id), f"{mac_app('--get-id')} {mac_processes()}")
+    if not device_id:
+        return
+    approve_if_waiting(c, prefix, device_id)
+    check(f"{prefix}: the server sees the embedded Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    seen = wait_for(lambda: version_counts(auto_import(c), "embedded").get(old_version), 240, 5)
+    check(f"{prefix}: the Companion's heartbeats name embedded {old_version}", seen, f"versions {auto_import(c).get('versions')}")
+
+    new_package = embedded_next_build(c, prefix, part, "macos")
+    if not new_package:
+        return
+    new_unpacked = mac_tar_app(new_package, WORK / "mac-embedded-new")
+    new_programs = app_programs(new_unpacked) if new_unpacked else {}
+    changed = [rel for rel, digest in new_programs.items() if old_programs.get(rel) != digest]
+    check(f"{prefix}: the two builds' programs differ", bool(changed), changed[:6])
+    t0 = time.monotonic()
+    code, out = run(["sudo", "launchctl", "kickstart", "-k", MAC_DAEMON], 60)
+    info(f"{prefix}: the root service restarted", f"exit {code} {out.strip()[-200:]}")
+
+    def updated():
+        counts = version_counts(auto_import(c), "embedded")
+        return counts.get(new_version) and not counts.get(old_version) and not differing(MAC_APP, new_programs)
+
+    done = wait_for(updated, UPDATE_WITHIN, 10)
+    took = time.monotonic() - t0
+    info(f"{prefix}: from the restart to the new version", f"{took:.0f} s" if done else f"more than {UPDATE_WITHIN} s")
+    counts = version_counts(auto_import(c), "embedded")
+    check(f"{prefix}: the heartbeats name embedded {new_version} and none {old_version}", counts.get(new_version) and not counts.get(old_version),
+          f"versions {auto_import(c).get('versions')}")
+    left = differing(MAC_APP, new_programs)
+    check(f"{prefix}: the installed programs are the {new_version} build's", new_programs and not left, f"{len(new_programs)} programs, not the new build's: {left[:6]}")
+    state = wait_for(lambda: (s := mac_daemon_state())[0] == "running" and s, 120, 3)
+    check(f"{prefix}: the background service runs after the update", bool(state), mac_daemon_state())
+    after = mac_wait_id() or mac_app("--get-id")
+    check(f"{prefix}: the Companion keeps its ID", after == device_id, f"before {device_id} after {after}")
+    check(f"{prefix}: the server sees the updated Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    info(f"{prefix}: processes after the update", mac_processes())
+    info(f"{prefix}: the root service's log about the update", mac_root_log_lines())
+    info(f"{prefix}: the part", f"{(time.monotonic() - t_start) / 60:.1f} min")
+
+
 def update_main(new_binary):
     """The update parts: their own server, no invite or quick support."""
     global SEED
     import base64
 
-    embedded = PART == "win-update-embedded"
+    embedded = PART in ("win-update-embedded", "mac-update-embedded")
     SEED = base64.b64encode(os.urandom(32)).decode()
     server = None
     try:
@@ -2058,7 +2327,7 @@ def update_main(new_binary):
                 "NEODESK_CLIENT_ALLOWED_REPOS": CLIENT_REPO,
                 "NEODESK_GITHUB_TOKEN": os.environ["E2E_GITHUB_TOKEN"],
                 "NEODESK_CLIENT_GITHUB_ACTIONS": "on",
-                "NEODESK_CLIENT_PROVIDER_TARGETS_JSON": json.dumps([{"platform": "windows", "arch": "x64", "format": "portable"}]),
+                "NEODESK_CLIENT_PROVIDER_TARGETS_JSON": json.dumps([MAC_TARGET if MAC else {"platform": "windows", "arch": "x64", "format": "portable"}]),
                 "NEODESK_CUSTOM_CLIENT_SIGNING_SEED": SEED,
                 "NEODESK_CLIENT_BUILD_TIMEOUT_MS": str(BUILD_WITHIN * 1000),
             })
@@ -2066,15 +2335,21 @@ def update_main(new_binary):
         server = Server(new_binary, "new", extra)
         server.start()
         c = sign_in("new")
-        if embedded:
+        if embedded and MAC:
+            with section("u: an embedded Companion on macOS updates"):
+                mac_update_embedded(c)
+        elif embedded:
             with section("u: an embedded Companion updates"):
                 win_update_embedded(c)
+        elif PART == "mac-update":
+            with section("u: a generic Companion on macOS updates"):
+                mac_update_generic(c)
         else:
             with section(f"u: a generic Companion installed with its {MODE} updates"):
                 win_update_generic(c)
     finally:
         keep_app_logs()
-        info("processes at the end", processes())
+        info("processes at the end", mac_processes() if MAC else processes())
         if server:
             server.stop()
         fake_github_off()
@@ -2093,6 +2368,9 @@ def keep_app_logs():
         elif MAC:
             for folder in Path.home().glob("Library/Logs/NeoDesk*"):
                 shutil.copytree(folder, target / folder.name, dirs_exist_ok=True)
+            # The root service's
+            sh(f"mkdir -p '{target}/root'; sudo cp -R /var/root/Library/Logs/NeoDesk* '{target}/root/' 2>/dev/null; "
+               f"sudo cp /var/log/*service.err /var/log/*service.out '{target}/root/' 2>/dev/null; sudo chown -R $(id -u) '{target}'; true")
         else:
             sh(f"mkdir -p '{target}/user' '{target}/root'; cp -r ~/.local/share/logs/. '{target}/user/' 2>/dev/null; "
                f"sudo cp -r /root/.local/share/logs/. '{target}/root/' 2>/dev/null; sudo chown -R $(id -u) '{target}'; true")

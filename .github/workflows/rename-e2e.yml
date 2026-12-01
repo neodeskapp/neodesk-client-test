@@ -524,12 +524,13 @@ jobs:
           name: neodesk-console-server-built
           path: built
 
-  # The update parts (win-update, win-update-embedded) install the
-  # Companion of companion_run and let the server update it to the one of
-  # companion_run_next. win-update-embedded has the console build its
-  # embedded Companion through this repository's companion-build.yml, which
-  # it dispatches with the job's token, at this repository's tags of the
-  # two versions (a copy of the client source).
+  # The update parts (win-update, win-update-embedded, mac-update,
+  # mac-update-embedded) install the Companion of companion_run and let the
+  # server update it to the one of companion_run_next. The embedded parts
+  # have the console build their embedded Companion through this
+  # repository's companion-build.yml, which it dispatches with the job's
+  # token, at this repository's tags of the two versions (a copy of the
+  # client source).
   console:
     needs: [console-server-darwin, console-server-build]
     if: always() && contains(inputs.jobs, 'console')
@@ -539,7 +540,7 @@ jobs:
         include: ${{ fromJSON(inputs.console_matrix) }}
     name: console ${{ matrix.part }} ${{ matrix.mode }} ${{ matrix.n }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.part == 'win-update-embedded' && 330 || 60 }}
+    timeout-minutes: ${{ endsWith(matrix.part, 'update-embedded') && 330 || 60 }}
     permissions:
       contents: read
       actions: write
@@ -626,7 +627,7 @@ jobs:
           E2E_REAL: ${{ inputs.release_repo != '' && '1' || '' }}
           E2E_BUILDS: ${{ inputs.console_builds }}
           E2E_CLIENT_REPO: ${{ github.repository }}
-          E2E_GITHUB_TOKEN: ${{ matrix.part == 'win-update-embedded' && github.token || '' }}
+          E2E_GITHUB_TOKEN: ${{ endsWith(matrix.part, 'update-embedded') && github.token || '' }}
           COMPANION_KEY: ${{ vars.NEODESK_SUPPORT_RELEASE_PUBLIC_KEY }}
           DESKTOP_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
           PYTHONUTF8: "1"
@@ -639,7 +640,7 @@ jobs:
           fi
           python .github/test/console_e2e.py
       - name: Stop the embedded builds that still run
-        if: always() && matrix.part == 'win-update-embedded'
+        if: always() && endsWith(matrix.part, 'update-embedded')
         shell: bash
         run: |
           for id in $(gh run list -R "$GITHUB_REPOSITORY" -w companion-build.yml -e workflow_dispatch -L 20 --json databaseId,status -q '.[] | select(.status != "completed") | .databaseId'); do
