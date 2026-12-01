@@ -575,6 +575,10 @@ jobs:
       - name: Server Core
         shell: pwsh
         run: |
+          $dumpbin = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Hostx64\x64' } | Select-Object -First 1
+          $exe = Get-ChildItem ndh\zip -Recurse -Filter neodesk.exe | Select-Object -First 1
+          & $dumpbin.FullName /nologo /dependents $exe.FullName | Where-Object { $_ -match '^\s+\S+\.dll$' } | ForEach-Object { $_.Trim() } | Set-Content ndh\deps.txt
+          Get-Content ndh\deps.txt
           Start-Service docker -ErrorAction SilentlyContinue
           Get-Service docker | Format-Table -AutoSize | Out-String | Write-Output
           docker pull -q mcr.microsoft.com/windows/servercore:ltsc2022

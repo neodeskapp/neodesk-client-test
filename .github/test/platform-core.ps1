@@ -23,8 +23,17 @@ Info 'system' "$($os.ProductName) $($os.InstallationType) $($os.CurrentBuild)"
 $dir = Get-ChildItem 'C:\ndh\zip' -Directory | Select-Object -First 1
 $exe = Join-Path $dir.FullName 'neodesk.exe'
 $usage = Run $exe @()
+& $exe *> (Join-Path $out 'bare.txt')
+Info 'unpacked: exit code of a bare start' ('0x{0:X8}' -f $LASTEXITCODE)
+# The DLLs the program imports (deps.txt, from dumpbin on the runner) that
+# this system doesn't have
+$deps = Get-Content 'C:
+dh\deps.txt' -ErrorAction SilentlyContinue | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' }
+$missing = $deps | Where-Object { -not (Test-Path (Join-Path $env:WINDIR "System32\$_")) -and -not (Test-Path (Join-Path $dir.FullName $_)) }
+Info 'unpacked: imported DLLs' ($deps -join ' ')
+Check 'unpacked: every imported DLL is on this system' { -not $missing } ($missing -join ' ')
 Info 'unpacked: exit code without a command' $usage.Code
-Check 'unpacked: the program starts and prints its usage' { $usage.Out -match '--join' } ($usage.Out.Substring(0, [Math]::Min(200, $usage.Out.Length)))
+Check 'unpacked: the program starts and prints its usage' { "$($usage.Out)" -match '--join' } "$($usage.Out)"
 
 $script = Join-Path $dir.FullName 'install.ps1'
 $r = Run 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"") 180
