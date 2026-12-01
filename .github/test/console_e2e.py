@@ -1592,6 +1592,8 @@ CLIENT_API = "http://127.0.0.1:21121"
 # job only.
 SEED = ""
 SERVER_OPTIONS = ("custom-rendezvous-server", "relay-server", "api-server", "key")
+# What neodesk.exe --option answers in a build with settings turned off.
+SETTINGS_OFF = "Changing settings is turned off"
 # How long an installed Companion may take from the restart of its service
 # to running the new version: its update window opens 30 s after the
 # start, then the download and the install.
@@ -1753,8 +1755,14 @@ def restart_and_update(c, prefix, kind, app, device_id, settings, old_version, n
     after = cli(app, "--get-id")
     check(f"{prefix}: the Companion keeps its ID", after == device_id, f"before {device_id} after {after}")
     now = server_settings(app)
-    check(f"{prefix}: the Companion keeps its server settings", now == settings and now.get("key") == server_key(),
-          f"before {settings} after {now}")
+    if any(SETTINGS_OFF in value for value in settings.values()):
+        # An embedded profile turns settings off, and with them the
+        # command line's --option: its server is compiled in, and the
+        # Companion reaching this server after the update shows it kept it.
+        info(f"{prefix}: the command line does not read the settings of this build", now)
+    else:
+        check(f"{prefix}: the Companion keeps its server settings", now == settings and now.get("key") == server_key(),
+              f"before {settings} after {now}")
     check(f"{prefix}: the server sees the updated Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
     info(f"{prefix}: processes after the update", processes())
     info(f"{prefix}: the Companion's log about the update", app_log_lines())
