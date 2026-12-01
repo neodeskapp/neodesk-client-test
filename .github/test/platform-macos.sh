@@ -95,6 +95,16 @@ done
 info "root log errors" "$(sudo grep -rhi -E 'panick|\[ERROR\]' "/var/root/Library/Logs/$APP_NAME" 2>/dev/null | head -n 20 | cut -c1-300 | tr '\n' ';')"
 shot after-service
 
+# 3. Home with a server set (none answers): the permission cards the
+#    runner's Mac shows, as root sets options for the person's server
+sudo "$BIN" --option custom-rendezvous-server 127.0.0.1:9 > "$OUT/option.log" 2>&1
+info "option set" "$(tr '\n' ' ' < "$OUT/option.log" | head -c 200)"
+pkill -f "$APP_NAME.app/Contents/MacOS/$APP_NAME\$" || true
+sleep 3
+open -a "$APP"
+sleep 25
+shot home
+
 echo "== results"; cat "$RESULTS"
 grep -q '^FAIL' "$RESULTS" && exit 1
 exit 0
