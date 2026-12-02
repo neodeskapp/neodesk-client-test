@@ -1034,6 +1034,23 @@ def win_desktop(c, invite, label):
         check("f: the server recorded the Viewer's session for the device", "panel-web-remote" in json.dumps(after) and json.dumps(after) != json.dumps(before))
         shot("viewer-desktop-target")
 
+    with section("g: paused connections show as paused (neodeskapp/neodesk#433)"):
+        info("g: neodesk.exe --option stop-service Y", cli(folder, "--option", "stop-service", "Y"))
+        paused = wait_for(lambda: (peer(device_id) or {}).get("paused") is True and peer(device_id), 90, 3)
+        check("g: paused, the server says paused and not online", bool(paused) and paused.get("live_online") is False,
+              short(peer(device_id), ("id", "live_online", "paused", "status_text", "last_online")))
+        listed = device_of(c, device_id)
+        check("g: paused, the console's device says paused", bool(listed) and listed.get("paused") is True and not listed.get("no_signal"),
+              short(listed, ("id", "online", "paused", "no_signal", "last_online")))
+        time.sleep(40)
+        still = peer(device_id) or {}
+        check("g: still paused after its next heartbeats", still.get("paused") is True and still.get("live_online") is False,
+              short(still, ("id", "live_online", "paused", "status_text", "last_online")))
+        info("g: neodesk.exe --option stop-service N", cli(folder, "--option", "stop-service", "N"))
+        back = wait_for(lambda: (peer(device_id) or {}).get("live_online") is True and peer(device_id), 120, 3)
+        check("g: Accept connections, online again and not paused", bool(back) and not back.get("paused"),
+              short(peer(device_id), ("id", "live_online", "paused", "status_text", "last_online")))
+
 
 def win_quick_support(c, support, label):
     """d on Windows: the link's file started as it is."""
