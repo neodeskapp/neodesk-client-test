@@ -37,10 +37,10 @@ on:
         description: "tests: the Flutter tests to run (default all); shots: the tests whose pictures to render (default the Companion's quick support and offer)"
         default: ""
       console_server:
-        description: "console: the NeoDesk server release under test (dev is built from main)"
+        description: "console: the NeoDesk server release under test (dev is built from main: its release is a draft, which this repository can't read)"
         default: dev
       console_server_ref:
-        description: "console: build the server under test from this branch, tag or commit of neodeskapp/neodesk instead of console_server (empty: the release)"
+        description: "console: build the server under test from this branch, tag or commit of neodeskapp/neodesk instead of console_server (empty: the release, or main for dev)"
         default: ""
       companion_run_next:
         description: "console, update parts: a run of the Companion release workflow with a higher version than companion_run, the update the server offers"
@@ -526,7 +526,7 @@ jobs:
       - name: The commit of the server release under test
         id: commit
         env:
-          SERVER_REF: ${{ inputs.console_server_ref }}
+          SERVER_REF: ${{ (inputs.console_server_ref || (inputs.console_server == 'dev' && 'main' || '')) }}
         run: |
           if [ -n "$SERVER_REF" ]; then
             echo "sha=$SERVER_REF" >> "$GITHUB_OUTPUT"
@@ -559,13 +559,13 @@ jobs:
   # has no release yet, with the console's web app embedded as the
   # releases have it: the Viewer (/remote) is part of it.
   console-server-build:
-    if: contains(inputs.jobs, 'console') && inputs.console_server_ref != ''
+    if: contains(inputs.jobs, 'console') && (inputs.console_server_ref || (inputs.console_server == 'dev' && 'main' || '')) != ''
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
         with:
           repository: neodeskapp/neodesk
-          ref: ${{ inputs.console_server_ref }}
+          ref: ${{ (inputs.console_server_ref || (inputs.console_server == 'dev' && 'main' || '')) }}
           path: server
       - uses: actions/setup-go@v5
         with:
@@ -589,7 +589,7 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o ../../built/neodesk-server-linux-amd64 .
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o ../../built/neodesk-server-windows-amd64.exe .
           git rev-parse HEAD > ../../built/commit.txt
-          echo "server under test: ${{ inputs.console_server_ref }} $(cat ../../built/commit.txt)"
+          echo "server under test: ${{ (inputs.console_server_ref || (inputs.console_server == 'dev' && 'main' || '')) }} $(cat ../../built/commit.txt)"
           ls -la ../../built
       - uses: actions/upload-artifact@v4
         with:
@@ -630,7 +630,7 @@ jobs:
       - name: Fetch the servers and the test releases
         shell: bash
         env:
-          SERVER_REF: ${{ inputs.console_server_ref }}
+          SERVER_REF: ${{ (inputs.console_server_ref || (inputs.console_server == 'dev' && 'main' || '')) }}
           COMPANION_RUN_NEXT: ${{ inputs.companion_run_next }}
         run: |
           set -euo pipefail
