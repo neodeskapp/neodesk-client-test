@@ -1036,7 +1036,7 @@ def win_desktop(c, invite, label):
 
     with section("g: paused connections show as paused (neodeskapp/neodesk#433)"):
         # The invite hands out the release; the pause needs the build of desktop_run
-        setups = sorted(Path(os.environ.get("RUN_DESKTOP", "")).glob("neodesk-*-windows-x86_64.exe")) if os.environ.get("RUN_DESKTOP") else []
+        setups = sorted(Path(os.environ.get("RUN_DESKTOP", "")).glob("neodesk-*.exe")) if os.environ.get("RUN_DESKTOP") else []
         if setups:
             exit_code, out = run([str(setups[0]), "--silent-install"], 420)
             info("g: the Desktop of desktop_run installed over it", f"{setups[0].name} exit {exit_code} {out[-200:]}")
