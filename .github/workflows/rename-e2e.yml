@@ -606,6 +606,13 @@ jobs:
           gh release download companion-v0.0.13 -R "$REL" -D "$root/companion-v0.0.13"
           gh release download desktop-v1.6.0-rc.1 -R "$REL" -D "$root/desktop-v1.6.0-rc.1"             -p SHA256SUMS -p SHA256SUMS.sig -p "neodesk-*-windows-x86_64.exe" -p "neodesk-*-linux-x86_64.deb"
           find releases -type f | sort
+      - name: The Desktop of desktop_run, for the pause check
+        if: matrix.part == 'win-desktop'
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n neodesk-windows-installers-x86_64 -D run-desktop
+          ls run-desktop
       - name: Tools
         shell: bash
         run: |
@@ -633,6 +640,8 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           export OUT="$PWD/out" RELEASES="$PWD/releases" NEXT_RELEASES="$PWD/releases-next"
+          export RUN_DESKTOP="$PWD/run-desktop"
+          if [ "$RUNNER_OS" = Windows ]; then export RUN_DESKTOP="$(cygpath -w "$RUN_DESKTOP")"; fi
           export SERVER_NEW="$(ls "$PWD"/server-new/neodesk-server-*)" SERVER_OLD="$(ls "$PWD"/server-old/neodesk-server-*)"
           if [ "$RUNNER_OS" = Windows ]; then
             export OUT="$(cygpath -w "$OUT")" RELEASES="$(cygpath -w "$RELEASES")" NEXT_RELEASES="$(cygpath -w "$NEXT_RELEASES")"
