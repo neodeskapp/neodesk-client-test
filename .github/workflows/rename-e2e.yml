@@ -493,8 +493,8 @@ jobs:
           path: neodesk-server-darwin-arm64
 
   # The server under test built from console_server_ref, for a branch that
-  # has no release yet. The console's pages are not needed: the binary
-  # embeds an empty web app.
+  # has no release yet, with the console's web app embedded as the
+  # releases have it: the Viewer (/remote) is part of it.
   console-server-build:
     if: contains(inputs.jobs, 'console') && inputs.console_server_ref != ''
     runs-on: ubuntu-24.04
@@ -508,12 +508,21 @@ jobs:
         with:
           go-version-file: server/neodesk-server/go.mod
           cache-dependency-path: server/neodesk-server/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build the web app
+        working-directory: server/web-ui
+        run: |
+          set -euo pipefail
+          npx -y npm@11.6.2 ci --no-audit --no-fund
+          npm run build
       - name: Build the server for Linux and Windows
         working-directory: server/neodesk-server
         run: |
           set -euo pipefail
-          mkdir -p console/webui/dist ../../built
-          [ -n "$(ls -A console/webui/dist)" ] || echo '<!doctype html><title>NeoDesk</title>' > console/webui/dist/index.html
+          mkdir -p ../../built
+          go run ./cmd/embed-webui
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o ../../built/neodesk-server-linux-amd64 .
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o ../../built/neodesk-server-windows-amd64.exe .
           git rev-parse HEAD > ../../built/commit.txt
