@@ -43,11 +43,19 @@ run_install() { # source dir, app name, cleanup text or "-" for a 3-argument scr
   script="$(filled "$scripts/install.scpt" "$app")"
   daemon="$(filled "$scripts/daemon.plist" "$app")"
   agent="$(filled "$scripts/agent.plist" "$app")"
-  if [ "$cleanup" = "-" ]; then
-    sudo osascript -e "$script" "$daemon" "$agent" "$USER_NAME" > "$OUT/install-$app.log" 2>&1
-  else
-    sudo osascript -e "$script" "$daemon" "$agent" "$USER_NAME" "$cleanup" > "$OUT/install-$app.log" 2>&1
+  local n args=("$USER_NAME")
+  n="$(sed -n 's/^on run {\(.*\)}.*/\1/p' "$scripts/install.scpt" | tr ',' '\n' | wc -l | tr -d ' ')"
+  if [ "$cleanup" != "-" ]; then
+    args+=("$cleanup")
+  elif [ "$n" -ge 4 ]; then
+    args+=("")
   fi
+  # A newer script also takes the person's settings folder, as the app
+  # passes it (sk.neode.NeoDesk-Desktop for NeoDesk Desktop)
+  if [ "$n" -ge 5 ]; then
+    args+=("$HOME/Library/Preferences/sk.neode.${app// /-}")
+  fi
+  sudo osascript -e "$script" "$daemon" "$agent" "${args[@]}" > "$OUT/install-$app.log" 2>&1
   info "install script of $app exit" "$? $(tr '\n' ' ' < "$OUT/install-$app.log" | head -c 300)"
   launchctl bootout "gui/$UID_N/sk.neode.neodesk_server" >/dev/null 2>&1 || true
   launchctl load -w "$AGENT" >/dev/null 2>&1 || true
@@ -77,7 +85,16 @@ service_runs() { # bundle
 install_app "$OLD_DMG" "NeoDesk Client"
 run_install "$OLD_SRC" "NeoDesk Client" -
 state "1.5.0"
-check "1.5.0: the service runs" service_runs "/Applications/NeoDesk Client.app"
+# 1.5.0's daemon plist starts the service through sh -c with the path
+# unquoted, so sh stops at the space in "NeoDesk Client.app". That is a bug
+# of the release, fixed since; the update below is what counts.
+if service_runs "/Applications/NeoDesk Client.app"; then
+  record PASS "1.5.0: the service runs"
+elif sudo grep -q '<string>/bin/sh</string>' "$DAEMON"; then
+  info "1.5.0: the service doesn't run" "its plist starts it through sh -c with the unquoted path (bug of 1.5.0)"
+else
+  record FAIL "1.5.0: the service runs"
+fi
 check "1.5.0: the agent (--server) runs" sh -c "pgrep -fl 'NeoDesk Client.app/Contents/MacOS/NeoDesk Client --server' | grep -q ."
 uninstall_jobs
 
