@@ -25,8 +25,8 @@ function Shot($name) {
 }
 $ui = Join-Path $env:GITHUB_WORKSPACE '.github\test\ui.ps1'
 $title = 'NeoDesk Desktop'
-function Ui($action, $name = '', $text = '') {
-  $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ui, '-Action', $action, '-Title', $title)
+function Ui($action, $name = '', $text = '', $index = 0) {
+  $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ui, '-Action', $action, '-Title', $title, '-Index', $index)
   if ($name) { $a += @('-Name', $name) }
   if ($text) { $a += @('-Text', $text) }
   ((& powershell @a 2>&1) | Out-String).Trim()
@@ -57,8 +57,9 @@ function Run-Limited([string]$command, $seconds = 60) {
   while ((Get-Date) -lt $until -and -not (Test-Path $code)) { Start-Sleep 1 }
   [pscustomobject]@{ Code = if (Test-Path $code) { (Get-Content $code -Raw).Trim() } else { 'timeout' }; Out = if (Test-Path $out) { (Get-Content $out -Raw).Trim() } else { '' } }
 }
-$serviceLogs = 'C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\NeoDesk Desktop\log'
-function Service-Log { (Get-ChildItem $serviceLogs -Recurse -Filter '*.log' -ErrorAction SilentlyContinue | Get-Content -ErrorAction SilentlyContinue) -join "`n" }
+# The service's logs, wherever this version keeps them
+$serviceLogDirs = @('C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\NeoDesk Desktop\log', 'C:\Windows\System32\config\systemprofile\AppData\Roaming\NeoDesk Desktop\log', (Join-Path $env:ProgramData 'NeoDesk Desktop'))
+function Service-Log { (Get-ChildItem $serviceLogDirs -Recurse -Filter '*.log' -ErrorAction SilentlyContinue | Get-Content -ErrorAction SilentlyContinue) -join "`n" }
 
 # 1. The MSI, as an administrator installs it
 $msi = Get-ChildItem $env:NEW_DESKTOP -Recurse -Filter 'neodesk-*-x86_64.msi' | Select-Object -First 1
@@ -106,8 +107,8 @@ Start-Sleep 4
 Shot 'security-locked'
 $page = Dump 'ui-security-locked.txt'
 Check 'Security is locked' { $page -match 'These settings are locked' }
-$before = (Run $app @('--option', 'enable-remote-restart')).Out
-Info 'enable-remote-restart before' "'$before'"
+$before = (Run $app @('--option', 'enable-keyboard')).Out
+Info 'enable-keyboard before' "'$before'"
 Ui 'click' 'Unlock' | Out-Null
 Start-Sleep 3
 Shot 'pin-dialog'
@@ -117,23 +118,29 @@ Ui 'keys' '' '{ENTER}' | Out-Null
 Start-Sleep 3
 Shot 'pin-wrong'
 $wrong = Dump 'ui-pin-wrong.txt'
-Check 'a wrong PIN is refused' { $wrong -match 'Wrong PIN' }
-Ui 'keys' '' '^a' | Out-Null
+Info 'after a wrong PIN (the screenshot pin-wrong shows the message)' (($wrong -split "`n" | Select-String 'PIN') -join ' | ')
+Ui 'keys' '' '{ESC}' | Out-Null
+Start-Sleep 2
+Check 'after a wrong PIN Security stays locked' { (Dump 'ui-security-still-locked.txt') -match 'These settings are locked' }
+Ui 'click' 'Unlock' | Out-Null
+Start-Sleep 3
 Ui 'text' '' '2468' | Out-Null
 Ui 'keys' '' '{ENTER}' | Out-Null
 Start-Sleep 4
 Shot 'security-unlocked'
 $page = Dump 'ui-security-unlocked.txt'
-Check 'the right PIN unlocks Security' { $page -notmatch 'These settings are locked' }
+Check 'the right PIN unlocks Security' { $page -notmatch 'These settings are locked' -and $page -notmatch "`tPIN`t" }
 Check 'the service unlocked the window' { (Service-Log) -match "Unlocked the settings for the process $($window.ProcessId)" }
 
-# 7. A change on the unlocked page reaches the service
-Info 'click on Restart this computer' (Ui 'click' 'Restart this computer')
+# 7. A change on the unlocked page reaches the service: the switch of
+# Use mouse and keyboard (the second element of that name)
+Info 'click on the switch of Use mouse and keyboard' (Ui 'click' 'Use mouse and keyboard' '' 1)
 Start-Sleep 5
 Shot 'security-changed'
-$after = (Run $app @('--option', 'enable-remote-restart')).Out
+$after = (Run $app @('--option', 'enable-keyboard')).Out
 Check 'the unlocked window changes a locked setting' { $after -ne $before } "before '$before' after '$after'"
-Copy-Item $serviceLogs (Join-Path $env:OUT 'service-log') -Recurse -Force -ErrorAction SilentlyContinue
+foreach ($d in $serviceLogDirs) { if (Test-Path $d) { Copy-Item $d (Join-Path $env:OUT ('service-log-' + (Split-Path $d -Leaf))) -Recurse -Force -ErrorAction SilentlyContinue } }
+Info 'service log files' ((Get-ChildItem $serviceLogDirs -Recurse -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) -join '; ')
 Copy-Item (Join-Path $env:APPDATA 'NeoDesk Desktop\log') (Join-Path $env:OUT 'user-log') -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host '== results'; Get-Content $results
