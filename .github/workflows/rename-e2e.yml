@@ -46,10 +46,10 @@ on:
         description: "console, update parts: a run of the Companion release workflow with a higher version than companion_run, the update the server offers"
         default: ""
       release_repo:
-        description: "console: read the app releases from this repository's published releases through GitHub itself, with the server's built-in keys (empty: this repository's test releases through the stand-in)"
+        description: "console: read the app releases from this repository's published releases through GitHub itself, with the server's built-in keys (empty: as console_builds says)"
         default: ""
       console_builds:
-        description: "console: runs serves the Companion of companion_run (its signed release bundle) and the published desktop-v1.6.0-rc.1 of source_repo through the stand-in, checked with the server's built-in keys (empty: the test releases)"
+        description: "console: runs serves the Companion of companion_run (its signed release bundle) and the published desktop-v1.6.0-rc.1 of source_repo through the stand-in, checked with the server's built-in keys; test serves this repository's test releases companion-v0.0.13 and desktop-v1.6.0-rc.1, which have to be published here first (empty: runs, or release_repo's releases when that is set)"
         default: ""
       console_matrix:
         description: "console: the parts to run, as a JSON list"
@@ -453,8 +453,8 @@ jobs:
   # (console_e2e.py): invite, pairing, release import, quick support,
   # silent install, sessions from Desktop and the Viewer, and links made
   # before the update. The apps and the releases the server hands out are
-  # this repository's test releases companion-v0.0.13 and
-  # desktop-v1.6.0-rc.1, served to the server by fake_github.py.
+  # the Companion of companion_run and source_repo's desktop-v1.6.0-rc.1
+  # (console_builds), served to the server by fake_github.py.
   # The server of the same commit for macOS, which the releases don't carry.
   console-server-darwin:
     if: contains(inputs.jobs, 'console') && contains(inputs.console_matrix, 'macos')
@@ -553,6 +553,10 @@ jobs:
     permissions:
       contents: read
       actions: write
+    env:
+      # The builds of the runs unless asked otherwise: this repository has
+      # no test releases published any more (console_builds test).
+      BUILDS: ${{ inputs.console_builds || (inputs.release_repo == '' && 'runs' || '') }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -586,7 +590,7 @@ jobs:
           if [ -z "$SERVER_REF" ]; then
             gh release view "${{ inputs.console_server }}" -R neodeskapp/neodesk --json name,targetCommitish -q '"server under test: " + .name + " " + .targetCommitish'
           fi
-          if [ "${{ inputs.console_builds }}" = runs ]; then
+          if [ "$BUILDS" = runs ]; then
             # The Companion as companion_run signed it, under the source
             # repository's name, so the server checks it with its built-in key.
             root="releases/$SRC"
@@ -639,9 +643,9 @@ jobs:
         env:
           E2E_PART: ${{ matrix.part }}
           E2E_MODE: ${{ matrix.mode }}
-          E2E_REPO: ${{ inputs.console_builds == 'runs' && inputs.source_repo || github.repository }}
+          E2E_REPO: ${{ env.BUILDS == 'runs' && inputs.source_repo || github.repository }}
           E2E_REAL: ${{ inputs.release_repo != '' && '1' || '' }}
-          E2E_BUILDS: ${{ inputs.console_builds }}
+          E2E_BUILDS: ${{ env.BUILDS }}
           E2E_CLIENT_REPO: ${{ github.repository }}
           E2E_GITHUB_TOKEN: ${{ endsWith(matrix.part, 'update-embedded') && github.token || '' }}
           COMPANION_KEY: ${{ vars.NEODESK_SUPPORT_RELEASE_PUBLIC_KEY }}
