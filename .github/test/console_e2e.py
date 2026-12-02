@@ -1178,8 +1178,14 @@ def win_silent_install(c):
     info("e: the device as the console shows it", short(device_of(c, device_id)))
     check("e: the server sees the Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
     info("e: silent install", f"{seconds_text(key_taken_after(device_id, t0), 600)} from install.cmd to online (install.cmd took {to_installed:.0f} s)")
-    standing = standing_by(lambda option: cli(app, "--option", option))
-    check(f"e: the Companion does not say it waits ({STANDING} empty)", standing == "", repr(standing))
+    # The server logs that it took the key as it answers the app, and the
+    # option read here can still hold the answer before ({"signal":"pending"},
+    # run 46908410839): give it APPROVED_WITHIN seconds, as an approval gets
+    read_standing = lambda: standing_by(lambda option: cli(app, "--option", option))  # noqa: E731
+    cleared = Until(lambda: read_standing() == "", time.monotonic(), APPROVED_WITHIN)
+    after = cleared.result()
+    standing = read_standing()
+    check(f"e: the Companion does not say it waits ({STANDING} empty within {APPROVED_WITHIN} s)", after is not None, f"{seconds_text(after, APPROVED_WITHIN)}, now {standing!r}")
     _, pending = c.json("GET", "/api/enrollment/pending")
     check("e: it does not wait for approval", device_id not in json.dumps(pending), json.dumps(pending)[:200])
     _, tokens = c.json("GET", "/api/panel/tokens")
