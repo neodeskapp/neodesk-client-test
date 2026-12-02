@@ -7,7 +7,8 @@ main (test repo only). One part per job:
     win-desktop    an invite on Windows, a session from NeoDesk Desktop and
                    one from the Viewer
     win-companion  release import, quick support from the link's file with a
-                   helper's session, the silent install from the console
+                   helper's session, the silent install from the console, and
+                   the resource control rules the installed Companion applies
     win-pair       a Companion installed by hand, paired with a code and
                    approved from the console
     win-connect    a Companion installed by hand, Connect with the console's
@@ -1192,6 +1193,64 @@ def win_silent_install(c):
     shot("companion-silent-install")
     ui_dump("NeoDesk Companion", "ui-companion-installed.txt")
     return device_id
+
+RC_VALUES = {
+    "USBSTOR": (r"HKLM:\SYSTEM\CurrentControlSet\Services\USBSTOR", "Start"),
+    "UASPStor": (r"HKLM:\SYSTEM\CurrentControlSet\Services\UASPStor", "Start"),
+    "Deny_Read": (r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices\{53f56308-b6bf-11d0-94f2-00a0c91efb8b}", "Deny_Read"),
+    "Deny_Write": (r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices\{53f56308-b6bf-11d0-94f2-00a0c91efb8b}", "Deny_Write"),
+}
+
+
+def rc_values():
+    """The registry values the resource control rules change, "" for none."""
+    out = {}
+    for label, (key, name) in RC_VALUES.items():
+        out[label] = ps(f"(Get-ItemProperty -Path '{key}' -Name '{name}' -ErrorAction SilentlyContinue).'{name}'")
+    return out
+
+
+def rc_restart(service_name):
+    """The app reads its rules when it starts: restart the service instead of
+    waiting for the next five-minute read."""
+    info("h: restart the service", ps(f"Restart-Service -Name '{service_name}' -Force -ErrorAction Continue; (Get-Service -Name '{service_name}').Status", 120))
+
+
+def win_resource_rules(c, app, device_id, service_name):
+    """h: USB storage and optical drives blocked by the server's default
+    rules, the report in the console, and everything put back when the
+    rules go (neodeskapp/neodesk#481)."""
+    before = rc_values()
+    info("h: the registry before any rule", before)
+    rules = {"usb": {"storage_policy": "blocked"}, "optical": {"policy": "blocked"}, "monitors": {"max_count": 1}}
+    status, answer = c.json("PUT", "/api/panel/resource-control/org-policy", rules)
+    check("h: the console saves default rules that block USB storage and optical drives", status == 200, f"HTTP {status} {json.dumps(answer)[:300]}")
+    rc_restart(service_name)
+    blocked = wait_for(lambda: rc_values()["USBSTOR"] == "4", 240, 5)
+    now = rc_values()
+    info("h: the registry with the rules", now)
+    check("h: USBSTOR's start type is 4 (disabled)", bool(blocked), now)
+    check("h: UASPStor's start type is 4 where Windows has it", now["UASPStor"] == ("4" if before["UASPStor"] else ""), now)
+    check("h: the CD and DVD deny policies are set", now["Deny_Read"] == "1" and now["Deny_Write"] == "1", now)
+
+    def reported():
+        _, summary = c.json("GET", "/api/panel/resource-control/compliance")
+        states = (summary.get("devices") or {}).get(device_id)
+        return states == {"usb": "compliant", "optical": "compliant", "monitors": "unsupported"} and summary
+    summary = wait_for(reported, 180, 5)
+    _, last = c.json("GET", "/api/panel/resource-control/compliance")
+    info("h: the console's summary", json.dumps(last)[:600])
+    check("h: the console shows the USB and optical rules followed and the monitor rule not supported", bool(summary), json.dumps((last.get("devices") or {}).get(device_id)))
+    check("h: the device counts as breaking a rule (the monitor rule)", bool(summary) and summary.get("non_compliant", 0) >= 1, json.dumps(last)[:300])
+
+    status, answer = c.json("PUT", "/api/panel/resource-control/org-policy", {})
+    check("h: the console drops the default rules", status == 200, f"HTTP {status} {json.dumps(answer)[:200]}")
+    rc_restart(service_name)
+    back = wait_for(lambda: rc_values() == before, 240, 5)
+    after = rc_values()
+    info("h: the registry after the rules went", after)
+    check("h: without rules the registry is as before", bool(back), f"before {before} after {after}")
+    info("h: the app's log about the rules", app_log_lines(r"resource"))
 
 
 def locked_after_pairing(title):
@@ -2535,8 +2594,12 @@ def main():
             with section("d: quick support on Windows"):
                 win_quick_support(c, support, label)
             if MODE != "upgrade":
+                device_id = None
                 with section("e: silent install from the console"):
-                    win_silent_install(c)
+                    device_id = win_silent_install(c)
+                if device_id:
+                    with section("h: resource control rules (neodeskapp/neodesk#481)"):
+                        win_resource_rules(c, PF / "NeoDesk Companion", device_id, "NeoDesk Companion")
         elif PART == "mac":
             with section("d: quick support on macOS"):
                 mac_quick_support(c, support, label)
