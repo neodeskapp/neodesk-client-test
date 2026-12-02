@@ -85,7 +85,16 @@ service_runs() { # bundle
 install_app "$OLD_DMG" "NeoDesk Client"
 run_install "$OLD_SRC" "NeoDesk Client" -
 state "1.5.0"
-check "1.5.0: the service runs" service_runs "/Applications/NeoDesk Client.app"
+# 1.5.0's daemon plist starts the service through sh -c with the path
+# unquoted, so sh stops at the space in "NeoDesk Client.app". That is a bug
+# of the release, fixed since; the update below is what counts.
+if service_runs "/Applications/NeoDesk Client.app"; then
+  record PASS "1.5.0: the service runs"
+elif sudo grep -q '<string>/bin/sh</string>' "$DAEMON"; then
+  info "1.5.0: the service doesn't run" "its plist starts it through sh -c with the unquoted path (bug of 1.5.0)"
+else
+  record FAIL "1.5.0: the service runs"
+fi
 check "1.5.0: the agent (--server) runs" sh -c "pgrep -fl 'NeoDesk Client.app/Contents/MacOS/NeoDesk Client --server' | grep -q ."
 uninstall_jobs
 
