@@ -401,8 +401,7 @@ jobs:
       - name: Lock test
         shell: pwsh
         env:
-          NEW_DESKTOP: ${{ github.workspace }}
-ew-desktop
+          NEW_DESKTOP: ${{ github.workspace }}\new-desktop
           OUT: ${{ github.workspace }}\out
         run: ./.github/test/windows-lock.ps1
       - uses: actions/upload-artifact@v4
