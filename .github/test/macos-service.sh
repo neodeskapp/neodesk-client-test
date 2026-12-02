@@ -43,11 +43,19 @@ run_install() { # source dir, app name, cleanup text or "-" for a 3-argument scr
   script="$(filled "$scripts/install.scpt" "$app")"
   daemon="$(filled "$scripts/daemon.plist" "$app")"
   agent="$(filled "$scripts/agent.plist" "$app")"
-  if [ "$cleanup" = "-" ]; then
-    sudo osascript -e "$script" "$daemon" "$agent" "$USER_NAME" > "$OUT/install-$app.log" 2>&1
-  else
-    sudo osascript -e "$script" "$daemon" "$agent" "$USER_NAME" "$cleanup" > "$OUT/install-$app.log" 2>&1
+  local n args=("$USER_NAME")
+  n="$(sed -n 's/^on run {\(.*\)}.*/\1/p' "$scripts/install.scpt" | tr ',' '\n' | wc -l | tr -d ' ')"
+  if [ "$cleanup" != "-" ]; then
+    args+=("$cleanup")
+  elif [ "$n" -ge 4 ]; then
+    args+=("")
   fi
+  # A newer script also takes the person's settings folder, as the app
+  # passes it (sk.neode.NeoDesk-Desktop for NeoDesk Desktop)
+  if [ "$n" -ge 5 ]; then
+    args+=("$HOME/Library/Preferences/sk.neode.${app// /-}")
+  fi
+  sudo osascript -e "$script" "$daemon" "$agent" "${args[@]}" > "$OUT/install-$app.log" 2>&1
   info "install script of $app exit" "$? $(tr '\n' ' ' < "$OUT/install-$app.log" | head -c 300)"
   launchctl bootout "gui/$UID_N/sk.neode.neodesk_server" >/dev/null 2>&1 || true
   launchctl load -w "$AGENT" >/dev/null 2>&1 || true

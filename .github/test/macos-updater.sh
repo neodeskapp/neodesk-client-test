@@ -29,6 +29,8 @@ s = s.replace("com.carriez.rustdesk", "sk.neode.neodesk").replace("rustdesk", sy
 sys.stdout.write(s)
 PY
 }
+# The number of arguments of an install.scpt (on run {a, b, ...}).
+nargs() { sed -n 's/^on run {\(.*\)}.*/\1/p' "$1" | tr ',' '\n' | wc -l | tr -d ' '; }
 bundle_version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null; }
 # Dev build and release candidate have the same bundle version: tell them
 # apart by the binary.
@@ -68,9 +70,16 @@ ditto "$mnt/NeoDesk Desktop.app" "$APP"
 hdiutil detach "$mnt" -force >/dev/null
 xattr -cr "$APP" || true
 scripts="$NEW_SRC/src/platform/privileges_scripts"
+# install.scpt takes the person's settings folder as a fifth argument, as
+# the app passes it; without it osascript refuses the call and installs
+# nothing.
+args=("$USER_NAME" "")
+if [ "$(nargs "$scripts/install.scpt")" -ge 5 ]; then
+  args+=("$HOME/Library/Preferences/sk.neode.NeoDesk-Desktop")
+fi
 sudo osascript -e "$(filled "$scripts/install.scpt" "NeoDesk Desktop")" \
   "$(filled "$scripts/daemon.plist" "NeoDesk Desktop")" "$(filled "$scripts/agent.plist" "NeoDesk Desktop")" \
-  "$USER_NAME" "" > "$OUT/install.log" 2>&1
+  "${args[@]}" > "$OUT/install.log" 2>&1
 info "install exit" "$? $(tr '\n' ' ' < "$OUT/install.log" | head -c 300)"
 launchctl bootout "gui/$UID_N/sk.neode.neodesk_server" >/dev/null 2>&1 || true
 launchctl load -w "$AGENT" >/dev/null 2>&1 || true
