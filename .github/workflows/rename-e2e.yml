@@ -385,7 +385,7 @@ jobs:
   # (neodeskapp/neodesk#439): elevated and limited processes, Unlock with
   # the PIN in the window (windows-lock.ps1).
   lock:
-    if: contains(inputs.jobs, 'lock')
+    if: contains(format(' {0} ', inputs.jobs), ' lock ')
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
