@@ -34,7 +34,7 @@ on:
         description: "tests: a branch of the source repository to test instead of this repository's code"
         default: ""
       flutter_tests:
-        description: "tests: the Flutter tests to run (default all)"
+        description: "tests: the Flutter tests to run (default all); shots: the tests whose pictures to render (default the Companion's quick support and offer)"
         default: ""
       console_server:
         description: "console: the NeoDesk server release under test (dev is built from main)"
@@ -298,7 +298,7 @@ jobs:
         run: |
           mkdir -p "$ND_SHOTS_DIR"
           flutter pub get
-          flutter test test/nd/quick_support_screens_test.dart test/nd/companion_offer_test.dart
+          flutter test ${{ inputs.flutter_tests || 'test/nd/quick_support_screens_test.dart test/nd/companion_offer_test.dart' }}
           ls -la "$ND_SHOTS_DIR"
       - uses: actions/upload-artifact@v4
         if: always()
