@@ -113,6 +113,14 @@ Info 'MSI: server options' "$(Opt 'custom-rendezvous-server') / $(Opt 'key') / $
 $id = Get-Id
 Info 'MSI: ID' $id
 Check 'MSI silent install with SERVER, KEY and API joins the server' { Joined $id }
+# Desktop's MSI with SERVER= installs Desktop with the server as a preset,
+# not a Companion with a fixed server (neodeskapp/neodesk#423)
+Check 'MSI: SERVER= makes no Companion' { -not ((Get-Content (Join-Path $dir 'neodesk-install.txt') -ErrorAction Stop) -match '^\s*(companion|receiver)\s*=\s*Y') }
+Check 'MSI: SERVER= presets the server' { (Opt 'custom-rendezvous-server') -eq '127.0.0.1:21116' }
+Set-Opt 'custom-rendezvous-server' '127.0.0.1'
+Start-Sleep 2
+Check 'MSI: the preset server can be changed' { (Opt 'custom-rendezvous-server') -eq '127.0.0.1' }
+Set-Opt 'custom-rendezvous-server' '127.0.0.1:21116'
 Info 'MSI: processes' ((Processes) -join ' | ')
 Set-Opt 'installer-test-marker' 'kept'
 Check 'MSI: a start menu entry' { Test-Path $startMenu }
@@ -175,6 +183,19 @@ Check 'exe: same ID after an install over the running app' { (Get-Id) -eq $id }
 Check 'exe: settings kept by an install over the running app' { (Opt 'installer-test-marker') -eq 'kept' }
 Info 'exe: processes after the install over the running app' ((Processes) -join ' | ')
 Shot 'exe-over-running'
+Get-Process neodesk -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle } | Stop-Process -Force
+# A reinstall from a setup file whose name carries an invite of another
+# server: the installer hands the invite's server on, as the MSI's SERVER=
+# does, so the join after it asks for no Unlock (neodeskapp/neodesk#437)
+$setup = Join-Path $env:RUNNER_TEMP 'NeoDesk-Setup-localhost_21114_http-ABCDEF23.exe'
+Copy-Item $exe.FullName $setup -Force
+$p = Start-Process $setup -ArgumentList '--silent-install' -PassThru
+if (-not $p.WaitForExit(240000)) { Info 'setup file install still running' '' }
+Start-Sleep 20
+Info 'exe: install-time file of the setup file' ((Get-Content (Join-Path $dir 'neodesk-install.txt') -ErrorAction SilentlyContinue) -join ' | ')
+Check 'exe: a setup file of another server moves the computer to it' { (Opt 'custom-rendezvous-server') -eq 'localhost' }
+Check 'exe: the setup file makes no Companion' { -not ((Get-Content (Join-Path $dir 'neodesk-install.txt') -ErrorAction SilentlyContinue) -match '^\s*(companion|receiver)\s*=\s*Y') }
+Check 'exe: same ID after the setup file install' { (Get-Id) -eq $id }
 Get-Process neodesk -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle } | Stop-Process -Force
 $p = Start-Process $app -ArgumentList '--uninstall' -PassThru
 if (-not $p.WaitForExit(240000)) { Info 'exe uninstall still running' '' }
