@@ -28,7 +28,7 @@ on:
         description: "NeoDesk server release the apps join"
         default: v3.6.0
       jobs:
-        description: "Jobs to run: macos windows linux tests updater installer lock"
+        description: "Jobs to run: macos windows linux tests updater installer lock lock-mac"
         default: "macos windows linux tests"
       client_ref:
         description: "tests: a branch of the source repository to test instead of this repository's code"
@@ -385,7 +385,7 @@ jobs:
   # (neodeskapp/neodesk#439): elevated and limited processes, Unlock with
   # the PIN in the window (windows-lock.ps1).
   lock:
-    if: contains(inputs.jobs, 'lock')
+    if: contains(format(' {0} ', inputs.jobs), ' lock ')
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -408,6 +408,40 @@ jobs:
         if: always()
         with:
           name: lock-windows-results
+          path: out
+
+  # The lock of the settings on macOS (neodeskapp/neodesk#542): root's
+  # command line and Unlock against the person's processes (macos-lock.sh).
+  lock-mac:
+    if: contains(inputs.jobs, 'lock-mac')
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/test
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.client_ref || 'main' }}
+          path: new-src
+          sparse-checkout: src/platform
+      - name: Fetch the dmg
+        run: |
+          set -euo pipefail
+          gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n neodesk-unsigned-macos-aarch64 -D new
+          ls new
+      - name: Lock test
+        env:
+          OUT: ${{ github.workspace }}/out
+          NEW_SRC: ${{ github.workspace }}/new-src
+        run: |
+          export NEW_DMG="$(ls "$PWD"/new/*.dmg | head -n1)"
+          bash .github/test/macos-lock.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lock-mac-results
           path: out
 
   # The app's own updater against the real releases on GitHub: the dev build
