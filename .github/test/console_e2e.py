@@ -1035,6 +1035,15 @@ def win_desktop(c, invite, label):
         shot("viewer-desktop-target")
 
     with section("g: paused connections show as paused (neodeskapp/neodesk#433)"):
+        # The invite hands out the release; the pause needs the build of desktop_run
+        setups = sorted(Path(os.environ.get("RUN_DESKTOP", "")).glob("neodesk-*-windows-x86_64.exe")) if os.environ.get("RUN_DESKTOP") else []
+        if setups:
+            exit_code, out = run([str(setups[0]), "--silent-install"], 420)
+            info("g: the Desktop of desktop_run installed over it", f"{setups[0].name} exit {exit_code} {out[-200:]}")
+            wait_for(lambda: service("NeoDesk Desktop") == "Running", 90, 3)
+            back = wait_for(lambda: (peer(device_id) or {}).get("live_online") is True, 120, 3)
+            check("g: online again with the build of desktop_run", bool(back), short(peer(device_id), ("id", "live_online", "version", "last_online")))
+            time.sleep(20)
         info("g: neodesk.exe --option stop-service Y", cli(folder, "--option", "stop-service", "Y"))
         paused = wait_for(lambda: (peer(device_id) or {}).get("paused") is True and peer(device_id), 90, 3)
         check("g: paused, the server says paused and not online", bool(paused) and paused.get("live_online") is False,
