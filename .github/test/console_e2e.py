@@ -1194,6 +1194,27 @@ def locked_after_pairing(title):
           has_server and not any(opened.values()), f"server shown: {has_server}; opened: {opened}")
 
 
+def join_link_needs_unlock(app, title):
+    """b: a join link (an invite opened on the computer) to another server,
+    on the installed Companion that has a server now: the question says it
+    needs Unlock, and Cancel leaves the server as it was."""
+    before = cli(app, "--option", "custom-rendezvous-server")
+    link = "neodesk://join/desk2.example.com/ABCDEF23"
+    subprocess.Popen([str(app / "neodesk.exe"), link])
+    time.sleep(10)
+    shot("companion-join-link")
+    texts = ui_dump(title, "ui-companion-join-link.txt")
+    # The dump's names in full (ui_dump shortens them)
+    full = (OUT / "ui-companion-join-link.txt").read_text(encoding="utf-8")
+    asks = [line.split("	")[1] for line in full.splitlines() if "desk2.example.com" in line and line.count("	") >= 2]
+    check("b: a join link to another server asks for Unlock first (administrator rights or the PIN)",
+          any("needs administrator rights" in t for t in asks) and "Unlock" in texts, asks)
+    info("b: click on Cancel", " ".join(ui("click", title, "Cancel")[1].split()))
+    time.sleep(3)
+    after = cli(app, "--option", "custom-rendezvous-server")
+    check("b: after Cancel the Companion keeps its server", before != "" and after == before, f"before {before!r} after {after!r}")
+
+
 def win_pair(c, portal):
     """b: a Companion installed by hand, paired with a code from the console
     and approved there."""
@@ -1308,6 +1329,7 @@ def win_pair(c, portal):
             time.sleep(2)
             if paired_in_window:
                 locked_after_pairing(title)
+                join_link_needs_unlock(app, title)
             info("b: back to the home page", " ".join(ui("click", title, "Back")[1].split()))
         else:
             info("b: no Pair with code in the window", "the code was not typed into the app")
