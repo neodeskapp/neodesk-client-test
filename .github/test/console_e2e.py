@@ -1376,7 +1376,9 @@ def win_pair(c, portal):
         info("b: the window after Connect", [t for t in texts if "server" in t.lower() or "address" in t.lower() or "Activate" in t][:6])
         rendezvous, api = cli(app, "--option", "custom-rendezvous-server"), cli(app, "--option", "api-server")
         info("b: what Connect set", f"ID server {rendezvous!r} relay {cli(app, '--option', 'relay-server')!r} API {api!r} key matches: {cli(app, '--option', 'key') == key}")
-        check("b: Connect takes the console's address and shows the QR code to activate", api == CONSOLE and any(t.startswith("Activate this Companion") for t in texts), texts[:8])
+        # The pairing title above the QR code (nd-home-pairing-title)
+        check("b: Connect takes the console's address and shows the QR code to activate",
+              api == CONSOLE and "qr code" in texts and any(t.startswith("Your support team adds this computer") for t in texts), texts[:8])
         if api == CONSOLE:
             approve("after Connect")
             if approved:
