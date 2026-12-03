@@ -34,6 +34,40 @@ config_file() { # app name, file suffix
   find "$HOME/Library/Preferences" -maxdepth 2 -name "$1$2.toml" 2>/dev/null | head -n1
 }
 toml_value() { grep -E "^$2 = " "$1" 2>/dev/null | head -n1 | sed -E "s/^$2 = '?([^']*)'?$/\1/"; }
+# The key pair of a config file as a short hash: "none" for an empty or
+# missing key pair, "-" for a file that can't be read. Never the key itself;
+# root's file with sudo as the second argument.
+key_hash() { # config file, [sudo]
+  if [ "${2:-}" = sudo ]; then
+    sudo cat "$1" 2>/dev/null | key_hash /dev/stdin
+    return
+  fi
+  python3 -c "$KEY_HASH_PY" "$1"
+}
+KEY_HASH_PY="$(cat <<'PY'
+import hashlib, re, sys
+try:
+    text = open(sys.argv[1], encoding="utf-8").read()
+except OSError:
+    print("-")
+    sys.exit()
+start = re.search(r"^key_pair\s*=\s*", text, re.M)
+if not start:
+    print("none")
+    sys.exit()
+depth, end = 0, start.end()
+for i in range(start.end(), len(text)):
+    if text[i] == "[":
+        depth += 1
+    elif text[i] == "]":
+        depth -= 1
+        if depth == 0:
+            end = i + 1
+            break
+numbers = re.findall(r"\d+", text[start.end():end])
+print(hashlib.sha256(",".join(numbers).encode()).hexdigest()[:12] if numbers else "none")
+PY
+)"
 set_options() { # config2 file
   python3 - "$1" "$SERVER_HOST" "$KEY" <<'PY'
 import sys
@@ -128,7 +162,8 @@ start_app "$OLD_APP"
 OLD_ID="$("$OLD_APP/Contents/MacOS/NeoDesk Client" --get-id 2>/dev/null | tail -n1)"
 info "old Desktop ID" "$OLD_ID"
 check "old Desktop joins the server" joined "$OLD_ID"
-OLD_KEYPAIR="$(toml_value "$(config_file "NeoDesk Client" "")" key_pair | cut -c1-24)"
+old1="$(config_file "NeoDesk Client" "")"
+OLD_KEYPAIR="$(key_hash "$old1")"
 shots old-desktop "NeoDesk"
 quit_app "NeoDesk Client"
 
@@ -165,7 +200,8 @@ check "same ID after the update" test -n "$NEW_ID" -a "$NEW_ID" = "$OLD_ID"
 new1="$(config_file "NeoDesk Desktop" "")"
 new2="$(config_file "NeoDesk Desktop" 2)"
 info "new Desktop config" "$new1 | $new2"
-check "the config folder was carried over (key pair)" test -n "$OLD_KEYPAIR" -a "$(toml_value "$new1" key_pair | cut -c1-24)" = "$OLD_KEYPAIR"
+check "the old Desktop has a key pair" test "${#OLD_KEYPAIR}" = 12
+check "the config folder was carried over (key pair)" test "$(key_hash "$new1")" = "$OLD_KEYPAIR"
 check "same server after the update" grep -q "custom-rendezvous-server = '$SERVER_HOST'" "$new2"
 check "same server key after the update" grep -q "$KEY" "$new2"
 check "a setting of the old app is kept (rename-test-marker)" grep -q "rename-test-marker = 'kept'" "$new2"
@@ -243,6 +279,24 @@ fi
 check "no process of NeoDesk Client.app runs after the install" test -z "$(app_processes "NeoDesk Client")"
 check "the service runs from NeoDesk Desktop.app" sh -c "pgrep -fl 'NeoDesk Desktop.app/Contents/MacOS/service' | grep -q ."
 check "NeoDesk Desktop with its service joins the server" joined "$NEW_ID"
+# With the jobs running, the root service holds the device's key pair and
+# stored password and the person's files no longer do
+# (neodeskapp/neodesk#557). The person's settings keep the server through
+# that hand-over: 1.5.0's root service never ran, so the new one starts
+# without a config (neodeskapp/neodesk#642).
+ROOT_PREFS="/var/root/Library/Preferences/sk.neode.NeoDesk-Desktop"
+for _ in $(seq 1 30); do [ "$(key_hash "$new1")" = "none" ] && break; sleep 2; done
+check "service: the person's file no longer holds the key pair" test "$(key_hash "$new1")" = "none"
+check "service: the person's file holds no stored password" test -z "$(toml_value "$new1" password)"
+check "service: the old name's file no longer holds the key pair" test "$(key_hash "$old1")" = "none"
+check "service: the root service holds the key pair the computer had" test "$(key_hash "$ROOT_PREFS/NeoDesk Desktop.toml" sudo)" = "$OLD_KEYPAIR"
+check "service: the person's settings keep the server" grep -q "custom-rendezvous-server = '$SERVER_HOST'" "$new2"
+check "service: the person's settings keep the server key" grep -q "$KEY" "$new2"
+check "service: the root service has the server" sudo grep -q "custom-rendezvous-server = '$SERVER_HOST'" "$ROOT_PREFS/NeoDesk Desktop2.toml"
+check "service: a setting of the old app is kept (rename-test-marker)" grep -q "rename-test-marker = 'kept'" "$new2"
+SERVICE_ID="$("$NEW_APP/Contents/MacOS/NeoDesk Desktop" --get-id 2>/dev/null | tail -n1)"
+info "service: ID" "$SERVICE_ID"
+check "service: same ID with the service" test -n "$SERVICE_ID" -a "$SERVICE_ID" = "$OLD_ID"
 # The tray of the agent (--server): "Stop accepting connections" on macOS
 # too, through System Events like the app menu above. The server's
 # live_online says whether the computer is registered with it; last_online
@@ -266,6 +320,7 @@ items="$(tray "$agent_pid" "set names to name of every menu item of menu 1 of me
 screencapture -x "$OUT/tray-screen.png" || true
 osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
 info "tray: menu" "$items"
+check "tray: the menu doesn't say Not set up yet" sh -c "! printf '%s' \"$items\" | grep -q 'Not set up yet'"
 check "tray: the menu offers Stop accepting connections" sh -c "printf '%s' \"$items\" | grep -q 'Stop accepting connections'"
 tray "$agent_pid" "click menu item \"Stop accepting connections\" of menu 1 of menu bar item 1 of menu bar 2" > "$OUT/tray-stop.log"
 check "tray: paused, the server no longer sees the computer" live_becomes "$NEW_ID" false
