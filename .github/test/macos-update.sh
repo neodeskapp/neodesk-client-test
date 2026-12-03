@@ -277,6 +277,12 @@ info "tray: menu, paused" "$items"
 check "tray: paused, the menu offers Accept connections" sh -c "printf '%s' \"$items\" | grep -q 'Accept connections'"
 tray "$agent_pid" "click menu item \"Accept connections\" of menu 1 of menu bar item 1 of menu bar 2" > "$OUT/tray-accept.log"
 check "tray: Accept connections, the server sees the computer again" live_becomes "$NEW_ID" true
+# The apps' logs of the pause and the resume, the person's and root's
+mkdir -p "$OUT/tray-logs"
+cp -R "$HOME/Library/Logs/NeoDesk Desktop" "$OUT/tray-logs/person" 2>/dev/null || true
+sudo cp -R "/var/root/Library/Logs/NeoDesk Desktop" "$OUT/tray-logs/root" 2>/dev/null || true
+sudo chown -R "$(id -u)" "$OUT/tray-logs" 2>/dev/null || true
+info "tray: stop-service after Accept connections, person's and root's" "$(grep -h stop-service "$HOME/Library/Preferences/sk.neode.NeoDesk-Desktop/NeoDesk Desktop2.toml" 2>&1) / $(sudo grep -h stop-service "/var/root/Library/Preferences/sk.neode.NeoDesk-Desktop/NeoDesk Desktop2.toml" 2>&1)"
 shots daemon-after-install "NeoDesk"
 quit_app "NeoDesk Desktop"
 sudo launchctl bootout system "$DAEMON" >/dev/null 2>&1 || true
