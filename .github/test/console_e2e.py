@@ -782,11 +782,28 @@ def standing_by(read):
     return None
 
 
+def standing_clear(value):
+    """True when the app's neodesk-device-standing says nothing stands in
+    its way: empty, as apps up to NeoDesk Desktop 1.6.0-rc.2 and Companion
+    0.0.15 leave it, or only the note which device ID and server the server
+    approved (added_id, added_server), which later apps keep. Pending,
+    rejected, banned and a refused key all leave other fields."""
+    if value == "":
+        return True
+    if not value or not value.startswith("{"):
+        return False
+    try:
+        fields = json.loads(value)
+    except ValueError:
+        return False
+    return isinstance(fields, dict) and set(fields) <= {"added_id", "added_server"}
+
+
 def time_approval(prefix, device_id, activate, standing, waiting_in_window=None):
     """Approves the waiting device through activate() and times, from that
     call, (a) the server taking the device's key, so that it is online and
     takes sessions, and (b) the app saying it is approved: its
-    neodesk-device-standing empty and, where the window can be read
+    neodesk-device-standing clear (standing_clear) and, where the window can be read
     (waiting_in_window() is True or False), the window no longer waiting.
     Checks that (b) comes within APPROVED_WITHIN seconds."""
     # A device that waits: its own enrollment check has answered pending,
@@ -800,17 +817,17 @@ def time_approval(prefix, device_id, activate, standing, waiting_in_window=None)
     if not activate():
         return None
     keys = Until(lambda: KEYS is not None and KEYS.first(device_id, t0), t0, APPROVAL_WATCH, 0.5)
-    app = Until(lambda: standing() == "", t0, APPROVAL_WATCH, 1)
+    app = Until(lambda: standing_clear(standing()), t0, APPROVAL_WATCH, 1)
     window = Until(lambda: waiting_in_window() is False, t0, APPROVAL_WATCH, 1) if waiting_in_window else None
     to_app = app.result()
     to_window = window.result() if window else None
     to_online = KEYS.first(device_id, t0) - t0 if keys.result() is not None else None
     if window:
         said = max(to_app, to_window) if to_app is not None and to_window is not None else None
-        window_text = f"{seconds_text(to_window)} to the window ({seconds_text(to_app)} to {STANDING} empty)"
+        window_text = f"{seconds_text(to_window)} to the window ({seconds_text(to_app)} to {STANDING} clear)"
     else:
         said = to_app
-        window_text = f"{seconds_text(to_app)} to {STANDING} empty, which the window shows (the window itself is not read on this system)"
+        window_text = f"{seconds_text(to_app)} to {STANDING} clear, which the window shows (the window itself is not read on this system)"
     info(f"{prefix}: approval", f"{seconds_text(to_online)} to online, {window_text}")
     check(f"{prefix}: the app says it is approved within {APPROVED_WITHIN} s of Approve", said is not None and said <= APPROVED_WITHIN,
           f"{seconds_text(said)}; standing now {standing()!r}")
@@ -1182,10 +1199,10 @@ def win_silent_install(c):
     # option read here can still hold the answer before ({"signal":"pending"},
     # run 46908410839): give it APPROVED_WITHIN seconds, as an approval gets
     read_standing = lambda: standing_by(lambda option: cli(app, "--option", option))  # noqa: E731
-    cleared = Until(lambda: read_standing() == "", time.monotonic(), APPROVED_WITHIN)
+    cleared = Until(lambda: standing_clear(read_standing()), time.monotonic(), APPROVED_WITHIN)
     after = cleared.result()
     standing = read_standing()
-    check(f"e: the Companion does not say it waits ({STANDING} empty within {APPROVED_WITHIN} s)", after is not None, f"{seconds_text(after, APPROVED_WITHIN)}, now {standing!r}")
+    check(f"e: the Companion does not say it waits ({STANDING} clear within {APPROVED_WITHIN} s)", after is not None, f"{seconds_text(after, APPROVED_WITHIN)}, now {standing!r}")
     _, pending = c.json("GET", "/api/enrollment/pending")
     check("e: it does not wait for approval", device_id not in json.dumps(pending), json.dumps(pending)[:200])
     _, tokens = c.json("GET", "/api/panel/tokens")
