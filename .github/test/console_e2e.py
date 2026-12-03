@@ -9,10 +9,11 @@ main (test repo only). One part per job:
     win-companion  release import, quick support from the link's file with a
                    helper's session, the silent install from the console, and
                    the resource control rules the installed Companion applies
-    win-pair       a Companion installed by hand, paired with a code and
-                   approved from the console
-    win-connect    a Companion installed by hand, Connect with the console's
-                   address in its window, activated from the console
+    win-pair       a Companion installed by hand with its MSI and no SERVER,
+                   joined with an invite in the Companion's setup
+    win-connect    the Companion's program .exe started without installing:
+                   setup with an invite, the home under the note that it
+                   isn't installed, then Install, which keeps its ID
     linux-pair     the Companion's Linux files put in place by hand, joined
                    without a token, approved from the console
     mac            quick support from the link's disk image
@@ -776,6 +777,14 @@ def standing_by(read):
     reads back as this server's)."""
     value = read(STANDING)
     if value.startswith("{"):
+        # Since neodeskapp/neodesk#716 the app also keeps there that the
+        # server has added it (added_id, added_server); that alone is no
+        # waiting
+        try:
+            if all(k.startswith("added_") for k in json.loads(value)):
+                return ""
+        except ValueError:
+            pass
         return value
     if value == "" and read("key") == server_key():
         return ""
@@ -1323,9 +1332,43 @@ def join_link_needs_unlock(app, title):
     check("b: after Cancel the Companion keeps its server", before != "" and after == before, f"before {before!r} after {after!r}")
 
 
-def win_pair(c, portal):
-    """b: a Companion installed by hand, paired with a code from the console
-    and approved there."""
+def companion_setup_join(title, link, prefix):
+    """The Companion's setup (Connect to your support team): the invite link
+    typed in, Continue (and Continue anyway for the plain HTTP console),
+    then Done. True once the window says the computer is connected."""
+    texts = ui_dump(title, f"ui-{prefix}-setup.txt")
+    check(f"{prefix}: the window opens on the Companion's setup, without an ID, a password or a pairing code",
+          "Connect to your support team" in texts and "Invite link or code" in texts
+          and not any(t.startswith(("Your support team adds this computer", "Pair with")) for t in texts), texts[:10])
+    exit_code, out = ui("type", title, "Invite link or code", text=link)
+    info(f"{prefix}: the invite link typed into the setup", " ".join(out.split()))
+    info(f"{prefix}: click on Continue", " ".join(ui("click", title, "Continue")[1].split()))
+    time.sleep(4)
+    texts = ui_dump(title, f"ui-{prefix}-setup-continue.txt")
+    if "Continue anyway" in texts:
+        info(f"{prefix}: click on Continue anyway (the console runs on plain HTTP)", " ".join(ui("click", title, "Continue anyway")[1].split()))
+    joined = wait_for(lambda: any(t.startswith("This computer is now connected to") for t in ui_dump(title, f"ui-{prefix}-setup-joined.txt")), 90, 5)
+    shot(f"{prefix}-companion-joined")
+    check(f"{prefix}: the setup joins the server with the invite", bool(joined))
+    if joined:
+        info(f"{prefix}: click on Done", " ".join(ui("click", title, "Done")[1].split()))
+        time.sleep(4)
+    return bool(joined)
+
+
+def companion_tabs(title, file):
+    texts = ui_dump(title, file)
+    return texts, all(t in texts for t in ("Get help", "Messages", "My tickets"))
+
+
+NOT_INSTALLED = "Support can reach this computer only while this window is open."
+
+
+def win_pair(c, portal, invite):
+    """b: a Companion installed by hand with its MSI and no SERVER (no
+    install-time file): its window opens on the Companion's setup, an invite
+    joins it, and its home has Get help, Messages and My tickets without the
+    note of a Companion that isn't installed (#718)."""
     title = "NeoDesk Companion"
     name, digest = companion_asset("windows", "x86_64", "msi")
     url = next((i["url"] for i in portal.get("installers", []) if i.get("url", "").endswith(name)), "")
@@ -1336,6 +1379,7 @@ def win_pair(c, portal):
     exit_code, out = run(["msiexec", "/i", str(msi), "/qn", "/norestart", "/l*v", str(OUT / "companion-msi.log")], 600)
     app = PF / "NeoDesk Companion"
     check("b: the MSI installs NeoDesk Companion with its service", exit_code == 0 and bool(wait_for(lambda: service("NeoDesk Companion") == "Running", 120, 3)), f"msiexec exit {exit_code} service {service('NeoDesk Companion')}")
+    check("b: without SERVER the MSI writes no install-time file", not (app / "neodesk-install.txt").exists())
     time.sleep(8)
     device_id = cli(app, "--get-id")
     info("b: this computer's ID", device_id)
@@ -1343,122 +1387,92 @@ def win_pair(c, portal):
     time.sleep(15)
     titles = windows()
     check("b: the Companion's window says NeoDesk Companion", any(t.endswith(":" + title) for t in titles), titles)
-    shot("companion-before-pairing")
-    ui_dump(title, "ui-companion-before-pairing.txt")
+    shot("companion-before-join")
+    if companion_setup_join(title, invite["link"], "b"):
+        texts, tabs = companion_tabs(title, "ui-companion-home.txt")
+        shot("companion-home")
+        check("b: after the setup the window shows Get help, Messages and My tickets", tabs, texts[:12])
+        check("b: the installed app has no note that it isn't installed", NOT_INSTALLED not in texts and "Install" not in texts, texts[:12])
+    listed = wait_for(lambda: device_listed(c, device_id), 90, 3)
+    check("b: the Companion shows up in the console's device list", bool(listed), short(listed))
+    check("b: the app took the server from the invite (ID server, key)",
+          cli(app, "--option", "custom-rendezvous-server").startswith("127.0.0.1") and cli(app, "--option", "key") == server_key(),
+          f"ID server {cli(app, '--option', 'custom-rendezvous-server')} API {cli(app, '--option', 'api-server')}")
+    check("b: the server sees the Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    kill_tree(window.pid)
 
-    key = server_key()
-    for base, what in ((CONSOLE, "the console"), (API, "the API port")):
-        status, answer = fetch_json(base + "/api/server-key")
-        check(f"b: {what} answers /api/server-key, which the Companion's Connect reads", status == 200 and answer.get("key") == key, f"HTTP {status}")
-    status, code = c.json("POST", "/api/panel/pairing/codes", {"label": "e2e companion"})
-    check("b: the console makes a pairing code", status == 201 and bool(code.get("code")), f"HTTP {status} host {code.get('host')} expires in {code.get('expires_in')} fields {sorted(code)}")
-    status, host = c.json("GET", "/api/panel/pairing/host")
-    info("b: the address the pairing page tells people to type", host)
 
-    def standing():
-        return standing_by(lambda option: cli(app, "--option", option))
-
-    def waiting_in_window():
-        """True while the window says it waits for an admin, False once it
-        shows its page without that, None when it cannot be read."""
-        code_, out = ui("dump", title)
-        if code_ != 0 or "\tClose\t" not in out or len(out.splitlines()) < 6:
-            return None
-        return "Waiting for an admin" in out
-
-    approved = False
-
-    def approve(how):
-        """Approves the waiting Companion the way the console's QR scan
-        does, and times how soon the server and the app know."""
-        nonlocal approved
-        ui_dump(title, "ui-companion-waiting.txt")
-        approved = approve_waiting(c, "b", device_id, standing, waiting_in_window, how) is not None
-        status, _ = c.json("POST", "/api/agent-pairing/activate", {"device_id": device_id, "display_name": "E2E Companion"})
-        check("the old path /api/agent-pairing/activate is gone (console and CLI only)", status == 404, f"HTTP {status}")
-
-    # Connect in the window with the console's address, as the console's
-    # steps say ("enter this server's address"), then the activation the
-    # console does after it scanned the Companion's QR code.
-    with section("b: Connect with the console's address"):
-        if PART != "win-connect":
-            raise Skip
-        exit_code, out = ui("type", title, "Server address", text=CONSOLE)
-        info("b: the console's address typed into NeoDesk server", " ".join(out.split()))
-        exit_code, out = ui("click", title, "Connect")
-        info("b: click on Connect", " ".join(out.split()))
-        time.sleep(12)
-        shot("companion-connect")
-        texts = ui_dump(title, "ui-companion-connect.txt")
-        info("b: the window after Connect", [t for t in texts if "server" in t.lower() or "address" in t.lower() or "Activate" in t][:6])
-        rendezvous, api = cli(app, "--option", "custom-rendezvous-server"), cli(app, "--option", "api-server")
-        info("b: what Connect set", f"ID server {rendezvous!r} relay {cli(app, '--option', 'relay-server')!r} API {api!r} key matches: {cli(app, '--option', 'key') == key}")
-        # The pairing title above the QR code (nd-home-pairing-title)
-        check("b: Connect takes the console's address and shows the QR code to activate",
-              api == CONSOLE and "qr code" in texts and any(t.startswith("Your support team adds this computer") for t in texts), texts[:8])
-        if api == CONSOLE:
-            approve("after Connect")
-            if approved:
-                check("b: after Connect with the console's address and the activation, the server sees the Companion online", online(device_id, 150),
-                      f"Connect set the ID server to {rendezvous!r}; {short(peer(device_id), ('id', 'last_online', 'status_text', 'live_status'))}")
-    if PART == "win-connect":
+def win_program(c, portal):
+    """b: the Companion's program .exe from the release, started without
+    installing it (#718): the Companion's setup, an invite, the home with
+    Get help, Messages and My tickets under the note that support reaches
+    the computer only while the window is open, then Install, which installs
+    it as the Companion of that server with the same ID."""
+    title = "NeoDesk Companion"
+    invite = make_invite(c, "E2E program")
+    name, digest = companion_asset("windows", "x86_64", "exe")
+    url = next((i["url"] for i in portal.get("installers", []) if i.get("url", "").endswith(name)), "")
+    status, _, body = fetch(url) if url else (0, None, b"")
+    check("b: the console serves the Companion's program .exe from the imported release", status == 200 and sha256(body) == digest, f"HTTP {status} {url}")
+    if status != 200:
+        return
+    program = WORK / name
+    program.write_bytes(body)
+    app = PF / "NeoDesk Companion"
+    _, answer = c.json("GET", "/api/devices")
+    before_ids = {str(d.get("id")) for d in ((answer.get("data") or {}).get("devices") or answer.get("devices") or [])}
+    window = subprocess.Popen([str(program)])
+    time.sleep(20)
+    titles = windows()
+    check("b: the program's window says NeoDesk Companion", any(t.endswith(":" + title) for t in titles), titles)
+    shot("program-before-join")
+    if not companion_setup_join(title, invite["link"], "b"):
         kill_tree(window.pid)
         return
+    texts, tabs = companion_tabs(title, "ui-program-home.txt")
+    shot("program-home")
+    check("b: the program shows Get help, Messages and My tickets", tabs, texts[:12])
+    check("b: a note says support reaches the computer only while the window is open, with Install",
+          any(t.startswith(NOT_INSTALLED) for t in texts) and "Install" in texts, texts[:12])
+    for tab in ("Messages", "My tickets"):
+        info(f"b: click on {tab}", " ".join(ui("click", title, tab)[1].split()))
+        time.sleep(3)
+        tab_texts = ui_dump(title, f"ui-program-{tab.split()[-1].lower()}.txt")
+        check(f"b: the note stays above {tab}", any(t.startswith(NOT_INSTALLED) for t in tab_texts), tab_texts[:10])
+    check("b: nothing is installed by the start", not app.exists() and not service("NeoDesk Companion"),
+          f"folder {app.exists()} service {service('NeoDesk Companion')!r}")
+    _, answer = c.json("GET", "/api/devices")
+    after_ids = {str(d.get("id")) for d in ((answer.get("data") or {}).get("devices") or answer.get("devices") or [])}
+    new_ids = sorted(after_ids - before_ids)
+    device_id = new_ids[0] if len(new_ids) == 1 else ""
+    info("b: the program's ID, the device the join added", f"{device_id} (new: {new_ids})")
+    _, detail = c.json("GET", f"/api/onboard/invites/{invite['invite']['id']}")
+    check("b: the invite names the program's computer", bool(device_id) and device_id in json.dumps(detail), json.dumps(detail)[:300])
+    check("b: the program is online at the server before the install", bool(device_id) and online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
 
-    # In the window: Set up by hand, Pair with code, then the server's
-    # address and the code, as the console's page tells people.
-    paired_in_window = False
-    with section("b: the pairing code typed into the Companion"):
-        info("b: click on Set up by hand", ui_click(title, "Set up by hand", 229, 122))
-        time.sleep(5)
-        shot("companion-set-up-by-hand")
-        texts = ui_dump(title, "ui-companion-set-up.txt")
-        if not any(t.startswith("Pair with") for t in texts):
-            # With a server set the home page has no Set up by hand: Settings, Server.
-            info("b: click on Settings", " ".join(ui("click", title, "Settings")[1].split()))
-            time.sleep(4)
-            info("b: click on Server", " ".join(ui("click", title, "Server")[1].split()))
-            time.sleep(4)
-            shot("companion-settings-server")
-            texts = ui_dump(title, "ui-companion-settings-server.txt")
-        if any(t.startswith("Pair with") for t in texts):
-            exit_code, out = ui("click", title, "Pair with*")
-            info("b: click on Pair with code", " ".join(out.split()))
-            time.sleep(4)
-            shot("companion-pair-dialog")
-            ui_dump(title, "ui-companion-pair-dialog.txt")
-            # The dialog starts in its Server field.
-            steps = [ui("text", title, text="127.0.0.1"), ui("keys", title, text="{TAB}"), ui("text", title, text=code["code"]), ui("keys", title, text="{ENTER}")]
-            info("b: server address and code typed into the dialog", " | ".join(" ".join(out.split()) for _, out in steps))
-            time.sleep(12)
-            shot("companion-pair-result")
-            texts = ui_dump(title, "ui-companion-pair-result.txt")
-            paired_in_window = any(t.startswith("Paired") for t in texts)
-            check("b: the Companion takes the server address and the pairing code: its window says Paired", paired_in_window, [t for t in texts if "air" in t or "code" in t.lower()][:6])
-            ui("keys", title, text="{ESC}")
-            time.sleep(2)
-            if paired_in_window:
-                locked_after_pairing(title)
-                join_link_needs_unlock(app, title)
-            info("b: back to the home page", " ".join(ui("click", title, "Back")[1].split()))
-        else:
-            info("b: no Pair with code in the window", "the code was not typed into the app")
-    if paired_in_window:
-        status, codes = c.json("GET", "/api/panel/pairing/codes")
-        check("b: the code is used up", code["id"] not in json.dumps(codes), json.dumps(codes)[:200])
-        check("b: the app took the server from the pairing (ID server, key)", cli(app, "--option", "custom-rendezvous-server").startswith("127.0.0.1") and cli(app, "--option", "key") == key,
-              f"ID server {cli(app, '--option', 'custom-rendezvous-server')} API {cli(app, '--option', 'api-server')}")
-    else:
-        # What the pairing sets, through the app's own command line.
-        for option, value in (("custom-rendezvous-server", "127.0.0.1"), ("relay-server", "127.0.0.1"), ("api-server", API), ("key", key)):
-            cli(app, "--option", option, value)
-        info("b: server set through neodesk.exe --option instead", cli(app, "--option", "custom-rendezvous-server"))
-    if not approved:
-        approve("after the pairing")
-    check("b: the server sees the paired Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
-    shot("companion-paired")
-    ui_dump(title, "ui-companion-paired.txt")
+    with section("b: Install in the program's window"):
+        info("b: click on Install", " ".join(ui("click", title, "Install")[1].split()))
+        installed = wait_for(lambda: service("NeoDesk Companion") == "Running" and (app / "neodesk.exe").exists(), 300, 5)
+        check("b: Install installs NeoDesk Companion with its service", bool(installed), f"service {service('NeoDesk Companion')!r} folder {app.exists()}")
+        if not installed:
+            kill_tree(window.pid)
+            return
+        text = (app / "neodesk-install.txt").read_text(encoding="utf-8", errors="replace") if (app / "neodesk-install.txt").exists() else ""
+        info("b: neodesk-install.txt", text)
+        check("b: the install-time file makes it the Companion of this server, with no token",
+              "companion=Y" in text and "127.0.0.1" in text and "token=" not in text and "admission=" not in text)
+        time.sleep(15)
+        check("b: the installed Companion keeps the program's ID", cli(app, "--get-id") == device_id, f"{cli(app, '--get-id')} was {device_id}")
+        titles = windows()
+        check("b: the program closed and the installed window opened", any(t.endswith(":" + title) for t in titles) and window.poll() is not None, titles)
+        texts = ui_dump(title, "ui-program-installed.txt")
+        shot("program-installed")
+        check("b: the installed window says it is installed", any(t.startswith("The app is installed.") for t in texts), texts[:10])
+        check("b: the server sees the installed Companion online", online(device_id, 180), short(peer(device_id), ("id", "last_online", "hostname")))
     kill_tree(window.pid)
+    for line in processes():
+        if "neodesk.exe" in line and "Program Files" not in line:
+            kill_tree(line.split("/", 1)[0])
 
 
 # --- Linux ---------------------------------------------------------------
@@ -2656,9 +2670,12 @@ def main():
         elif PART == "mac-pair":
             with section("b: a Companion on macOS waits for approval"):
                 mac_pair(c, portal)
+        elif PART == "win-connect":
+            with section("b: the Companion's program started without installing"):
+                win_program(c, portal)
         elif PAIRING:
-            with section("b: pairing a Companion"):
-                win_pair(c, portal)
+            with section("b: a Companion installed by hand joins with an invite"):
+                win_pair(c, portal, invite)
     finally:
         keep_app_logs()
         if WINDOWS:
