@@ -97,7 +97,9 @@ mkdir -p "$RUNNER_TEMP/server"
 start_server() { # database name. Desktop and the Companion derive the same ID from
   # the machine, so each gets a server of its own (same key), as on two computers.
   pkill -f "$SERVER_BIN" 2>/dev/null || true; sleep 2
-  (cd "$RUNNER_TEMP/server" && METRICS_PUBLIC=Y nohup "$SERVER_BIN" -init-admin-pass "$ADMIN_PASS" \
+  # Servers since 4.0 start a fresh install in managed enrollment, where a
+  # new device waits for approval; these tests join without one.
+  (cd "$RUNNER_TEMP/server" && METRICS_PUBLIC=Y ENROLLMENT_MODE=open nohup "$SERVER_BIN" -init-admin-pass "$ADMIN_PASS" \
     -db "./$1.sqlite3" -key-file ./id_ed25519 >> server.log 2>&1 &)
   for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:21114/api/health >/dev/null 2>&1 && break; sleep 1; done
 }
