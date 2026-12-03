@@ -1629,6 +1629,7 @@ def mac_quick_support(c, support, label):
         return
     image = WORK / name
     image.write_bytes(body)
+    mac_notarised("d: the link's disk image", image, image)
     mount = WORK / "quick-support-image"
     exit_code, out = run(["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount), str(image)], 120)
     apps = sorted(p.name for p in mount.glob("*.app"))
@@ -2012,6 +2013,25 @@ def mac_bundle_programs(dmg):
         run(["hdiutil", "detach", str(mnt), "-force"], 120)
 
 
+def mac_notarised(prefix, target, build):
+    """The notarised build (MAC_NOTARISED yes, or auto when the build is
+    Developer ID signed): target must be Developer ID signed by the build's
+    team, notarised and stapled (macos-notarised.sh)."""
+    helper = str(HERE / "macos-notarised.sh")
+    _, team = run(["bash", helper, "team", str(build)], 300)
+    team = team.strip().splitlines()[-1] if team.strip() else ""
+    if not team:
+        if os.environ.get("MAC_NOTARISED", "auto") == "yes":
+            check(f"{prefix}: the new build is Developer ID signed", False, Path(build).name)
+        else:
+            info(f"{prefix}: the new build is not Developer ID signed, notarisation not checked", Path(build).name)
+        return
+    code, out = run(["bash", helper, "check", str(target), team], 300)
+    (OUT / f"notarised-{re.sub(r'[^A-Za-z0-9]+', '-', prefix)}.txt").write_text(out, encoding="utf-8")
+    check(f"{prefix}: notarised and stapled, team {team}", code == 0, [line for line in out.splitlines() if line.startswith("FAIL")][:4])
+
+
+
 def mac_install_dmg(dmg):
     """Copies the dmg's NeoDesk Companion.app to /Applications, as a person
     does from Finder."""
@@ -2130,6 +2150,8 @@ def mac_update_generic(c):
     now = {option: mac_app("--option", option) for option in SERVER_OPTIONS}
     check(f"{prefix}: the Companion keeps its server settings", now == settings and now.get("key") == server_key(), f"before {settings} after {now}")
     check(f"{prefix}: the server sees the updated Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    if new_dmg:
+        mac_notarised(f"{prefix}: the Companion the root service installed", MAC_APP, release_dir(COMPANION_NEXT_TAG) / new_dmg["name"])
     info(f"{prefix}: processes after the update", mac_processes())
     info(f"{prefix}: the root service's log about the update", mac_root_log_lines())
     info(f"{prefix}: the part", f"{(time.monotonic() - t_start) / 60:.1f} min")

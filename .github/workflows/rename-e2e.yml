@@ -51,6 +51,9 @@ on:
       console_builds:
         description: "console: runs serves the Companion of companion_run (its signed release bundle) and the published desktop-v1.6.0-rc.1 of source_repo through the stand-in, checked with the server's built-in keys; test serves this repository's test releases companion-v0.0.13 and desktop-v1.6.0-rc.1, which have to be published here first (empty: runs, or release_repo's releases when that is set)"
         default: ""
+      mac_notarised:
+        description: "macOS: yes when the new builds must be Developer ID signed and notarised; auto checks the notarisation of the installed apps when the builds are signed"
+        default: auto
       console_matrix:
         description: "console: the parts to run, as a JSON list"
         default: >-
@@ -71,6 +74,9 @@ permissions:
 env:
   GH_TOKEN: ${{ github.token }}
   SRC: ${{ inputs.source_repo }}
+  # macos-notarised.sh: whether the installed macOS apps must be the
+  # notarised builds
+  MAC_NOTARISED: ${{ inputs.mac_notarised }}
 
 jobs:
   server-darwin:
@@ -503,6 +509,7 @@ jobs:
         env:
           OUT: ${{ github.workspace }}/out
           NEW_SRC: ${{ github.workspace }}/new-src
+          HERE: ${{ github.workspace }}/.github/test
         run: |
           export NEW_DMG="$(find "$PWD/new-desktop" -name '*.dmg' | head -n1)"
           bash .github/test/macos-updater.sh

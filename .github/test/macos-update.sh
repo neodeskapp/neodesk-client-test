@@ -29,6 +29,27 @@ shots() { # prefix, owner filter
     info "$prefix window $n" "owner=$owner title=$title $bounds"
   done < <(windows "$filter")
 }
+# The notarised build (MAC_NOTARISED yes, or auto when the build is Developer
+# ID signed): the app left in /Applications must still be the Developer ID
+# signed, notarised and stapled one of the build's team.
+notarised() { # name, installed app or dmg, the build it came from
+  local name="$1" target="$2" build="$3" team log
+  team="$(bash "$HERE/macos-notarised.sh" team "$build")"
+  if [ -z "$team" ]; then
+    if [ "${MAC_NOTARISED:-auto}" = yes ]; then
+      record FAIL "$name: the new build is Developer ID signed" "$(basename "$build")"
+    else
+      info "$name: the new build is not Developer ID signed, notarisation not checked" "$(basename "$build")"
+    fi
+    return 0
+  fi
+  log="$OUT/notarised-$(printf '%s' "$name" | tr -c 'A-Za-z0-9' '-').txt"
+  if bash "$HERE/macos-notarised.sh" check "$target" "$team" > "$log" 2>&1; then
+    record PASS "$name: notarised and stapled, team $team"
+  else
+    record FAIL "$name: notarised and stapled, team $team" "$(grep FAIL "$log" | tr '\n' ' ')"
+  fi
+}
 plist() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null; }
 config_file() { # app name, file suffix
   find "$HOME/Library/Preferences" -maxdepth 2 -name "$1$2.toml" 2>/dev/null | head -n1
@@ -279,6 +300,9 @@ fi
 check "no process of NeoDesk Client.app runs after the install" test -z "$(app_processes "NeoDesk Client")"
 check "the service runs from NeoDesk Desktop.app" sh -c "pgrep -fl 'NeoDesk Desktop.app/Contents/MacOS/service' | grep -q ."
 check "NeoDesk Desktop with its service joins the server" joined "$NEW_ID"
+new_dmg="$(ls "$NEW_DESKTOP"/neodesk-*-"$ARCH".dmg | head -n1)"
+notarised "the new Desktop dmg" "$new_dmg" "$new_dmg"
+notarised "Desktop after the update, with its service" "$NEW_APP" "$new_dmg"
 # With the jobs running, the root service holds the device's key pair and
 # stored password and the person's files no longer do
 # (neodeskapp/neodesk#557). The person's settings keep the server through
@@ -402,6 +426,7 @@ nc2="$(config_file "NeoDesk Companion" 2)"
 check "Companion config carried over (key pair)" test "${#OLDC_KEYPAIR}" = 12 -a "$(key_hash "$nc1")" = "$OLDC_KEYPAIR"
 check "Companion keeps its server" grep -q "custom-rendezvous-server = '$SERVER_HOST'" "$nc2"
 check "NeoDesk Companion joins the server" joined "$NEWC_ID"
+notarised "Companion after the update" "$NEW_C" "$NEW_COMPANION"
 check "no process of the old Companion bundle runs" test -z "$(app_processes "NeoDesk Support Agent")"
 check "the old bundle NeoDesk Support Agent.app is gone" test ! -e "$OLD_C"
 info "installed Companion settings" "$(options_of "$nc2")"

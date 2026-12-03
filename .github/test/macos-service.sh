@@ -14,6 +14,27 @@ RESULTS="$OUT/results.txt"
 record() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" | tee -a "$RESULTS"; }
 check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then record PASS "$name"; else record FAIL "$name"; fi; }
 info() { record INFO "$1" "${2:-}"; }
+# The notarised build (MAC_NOTARISED yes, or auto when the build is Developer
+# ID signed): the app left in /Applications must still be the Developer ID
+# signed, notarised and stapled one of the build's team.
+notarised() { # name, installed app or dmg, the build it came from
+  local name="$1" target="$2" build="$3" team log
+  team="$(bash "$HERE/macos-notarised.sh" team "$build")"
+  if [ -z "$team" ]; then
+    if [ "${MAC_NOTARISED:-auto}" = yes ]; then
+      record FAIL "$name: the new build is Developer ID signed" "$(basename "$build")"
+    else
+      info "$name: the new build is not Developer ID signed, notarisation not checked" "$(basename "$build")"
+    fi
+    return 0
+  fi
+  log="$OUT/notarised-$(printf '%s' "$name" | tr -c 'A-Za-z0-9' '-').txt"
+  if bash "$HERE/macos-notarised.sh" check "$target" "$team" > "$log" 2>&1; then
+    record PASS "$name: notarised and stapled, team $team"
+  else
+    record FAIL "$name: notarised and stapled, team $team" "$(grep FAIL "$log" | tr '\n' ' ')"
+  fi
+}
 DAEMON=/Library/LaunchDaemons/sk.neode.neodesk_service.plist
 AGENT=/Library/LaunchAgents/sk.neode.neodesk_server.plist
 USER_NAME="$(id -un)"
@@ -131,6 +152,7 @@ check "update: the old bundle is removed" test ! -e "/Applications/NeoDesk Clien
 check "update: no process of the old bundle runs" sh -c "! pgrep -fl 'NeoDesk Client.app/Contents/MacOS/' | grep -q ."
 check "update: the service runs from NeoDesk Desktop.app" service_runs "/Applications/NeoDesk Desktop.app"
 check "update: the agent runs from NeoDesk Desktop.app" sh -c "pgrep -fl 'NeoDesk Desktop.app/Contents/MacOS/NeoDesk Desktop --server' | grep -q ."
+notarised "update: NeoDesk Desktop.app" "/Applications/NeoDesk Desktop.app" "$NEW_DMG"
 uninstall_jobs
 
 echo "== results"; cat "$RESULTS"
