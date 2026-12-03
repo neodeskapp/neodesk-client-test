@@ -88,10 +88,16 @@ $publicDesktop = "$env:PUBLIC\Desktop"
 
 # The server of the release the consoles run today.
 $env:METRICS_PUBLIC = 'Y'
+# Servers since 4.0 start a fresh install in managed enrollment, where a
+# new device waits for approval; these tests join without one.
+$env:ENROLLMENT_MODE = 'open'
 $srv = Join-Path $env:RUNNER_TEMP 'server'; New-Item -ItemType Directory -Force -Path $srv | Out-Null
 $adminPass = "Rename-Test-$(Get-Random)"
-Start-Process -WindowStyle Hidden -FilePath $env:SERVER_EXE -WorkingDirectory $srv -ArgumentList @('-init-admin-pass', $adminPass, '-db', 'db.sqlite3', '-key-file', 'id_ed25519') -RedirectStandardOutput (Join-Path $srv 'out.log') -RedirectStandardError (Join-Path $srv 'err.log')
-for ($i = 0; $i -lt 30; $i++) { try { Invoke-RestMethod http://127.0.0.1:21114/api/health | Out-Null; break } catch { Start-Sleep 1 } }
+function Start-Server($db) { # a database of its own, the same key
+  Start-Process -WindowStyle Hidden -FilePath $env:SERVER_EXE -WorkingDirectory $srv -ArgumentList @('-init-admin-pass', $adminPass, '-db', "$db.sqlite3", '-key-file', 'id_ed25519') -RedirectStandardOutput (Join-Path $srv "$db-out.log") -RedirectStandardError (Join-Path $srv "$db-err.log")
+  for ($i = 0; $i -lt 30; $i++) { try { Invoke-RestMethod http://127.0.0.1:21114/api/health | Out-Null; break } catch { Start-Sleep 1 } }
+}
+Start-Server 'desktop'
 Check 'server answers /api/health' { Invoke-RestMethod http://127.0.0.1:21114/api/health }
 $key = (Get-Content (Join-Path $srv 'id_ed25519.pub') -Raw).Trim()
 Info 'server key' $key
@@ -202,6 +208,17 @@ $plain = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindo
 Info 'Companion exe under its release name, no link' ($plain -join '; ')
 Shot 'companion-uninstalled'
 Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'NeoDesk-Companion*' -or $_.Path -like "$env:RUNNER_TEMP*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+
+# Desktop and the Companion derive the same ID from the machine, each with
+# a key pair of its own. A 4.0 server keeps the key it took first for an ID
+# and rejects the other's (PK mismatch), so the Companion gets a server of
+# its own while Desktop is stopped, as on two computers.
+Stop-Service 'NeoDesk Desktop' -Force -ErrorAction SilentlyContinue
+Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith("$newDir\") } | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($env:SERVER_EXE)) -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep 3
+Start-Server 'companion'
+Check 'the Companion server answers /api/health' { Invoke-RestMethod http://127.0.0.1:21114/api/health }
 
 # --- Companion: Support Agent 0.0.12 MSI (silent install) -> NeoDesk Companion MSI ---
 $oldC = Get-ChildItem $env:OLD -Filter 'NeoDesk-Support-*-x64.msi' | Select-Object -First 1

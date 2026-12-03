@@ -48,7 +48,9 @@ join_once() { # name, id
 
 mkdir -p "$RUNNER_TEMP/server"
 ADMIN_PASS="Rename-Test-$RANDOM"
-(cd "$RUNNER_TEMP/server" && METRICS_PUBLIC=Y nohup "$SERVER_BIN" -init-admin-pass "$ADMIN_PASS" \
+# Servers since 4.0 start a fresh install in managed enrollment, where a
+# new device waits for approval; these tests join without one.
+(cd "$RUNNER_TEMP/server" && METRICS_PUBLIC=Y ENROLLMENT_MODE=open nohup "$SERVER_BIN" -init-admin-pass "$ADMIN_PASS" \
   -db ./db.sqlite3 -key-file ./id_ed25519 > server.log 2>&1 &)
 for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:21114/api/health >/dev/null 2>&1 && break; sleep 1; done
 check "server answers /api/health" curl -fsS http://127.0.0.1:21114/api/health
@@ -73,7 +75,17 @@ info "old ID" "$OLD_ID"
 info "root config folders before" "$(sudo ls /root/.config | tr '\n' ' ')"
 join_once "old Desktop" "$OLD_ID"
 
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$new_deb" > "$OUT/apt-new.log" 2>&1
+# An artifact-only build is versioned <version>~dev.<run>, which sorts below
+# a release candidate of the same version (1.6.0~dev.264 < 1.6.0~rc.1), so
+# apt refuses it as a downgrade. The release it stands in for sorts above,
+# so the update from a candidate installs it over the old one anyway.
+downgrade=""
+old_version="$(dpkg -s neodesk 2>/dev/null | sed -n 's/^Version: //p')"
+if dpkg --compare-versions "$(dpkg-deb -f "$new_deb" Version)" lt "$old_version"; then
+  info "the build sorts below the installed $old_version (artifact-only build), installed with --allow-downgrades"
+  downgrade="--allow-downgrades"
+fi
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $downgrade "$new_deb" > "$OUT/apt-new.log" 2>&1
 check "apt updates neodesk in place" sh -c "dpkg -s neodesk | grep -q '^Version: $(dpkg-deb -f "$new_deb" Version)'"
 check "one neodesk package installed" test "$(dpkg -l | awk '$2 ~ /^neodesk/ {print $2}' | wc -l)" -eq 1
 check "neodesk.service runs after the update" systemctl is-active --quiet neodesk
@@ -116,6 +128,7 @@ rpm_test() { # image, old rpm, new rpm, installer
     old_id=\$(neodesk --get-id 2>/dev/null | tail -n1)
     $tool /new/$(basename "$new") >/dev/null 2>&1 || echo 'new install failed'
     echo \"packages=\$(rpm -qa 'neodesk*' | tr '\n' ' ')\"
+    echo \"new_package=\$(rpm -qp /new/$(basename "$new") 2>/dev/null)\"
     echo \"name=\$(grep '^Name=' /usr/share/applications/neodesk.desktop)\"
     echo \"old_id=\$old_id new_id=\$(neodesk --get-id 2>/dev/null | tail -n1)\"
     echo \"server=\$(neodesk --option custom-rendezvous-server 2>/dev/null | tail -n1)\"
@@ -125,13 +138,14 @@ rpm_test() { # image, old rpm, new rpm, installer
   local log="$OUT/rpm-$tag.log"
   info "$image" "$(tr '\n' ';' < "$log")"
   check "$image: one neodesk package after the update" sh -c "grep -q '^packages=neodesk-[^ ]* \$' '$log'"
+  check "$image: the new package is the one installed" sh -c "p=\$(sed -n 's/^new_package=//p' '$log'); [ -n \"\$p\" ] && grep -qx \"packages=\$p \" '$log'"
   check "$image: launcher entry says NeoDesk Desktop" grep -q '^name=Name=NeoDesk Desktop$' "$log"
   check "$image: same ID" sh -c "grep -Eq '^old_id=([0-9]+) new_id=\\1\$' '$log'"
   check "$image: same server" grep -q '^server=127.0.0.1$' "$log"
   check "$image: setting kept" grep -q '^marker=kept$' "$log"
 }
 rpm_test fedora:40 "$(ls "$OLD"/neodesk-*-linux-x86_64.rpm | head -n1)" "$(ls "$NEW_DESKTOP"/neodesk-*x86_64.rpm | grep -v suse | head -n1)" "dnf install -y -q"
-rpm_test opensuse/leap:15.6 "$(ls "$OLD"/neodesk-*-linux-x86_64-suse.rpm | head -n1)" "$(ls "$NEW_DESKTOP"/neodesk-*x86_64-suse.rpm | head -n1)" "zypper --non-interactive --no-gpg-checks install --allow-unsigned-rpm"
+rpm_test opensuse/leap:15.6 "$(ls "$OLD"/neodesk-*-linux-x86_64-suse.rpm | head -n1)" "$(ls "$NEW_DESKTOP"/neodesk-*x86_64-suse.rpm | head -n1)" "zypper --non-interactive --no-gpg-checks install --allow-unsigned-rpm --oldpackage"
 
 # --- The Companion's tarball: its deb, unpacked as the release does ---
 x="$(mktemp -d)"; mkdir -p "$x/root"; dpkg-deb -x "$NEW_COMPANION_DEB" "$x/root"

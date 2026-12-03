@@ -92,6 +92,9 @@ function Leftovers($kind) {
 }
 
 # The server, as the console runs it.
+# Servers since 4.0 start a fresh install in managed enrollment, where a
+# new device waits for approval; these tests join without one.
+$env:ENROLLMENT_MODE = 'open'
 $srv = Join-Path $env:RUNNER_TEMP 'server'; New-Item -ItemType Directory -Force -Path $srv | Out-Null
 $adminPass = "Installer-Test-$(Get-Random)"
 Start-Process -WindowStyle Hidden -FilePath $env:SERVER_EXE -WorkingDirectory $srv -ArgumentList @('-init-admin-pass', $adminPass, '-db', 'db.sqlite3', '-key-file', 'id_ed25519') -RedirectStandardOutput (Join-Path $srv 'out.log') -RedirectStandardError (Join-Path $srv 'err.log')
