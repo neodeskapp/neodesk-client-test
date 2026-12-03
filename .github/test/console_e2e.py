@@ -777,6 +777,14 @@ def standing_by(read):
     reads back as this server's)."""
     value = read(STANDING)
     if value.startswith("{"):
+        # Since neodeskapp/neodesk#716 the app also keeps there that the
+        # server has added it (added_id, added_server); that alone is no
+        # waiting
+        try:
+            if all(k.startswith("added_") for k in json.loads(value)):
+                return ""
+        except ValueError:
+            pass
         return value
     if value == "" and read("key") == server_key():
         return ""
