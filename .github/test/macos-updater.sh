@@ -6,7 +6,8 @@
 # release on GitHub, check it and swap the app by itself after the service
 # starts. With Install updates automatically off it must leave the app alone.
 # Env: NEW_DMG (the dev build), NEW_SRC (source checkout of its commit),
-# TARGET (the release version Beta should reach), OUT.
+# TARGET (the release version Beta should reach), OUT, HERE (this folder),
+# MAC_NOTARISED (yes, or auto: check the notarisation of a signed build).
 set -u
 mkdir -p "$OUT"
 RESULTS="$OUT/results.txt"
@@ -14,6 +15,27 @@ RESULTS="$OUT/results.txt"
 record() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" | tee -a "$RESULTS"; }
 check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then record PASS "$name"; else record FAIL "$name"; fi; }
 info() { record INFO "$1" "${2:-}"; }
+# The notarised build (MAC_NOTARISED yes, or auto when the build is Developer
+# ID signed): the app left in /Applications must still be the Developer ID
+# signed, notarised and stapled one of the build's team.
+notarised() { # name, installed app or dmg, the build it came from
+  local name="$1" target="$2" build="$3" team log
+  team="$(bash "$HERE/macos-notarised.sh" team "$build")"
+  if [ -z "$team" ]; then
+    if [ "${MAC_NOTARISED:-auto}" = yes ]; then
+      record FAIL "$name: the new build is Developer ID signed" "$(basename "$build")"
+    else
+      info "$name: the new build is not Developer ID signed, notarisation not checked" "$(basename "$build")"
+    fi
+    return 0
+  fi
+  log="$OUT/notarised-$(printf '%s' "$name" | tr -c 'A-Za-z0-9' '-').txt"
+  if bash "$HERE/macos-notarised.sh" check "$target" "$team" > "$log" 2>&1; then
+    record PASS "$name: notarised and stapled, team $team"
+  else
+    record FAIL "$name: notarised and stapled, team $team" "$(grep FAIL "$log" | tr '\n' ' ')"
+  fi
+}
 APP="/Applications/NeoDesk Desktop.app"
 BIN="$APP/Contents/MacOS/NeoDesk Desktop"
 DAEMON=/Library/LaunchDaemons/sk.neode.neodesk_service.plist
@@ -87,6 +109,7 @@ sleep 15
 START="$(bundle_build)"
 info "installed bundle version / binary / app version" "$(bundle_version) / $START / $(app_version)"
 check "the service runs" sh -c "pgrep -fl '$APP/Contents/MacOS/service' | grep -q ."
+notarised "the dev build installed with its service" "$APP" "$NEW_DMG"
 set_opt updater-test-marker kept
 
 # Beta with Install updates automatically off: no update.
@@ -120,6 +143,9 @@ if [ "$updated" = 1 ]; then
   check "the channel stays Beta" test "$(opt update-channel)" = beta
   check "a setting is kept" test "$(opt updater-test-marker)" = kept
   check "no backup bundle is left" test ! -e "$APP.bak"
+  # The release it reached may be signed differently from the dev build.
+  info "signature after the update" "$(codesign -dvv "$APP" 2>&1 | grep -E '^(Authority|TeamIdentifier|Signature)=' | head -n 3 | tr '\n' ' ')"
+  check "the updated app's signature verifies" codesign --verify --deep --strict "$APP"
 fi
 info "temp folders left" "$(ls -d /tmp/.rustdesk* /tmp/.neodesk* 2>/dev/null | tr '\n' ' ')"
 

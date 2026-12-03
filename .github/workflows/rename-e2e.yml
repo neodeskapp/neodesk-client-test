@@ -51,6 +51,9 @@ on:
       console_builds:
         description: "console: runs serves the Companion of companion_run (its signed release bundle) and the published desktop-v1.6.0-rc.1 of source_repo through the stand-in, checked with the server's built-in keys; test serves this repository's test releases companion-v0.0.13 and desktop-v1.6.0-rc.1, which have to be published here first (empty: runs, or release_repo's releases when that is set)"
         default: ""
+      mac_notarised:
+        description: "macOS: yes when the new builds must be Developer ID signed and notarised; auto checks the notarisation of the installed apps when the builds are signed"
+        default: auto
       console_matrix:
         description: "console: the parts to run, as a JSON list"
         default: >-
@@ -71,6 +74,9 @@ permissions:
 env:
   GH_TOKEN: ${{ github.token }}
   SRC: ${{ inputs.source_repo }}
+  # macos-notarised.sh: whether the installed macOS apps must be the
+  # notarised builds
+  MAC_NOTARISED: ${{ inputs.mac_notarised }}
 
 jobs:
   server-darwin:
@@ -503,6 +509,7 @@ jobs:
         env:
           OUT: ${{ github.workspace }}/out
           NEW_SRC: ${{ github.workspace }}/new-src
+          HERE: ${{ github.workspace }}/.github/test
         run: |
           export NEW_DMG="$(find "$PWD/new-desktop" -name '*.dmg' | head -n1)"
           bash .github/test/macos-updater.sh
@@ -549,11 +556,14 @@ jobs:
           # Quick support needs the console's API, not its pages: the binary embeds an empty web app.
           mkdir -p console/webui/dist
           [ -n "$(ls -A console/webui/dist)" ] || echo '<!doctype html><title>NeoDesk</title>' > console/webui/dist/index.html
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -o ../../neodesk-server-darwin-arm64 .
+          # Apple silicon and Intel runners
+          for arch in arm64 amd64; do
+            CGO_ENABLED=0 GOOS=darwin GOARCH=$arch go build -trimpath -o "../../neodesk-server-darwin-$arch" .
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: neodesk-console-server-darwin
-          path: neodesk-server-darwin-arm64
+          path: neodesk-server-darwin-*
 
   # The server under test built from console_server_ref, for a branch that
   # has no release yet, with the console's web app embedded as the
@@ -638,7 +648,11 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then suffix=windows-amd64.exe; fi
           if [ "$RUNNER_OS" = macOS ]; then
             gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n neodesk-console-server-darwin -D server-new
-            mkdir -p server-old && cp server-new/neodesk-server-darwin-arm64 server-old/
+            # Only this runner's own, so server-new holds one binary
+            arch=arm64
+            if [ "$(uname -m)" = x86_64 ]; then arch=amd64; fi
+            find server-new -type f ! -name "neodesk-server-darwin-$arch" -delete
+            mkdir -p server-old && cp "server-new/neodesk-server-darwin-$arch" server-old/
           else
             if [ -n "$SERVER_REF" ]; then
               gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n neodesk-console-server-built -D server-built
