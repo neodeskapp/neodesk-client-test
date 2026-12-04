@@ -3698,6 +3698,38 @@ def win_rdp(c):
     info("r: refusals in the service log", log.count(IPC_REFUSED))
     shot("rdp-end")
 
+def mac_move():
+    """v: a Companion of companion_run (before neodeskapp/neodesk#812, on the
+    launchd jobs and sockets it shares with Desktop) with its root service,
+    then companion_run_next's bundle put in its place and the jobs restarted,
+    as the root service's update does. The new Companion moves itself to
+    jobs and sockets of its own. No server needed."""
+    import platform
+
+    prefix = "v"
+    arch = "arm64" if platform.machine() == "arm64" else "x64"
+    old = manifest_asset(companion_manifest(), "macos", arch, "dmg")
+    new_dir = NEXT_RELEASES / REPO / COMPANION_NEXT_TAG
+    new_manifest = json.loads((new_dir / "manifest.json").read_text(encoding="utf-8")) if (new_dir / "manifest.json").exists() else {}
+    new = manifest_asset(new_manifest, "macos", arch, "dmg")
+    check(f"{prefix}: both builds have a macOS {arch} dmg", bool(old and new), f"{COMPANION_TAG} {bool(old)} {COMPANION_NEXT_TAG} {bool(new)}")
+    if not (old and new) or not mac_install_dmg(release_dir(COMPANION_TAG) / old["name"]):
+        return
+    code, out = run(["sudo", str(MAC_BIN), "--install-service"], 300)
+    info(f"{prefix}: --install-service as root", f"exit {code} {out.strip()[-200:]}")
+    device_id = mac_wait_id()
+    check(f"{prefix}: the old Companion runs on the shared jobs", MAC_SHARED_PLIST.exists() and not MAC_OWN_PLIST.exists() and bool(device_id),
+          f"shared {MAC_SHARED_PLIST.exists()} own {MAC_OWN_PLIST.exists()} ID {device_id}")
+    if not device_id:
+        return
+    run(["sudo", "rm", "-rf", str(MAC_APP)], 120)
+    check(f"{prefix}: {COMPANION_NEXT_TAG}'s bundle goes into place", mac_install_dmg(new_dir / new["name"]))
+    uid = os.getuid()
+    run(["sudo", "launchctl", "kickstart", "-k", MAC_DAEMON], 60)
+    run(["launchctl", "kickstart", "-k", f"gui/{uid}/sk.neode.neodesk_server"], 60)
+    mac_own_jobs(prefix, device_id)
+    info(f"{prefix}: the root service's log about the move", mac_root_log_lines(r"own launchd|shared|move", 20))
+
 
 def keep_app_logs():
     """The apps' own logs, next to the results."""
@@ -3729,6 +3761,12 @@ def main():
     wants_import = PART in ("linux", "win-companion") or PAIRING
     made = {}
     info("part and mode", f"{PART} {MODE}")
+    if PART == "mac-move":
+        try:
+            mac_move()
+        finally:
+            keep_app_logs()
+        return summary()
     if PART in UPDATE_PARTS:
         update_main(new_binary)
         return summary()
