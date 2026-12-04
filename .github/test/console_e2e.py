@@ -1712,10 +1712,10 @@ HEADLESS_WIN = PF / "NeoDesk Headless"
 
 
 def win_headless(c):
-    """j: NeoDesk Headless of desktop_run (fetched before the test: during
-    it api.github.com is the stand-in) (a neodesk-headless.yml run of
-    the branch under test) from its zip with install.ps1, enrolled with a
-    device token. Its service runs as SYSTEM and follows the server's rules
+    """j: NeoDesk Headless of desktop_run (a neodesk-headless.yml run of
+    the branch under test, fetched before the test: during it
+    api.github.com is the stand-in) from its zip with install.ps1, enrolled
+    with a device token. Its service runs as SYSTEM and follows the server's rules
     over plain HTTP."""
     folder = WORK / "headless-win"
     archive = next(iter(sorted(Path(os.environ.get("RUN_HEADLESS", "run-headless")).glob("*.zip"))), None)
