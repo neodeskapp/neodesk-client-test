@@ -1,8 +1,11 @@
-# Windows update test of the rename (test repo only). Installs the last
-# released NeoDesk Client and Support Agent MSIs, joins them to a NeoDesk
-# server on this runner, updates them with the new MSIs and checks names,
-# service, folder, registry, shortcuts, firewall, ID, server and settings;
-# runs the Companion's exe as a quick support file and a silent install.
+# Windows update test (test repo only). Installs the old released Desktop
+# and Companion MSIs, joins them to a NeoDesk server on this runner, updates
+# them with the new MSIs and checks names, service, folder, registry,
+# shortcuts, firewall, ID, server and settings; runs the Companion's exe as
+# a quick support file and a silent install. The old apps' names, folders
+# and services come from the old MSIs: NeoDesk Client and NeoDesk Support
+# Agent (1.5.0, 0.0.12) are renamed by the update, a release candidate of
+# NeoDesk Desktop or a NeoDesk Companion keeps its name, folder and service.
 # Env: OLD (old release files), NEW_DESKTOP (new MSI and exe), NEW_COMPANION
 # (new Companion release files), SERVER_EXE, OUT.
 $ErrorActionPreference = 'Continue'
@@ -102,19 +105,23 @@ Check 'server answers /api/health' { Invoke-RestMethod http://127.0.0.1:21114/ap
 $key = (Get-Content (Join-Path $srv 'id_ed25519.pub') -Raw).Trim()
 Info 'server key' $key
 
-# --- Desktop: NeoDesk Client 1.5.0 MSI -> NeoDesk Desktop MSI ---
+# --- Desktop: old Desktop MSI (NeoDesk Client 1.5.0 or a NeoDesk Desktop) -> new NeoDesk Desktop MSI ---
 $oldMsi = Get-ChildItem $env:OLD -Filter 'neodesk-*-windows-x86_64.msi' | Select-Object -First 1
 $newMsi = Get-ChildItem $env:NEW_DESKTOP -Filter 'neodesk-*-x86_64.msi' | Select-Object -First 1
 Info 'old Desktop MSI' $oldMsi.Name; Info 'new Desktop MSI' $newMsi.Name
+# The old app's name is its folder, service and Start menu folder.
+$oldName = Msi-Property $oldMsi.FullName 'ProductName'
+$renamed = $oldName -ne 'NeoDesk Desktop'
+Info 'old Desktop name' "$oldName (renamed by the update: $renamed)"
 $oldCode = Msi-Property $oldMsi.FullName 'UpgradeCode'; $newCode = Msi-Property $newMsi.FullName 'UpgradeCode'
 Info 'UpgradeCode old/new' "$oldCode / $newCode"
-Check 'Desktop MSI keeps the upgrade code of NeoDesk Client' { $oldCode -and $oldCode -eq $newCode }
+Check "Desktop MSI keeps the upgrade code of $oldName" { $oldCode -and $oldCode -eq $newCode }
 Check 'new Desktop MSI product name is NeoDesk Desktop' { (Msi-Property $newMsi.FullName 'ProductName') -eq 'NeoDesk Desktop' }
 # Without a desktop shortcut, to see that the update keeps that choice.
 Msi 'old Desktop' $oldMsi.FullName 'old-desktop.log' @('DESKTOPSHORTCUTS=0') | Out-Null
-$oldDir = Join-Path $pf 'NeoDesk Client'
-Check 'old Desktop installed in Program Files\NeoDesk Client' { Test-Path (App $oldDir) }
-Check 'old service NeoDesk Client runs' { (Get-Service 'NeoDesk Client' -ErrorAction Stop).Status -eq 'Running' }
+$oldDir = Join-Path $pf $oldName
+Check "old Desktop installed in Program Files\$oldName" { Test-Path (App $oldDir) }
+Check "old service $oldName runs" { (Get-Service $oldName -ErrorAction Stop).Status -eq 'Running' }
 Set-Opt $oldDir 'custom-rendezvous-server' '127.0.0.1'
 Set-Opt $oldDir 'key' $key
 Set-Opt $oldDir 'api-server' 'http://127.0.0.1:21114'
@@ -137,27 +144,40 @@ Check 'NeoDesk Desktop installed in Program Files\NeoDesk Desktop' { Test-Path (
 $vi = (Get-Item (App $newDir) -ErrorAction SilentlyContinue).VersionInfo
 Info 'Desktop neodesk.exe file properties' "$($vi.ProductName) / $($vi.FileDescription) / $($vi.ProductVersion)"
 Check 'the Desktop exe says NeoDesk Desktop in its properties' { $vi.ProductName -eq 'NeoDesk Desktop' }
-Check 'the old folder Program Files\NeoDesk Client is gone' { -not (Test-Path (App $oldDir)) } ((Get-ChildItem $oldDir -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ',')
+if ($renamed) {
+  Check "the old folder Program Files\$oldName is gone" { -not (Test-Path (App $oldDir)) } ((Get-ChildItem $oldDir -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ',')
+}
 Check 'service NeoDesk Desktop runs' { (Get-Service 'NeoDesk Desktop' -ErrorAction Stop).Status -eq 'Running' }
 Info 'services named NeoDesk after the update' ((Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'NeoDesk*' -or $_.DisplayName -like 'NeoDesk*' } | ForEach-Object { "$($_.Name) [$($_.DisplayName)] $($_.State) $($_.PathName)" }) -join ' | ')
-Check 'the old service NeoDesk Client is gone' { -not (Get-CimInstance Win32_Service -Filter "Name='NeoDesk Client'" -ErrorAction SilentlyContinue) }
+if ($renamed) {
+  Check "the old service $oldName is gone" { -not (Get-CimInstance Win32_Service -Filter "Name='$oldName'" -ErrorAction SilentlyContinue) }
+}
 $svc = Get-CimInstance Win32_Service -Filter "Name='NeoDesk Desktop'" -ErrorAction SilentlyContinue
 Info 'service NeoDesk Desktop' "$($svc.PathName) $($svc.StartMode)"
 $entries = @(Uninstall-Entries)
 Info 'uninstall entries after' ($entries -join '; ')
 Check 'exactly one NeoDesk entry in Apps, named NeoDesk Desktop' { $entries.Count -eq 1 -and $entries[0] -match '=NeoDesk Desktop ' }
 Check 'Start menu folder NeoDesk Desktop' { Test-Path (Join-Path $startMenu 'NeoDesk Desktop') }
-Check 'the Start menu folder NeoDesk Client is gone' { -not (Test-Path (Join-Path $startMenu 'NeoDesk Client')) }
+if ($renamed) {
+  Check "the Start menu folder $oldName is gone" { -not (Test-Path (Join-Path $startMenu $oldName)) }
+}
 Info 'Start menu entries' ((Get-ChildItem -Recurse (Join-Path $startMenu 'NeoDesk Desktop') -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ', ')
 Check 'no desktop shortcut, as chosen at the old install' { -not (Get-ChildItem $publicDesktop -Filter 'NeoDesk*' -ErrorAction SilentlyContinue) } ((Get-ChildItem $publicDesktop -Filter 'NeoDesk*' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ',')
 $proto = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\neodesk\shell\open\command' -ErrorAction SilentlyContinue).'(default)'
 Info 'neodesk:// handler' $proto
 Check 'neodesk:// starts the new app' { $proto -like "*\NeoDesk Desktop\neodesk.exe*" }
-Check 'the old HKCR\.neodesk client key is gone' { -not (Test-Path 'Registry::HKEY_CLASSES_ROOT\.neodesk client') }
+if ($renamed) {
+  Check "the old HKCR\.$($oldName.ToLower()) key is gone" { -not (Test-Path "Registry::HKEY_CLASSES_ROOT\.$($oldName.ToLower())") }
+}
 Check 'HKCR\.neodesk desktop has the install folder' { (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\.neodesk desktop').INSTALLFOLDER -like '*NeoDesk Desktop*' }
 $rules = @(Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*neodesk*' })
 Info 'firewall rules' (($rules | ForEach-Object { "$($_.DisplayName)/$($_.Direction)" }) -join ', ')
-Check 'firewall rules point at the new folder' { $rules.Count -ge 1 -and -not ($rules | Get-NetFirewallApplicationFilter | Where-Object { $_.Program -like '*NeoDesk Client*' }) }
+$ruleApps = @($rules | Get-NetFirewallApplicationFilter | ForEach-Object { $_.Program })
+Info 'firewall rule programs' (($ruleApps | Sort-Object -Unique) -join ', ')
+Check 'firewall rules point at the new folder' { $rules.Count -ge 1 -and ($ruleApps | Where-Object { $_ -like '*\NeoDesk Desktop\*' }) }
+if ($renamed) {
+  Check "no firewall rule points at the old folder $oldName" { -not ($ruleApps | Where-Object { $_ -like "*\$oldName\*" }) }
+}
 Info 'scheduled tasks' ((Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like '*neodesk*' -or $_.TaskPath -like '*NeoDesk*' } | ForEach-Object { $_.TaskName }) -join ', ')
 Info 'Run keys' ((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue | ForEach-Object { $_.PSObject.Properties | Where-Object { $_.Name -like '*NeoDesk*' } | ForEach-Object { "$($_.Name)=$($_.Value)" } }) -join '; ')
 $newId = Get-Id $newDir
@@ -168,7 +188,7 @@ Check 'same server key after the update' { (Opt $newDir 'key') -eq $key }
 Check 'a setting of the old app is kept (rename-test-marker)' { (Opt $newDir 'rename-test-marker') -eq 'kept' }
 Info 'NeoDesk Desktop processes' ((Processes) -join ' | ')
 Check 'NeoDesk Desktop joins the server' { Joined $newId }
-Check 'no process runs from the old folder' { -not (Windows-Of $oldDir) }
+if ($renamed) { Check 'no process runs from the old folder' { -not (Windows-Of $oldDir) } }
 Start-Process (App $newDir); Start-Sleep 15
 $w = Windows-Of $newDir
 Info 'NeoDesk Desktop processes' ($w -join '; ')
@@ -220,20 +240,23 @@ Start-Sleep 3
 Start-Server 'companion'
 Check 'the Companion server answers /api/health' { Invoke-RestMethod http://127.0.0.1:21114/api/health }
 
-# --- Companion: Support Agent 0.0.12 MSI (silent install) -> NeoDesk Companion MSI ---
-$oldC = Get-ChildItem $env:OLD -Filter 'NeoDesk-Support-*-x64.msi' | Select-Object -First 1
+# --- Companion: old Companion MSI (Support Agent 0.0.12 or a NeoDesk Companion), silent install -> new NeoDesk Companion MSI ---
+$oldC = Get-ChildItem $env:OLD -Filter 'NeoDesk-*-x64.msi' | Select-Object -First 1
 $newC = Get-ChildItem $env:NEW_COMPANION -Filter 'NeoDesk-Companion-*-x64.msi' | Select-Object -First 1
 Info 'old/new Companion MSI' "$($oldC.Name) / $($newC.Name)"
 $oc = Msi-Property $oldC.FullName 'UpgradeCode'; $nc = Msi-Property $newC.FullName 'UpgradeCode'
 Info 'Companion UpgradeCode old/new' "$oc / $nc"
-Check 'Companion MSI keeps the upgrade code of the Support Agent' { $oc -and $oc -eq $nc }
+$oldCName = Msi-Property $oldC.FullName 'ProductName'
+$renamedC = $oldCName -ne 'NeoDesk Companion'
+Info 'old Companion name' "$oldCName (renamed by the update: $renamedC)"
+Check "Companion MSI keeps the upgrade code of $oldCName" { $oc -and $oc -eq $nc }
 Check 'new Companion MSI product name is NeoDesk Companion' { (Msi-Property $newC.FullName 'ProductName') -eq 'NeoDesk Companion' }
 $silent = @('SERVER=127.0.0.1:21116', "KEY=$key", 'API=http://127.0.0.1:21114')
 Msi 'old Companion (silent install)' $oldC.FullName 'old-companion.log' $silent | Out-Null
 Start-Sleep 10
-$oldCDir = Join-Path $pf 'NeoDesk Support Agent'
-Check 'old Companion installed in Program Files\NeoDesk Support Agent' { Test-Path (App $oldCDir) }
-Check 'old service NeoDesk Support Agent runs' { (Get-Service 'NeoDesk Support Agent' -ErrorAction Stop).Status -eq 'Running' }
+$oldCDir = Join-Path $pf $oldCName
+Check "old Companion installed in Program Files\$oldCName" { Test-Path (App $oldCDir) }
+Check "old service $oldCName runs" { (Get-Service $oldCName -ErrorAction Stop).Status -eq 'Running' }
 Info 'old install-time file' ((Get-Content (Join-Path $oldCDir 'neodesk-install.txt') -ErrorAction SilentlyContinue) -join ' | ')
 Set-Opt $oldCDir 'rename-test-marker' 'kept'
 Start-Sleep 5
@@ -250,24 +273,31 @@ Check 'NeoDesk Companion installed in Program Files\NeoDesk Companion' { Test-Pa
 $vi = (Get-Item (App $newCDir) -ErrorAction SilentlyContinue).VersionInfo
 Info 'Companion neodesk.exe file properties' "$($vi.ProductName) / $($vi.FileDescription) / $($vi.ProductVersion)"
 Check 'the Companion exe says NeoDesk Companion in its properties' { $vi.ProductName -eq 'NeoDesk Companion' }
-Check 'the old folder Program Files\NeoDesk Support Agent is gone' { -not (Test-Path $oldCDir) } ((Get-ChildItem $oldCDir -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ',')
+if ($renamedC) {
+  Check "the old folder Program Files\$oldCName is gone" { -not (Test-Path $oldCDir) } ((Get-ChildItem $oldCDir -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ',')
+}
 $file = Get-Content (Join-Path $newCDir 'neodesk-install.txt') -ErrorAction SilentlyContinue
 Info 'install-time file after the update' ($file -join ' | ')
 Check 'the install-time file moved to the new folder' { ($file -join "`n") -match 'server=127.0.0.1:21116' }
 Check 'service NeoDesk Companion runs' { (Get-Service 'NeoDesk Companion' -ErrorAction Stop).Status -eq 'Running' }
 Info 'services named NeoDesk after the Companion update' ((Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'NeoDesk*' -or $_.DisplayName -like 'NeoDesk*' } | ForEach-Object { "$($_.Name) [$($_.DisplayName)] $($_.State) $($_.PathName)" }) -join ' | ')
-Check 'the old service NeoDesk Support Agent is gone' { -not (Get-CimInstance Win32_Service -Filter "Name='NeoDesk Support Agent'" -ErrorAction SilentlyContinue) }
+if ($renamedC) {
+  Check "the old service $oldCName is gone" { -not (Get-CimInstance Win32_Service -Filter "Name='$oldCName'" -ErrorAction SilentlyContinue) }
+}
 $entries = @(Uninstall-Entries)
 Info 'uninstall entries after the Companion update' ($entries -join '; ')
 Check 'exactly one NeoDesk entry in Apps, named NeoDesk Companion' { $entries.Count -eq 1 -and $entries[0] -match '=NeoDesk Companion ' }
-Check 'Start menu folder NeoDesk Companion, none of the Support Agent' { (Test-Path (Join-Path $startMenu 'NeoDesk Companion')) -and -not (Test-Path (Join-Path $startMenu 'NeoDesk Support Agent')) }
+Check 'Start menu folder NeoDesk Companion' { Test-Path (Join-Path $startMenu 'NeoDesk Companion') }
+if ($renamedC) {
+  Check "the Start menu folder $oldCName is gone" { -not (Test-Path (Join-Path $startMenu $oldCName)) }
+}
 $newCId = Get-Id $newCDir
 Info 'new Companion ID' $newCId
 Check 'Companion keeps its ID' { $newCId -and $newCId -eq $oldCId }
 Check 'Companion keeps its server' { (Opt $newCDir 'custom-rendezvous-server') -like '127.0.0.1*' }
 Check 'Companion keeps a setting (rename-test-marker)' { (Opt $newCDir 'rename-test-marker') -eq 'kept' }
 Check 'NeoDesk Companion joins the server' { Joined $newCId }
-Check 'no process runs from the old folder' { -not (Windows-Of $oldCDir) }
+if ($renamedC) { Check 'no process runs from the old Companion folder' { -not (Windows-Of $oldCDir) } }
 Start-Process (App $newCDir); Start-Sleep 15
 $w = Windows-Of $newCDir
 Info 'NeoDesk Companion processes' ($w -join '; ')
@@ -290,12 +320,12 @@ Check 'the silent install joins the server' { Joined (Get-Id $newCDir) }
 $product = Product-Code 'NeoDesk Companion'
 if ($product) { Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -Wait }
 
-# --- Desktop installed with its exe: NeoDesk Client 1.5.0 -> NeoDesk Desktop ---
+# --- Desktop installed with its exe: the old Desktop -> NeoDesk Desktop ---
 $oldExe = Get-ChildItem $env:OLD -Filter 'neodesk-*-windows-x86_64.exe' | Select-Object -First 1
 $newExe = Get-ChildItem $env:NEW_DESKTOP -Filter 'neodesk-*-x86_64.exe' | Select-Object -First 1
 Info 'old/new Desktop exe' "$($oldExe.Name) / $($newExe.Name)"
 Run-Exe $oldExe.FullName '--silent-install'; Start-Sleep 20
-Check 'exe install: old service NeoDesk Client runs' { (Get-Service 'NeoDesk Client' -ErrorAction Stop).Status -eq 'Running' }
+Check "exe install: old service $oldName runs" { (Get-Service $oldName -ErrorAction Stop).Status -eq 'Running' }
 Set-Opt $oldDir 'custom-rendezvous-server' '127.0.0.1'
 Set-Opt $oldDir 'key' $key
 Set-Opt $oldDir 'rename-test-marker' 'exe-kept'
@@ -303,16 +333,21 @@ $oldExeId = Get-Id $oldDir
 Info 'exe install: uninstall entries before' ((Uninstall-Entries) -join '; ')
 Run-Exe $newExe.FullName '--silent-install'; Start-Sleep 25
 Check 'exe update: service NeoDesk Desktop runs' { (Get-Service 'NeoDesk Desktop' -ErrorAction Stop).Status -eq 'Running' }
-Check 'exe update: the old service NeoDesk Client is gone' { -not (Get-CimInstance Win32_Service -Filter "Name='NeoDesk Client'" -ErrorAction SilentlyContinue) }
-Check 'exe update: the old folder is gone' { -not (Test-Path (App $oldDir)) }
+if ($renamed) {
+  Check "exe update: the old service $oldName is gone" { -not (Get-CimInstance Win32_Service -Filter "Name='$oldName'" -ErrorAction SilentlyContinue) }
+  Check 'exe update: the old folder is gone' { -not (Test-Path (App $oldDir)) }
+}
 $entries = @(Uninstall-Entries)
 Info 'exe update: uninstall entries after' ($entries -join '; ')
 Check 'exe update: one NeoDesk entry, named NeoDesk Desktop' { $entries.Count -eq 1 -and $entries[0] -match '=NeoDesk Desktop' }
-Check 'exe update: Start menu has NeoDesk Desktop and not NeoDesk Client' { (Test-Path (Join-Path $startMenu 'NeoDesk Desktop')) -and -not (Test-Path (Join-Path $startMenu 'NeoDesk Client')) }
+Check 'exe update: Start menu has NeoDesk Desktop' { Test-Path (Join-Path $startMenu 'NeoDesk Desktop') }
+if ($renamed) {
+  Check "exe update: the Start menu folder $oldName is gone" { -not (Test-Path (Join-Path $startMenu $oldName)) }
+}
 Check 'exe update: same ID' { (Get-Id $newDir) -eq $oldExeId }
 Check 'exe update: same server' { (Opt $newDir 'custom-rendezvous-server') -eq '127.0.0.1' }
 Check 'exe update: setting kept' { (Opt $newDir 'rename-test-marker') -eq 'exe-kept' }
-Check 'exe update: no process from the old folder' { -not (Windows-Of $oldDir) }
+if ($renamed) { Check 'exe update: no process from the old folder' { -not (Windows-Of $oldDir) } }
 Shot 'exe-update-desktop'
 
 Copy-Item (Join-Path $srv '*.log') $env:OUT -ErrorAction SilentlyContinue

@@ -1,9 +1,12 @@
 #!/bin/bash
-# macOS update test of the rename (test repo only). Installs the last
-# released NeoDesk Client and Support Agent, joins them to a NeoDesk server
-# on this runner, updates them with the new NeoDesk Desktop and NeoDesk
-# Companion builds and checks names, bundle ids, processes, ID, key pair and
-# server. Screenshots go to $OUT, the checks to $OUT/results.txt.
+# macOS update test (test repo only). Installs the old released Desktop and
+# Companion, joins them to a NeoDesk server on this runner, updates them with
+# the new NeoDesk Desktop and NeoDesk Companion builds and checks names,
+# bundle ids, processes, ID, key pair and server. The old apps' names come
+# from the bundles in the old release files: NeoDesk Client and NeoDesk
+# Support Agent (1.5.0, 0.0.12) are renamed by the update, a release
+# candidate of NeoDesk Desktop or a NeoDesk Companion is replaced in place.
+# Screenshots go to $OUT, the checks to $OUT/results.txt.
 #
 # Env: ARCH (x86_64|aarch64), LABEL (x64|arm64), OLD (folder with the old
 # release files), NEW_DESKTOP (folder with the new dmg), NEW_COMPANION (the
@@ -163,30 +166,33 @@ check "server answers /api/health" curl -fsS http://127.0.0.1:21114/api/health
 KEY="$(cat "$RUNNER_TEMP/server/id_ed25519.pub" 2>/dev/null | tr -d '\r\n')"
 info "server key" "$KEY"
 
-# --- Desktop: NeoDesk Client 1.5.0 -> NeoDesk Desktop ---
-OLD_APP="/Applications/NeoDesk Client.app"
+# --- Desktop: the old Desktop (NeoDesk Client 1.5.0 or a NeoDesk Desktop) -> NeoDesk Desktop ---
 NEW_APP="/Applications/NeoDesk Desktop.app"
 dmg="$(ls "$OLD"/neodesk-*-macos-"$ARCH".dmg | head -n1)"
 mnt="$(mktemp -d)"
 hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null
-ditto "$mnt/NeoDesk Client.app" "$OLD_APP"
+OLD_NAME="$(basename "$(ls -d "$mnt"/*.app | head -n1)" .app)"
+OLD_APP="/Applications/$OLD_NAME.app"
+RENAMED=no; [ "$OLD_APP" = "$NEW_APP" ] || RENAMED=yes
+info "old Desktop name" "$OLD_NAME (renamed by the update: $RENAMED)"
+ditto "$mnt/$OLD_NAME.app" "$OLD_APP"
 hdiutil detach "$mnt" -force >/dev/null
 xattr -cr "$OLD_APP" || true
-check "old Desktop installed as NeoDesk Client.app" test -d "$OLD_APP"
+check "old Desktop installed as $OLD_NAME.app" test -d "$OLD_APP"
 start_app "$OLD_APP"
-quit_app "NeoDesk Client"
-old2="$(config_file "NeoDesk Client" 2)"
-[ -n "$old2" ] || old2="$(dirname "$(config_file "NeoDesk Client" "")")/NeoDesk Client2.toml"
+quit_app "$OLD_NAME"
+old2="$(config_file "$OLD_NAME" 2)"
+[ -n "$old2" ] || old2="$(dirname "$(config_file "$OLD_NAME" "")")/${OLD_NAME}2.toml"
 info "old Desktop config" "$old2"
 set_options "$old2"
 start_app "$OLD_APP"
-OLD_ID="$("$OLD_APP/Contents/MacOS/NeoDesk Client" --get-id 2>/dev/null | tail -n1)"
+OLD_ID="$("$OLD_APP/Contents/MacOS/$OLD_NAME" --get-id 2>/dev/null | tail -n1)"
 info "old Desktop ID" "$OLD_ID"
 check "old Desktop joins the server" joined "$OLD_ID"
-old1="$(config_file "NeoDesk Client" "")"
+old1="$(config_file "$OLD_NAME" "")"
 OLD_KEYPAIR="$(key_hash "$old1")"
 shots old-desktop "NeoDesk"
-quit_app "NeoDesk Client"
+quit_app "$OLD_NAME"
 
 dmg="$(ls "$NEW_DESKTOP"/neodesk-*-"$ARCH".dmg | head -n1)"
 info "new Desktop dmg" "$(basename "$dmg")"
@@ -194,6 +200,8 @@ mnt="$(mktemp -d)"
 hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null
 info "new dmg holds" "$(ls "$mnt" | tr '\n' ' ')"
 check "the new dmg holds NeoDesk Desktop.app" test -d "$mnt/NeoDesk Desktop.app"
+# Under the same name the new bundle replaces the old one, as the Finder does.
+[ "$RENAMED" = yes ] || rm -rf "$NEW_APP"
 ditto "$mnt/NeoDesk Desktop.app" "$NEW_APP"
 hdiutil detach "$mnt" -force >/dev/null
 xattr -cr "$NEW_APP" || true
@@ -228,9 +236,11 @@ check "same server key after the update" grep -q "$KEY" "$new2"
 check "a setting of the old app is kept (rename-test-marker)" grep -q "rename-test-marker = 'kept'" "$new2"
 check "NeoDesk Desktop joins the server" joined "$NEW_ID"
 info "server's peer record" "$(peer "$NEW_ID" | head -c 400)"
-info "processes of the old bundle" "$(app_processes "NeoDesk Client" | tr '\n' ';')"
-check "no process of NeoDesk Client.app runs" test -z "$(app_processes "NeoDesk Client")"
-check "the old bundle NeoDesk Client.app is gone" test ! -e "$OLD_APP"
+if [ "$RENAMED" = yes ]; then
+  info "processes of the old bundle" "$(app_processes "$OLD_NAME" | tr '\n' ';')"
+  check "no process of $OLD_NAME.app runs" test -z "$(app_processes "$OLD_NAME")"
+  check "the old bundle $OLD_NAME.app is gone" test ! -e "$OLD_APP"
+fi
 shots new-desktop "NeoDesk"
 # The app menu and its About panel, through System Events (needs the
 # runner's accessibility grant for osascript).
@@ -238,11 +248,11 @@ about_menu "NeoDesk Desktop" new-desktop
 quit_app "NeoDesk Desktop"
 
 # --- Desktop with its background service (launchd jobs) installed ---
-# 1.5.0 with its jobs, then NeoDesk Desktop dragged in. The app's own
-# install asks for the administrator password, which a runner can't type;
-# the job does as root what that install does for the plists
+# The old Desktop with its jobs, then NeoDesk Desktop dragged in. The app's
+# own install asks for the administrator password, which a runner can't
+# type; the job does as root what that install does for the plists
 # (service --write-plists, bootout, bootstrap), then starts the app again,
-# which retires the old bundle once no job runs from it.
+# which retires a renamed old bundle once no job runs from it.
 DAEMON=/Library/LaunchDaemons/sk.neode.neodesk_service.plist
 AGENT=/Library/LaunchAgents/sk.neode.neodesk_server.plist
 uid="$(id -u)"
@@ -255,49 +265,59 @@ jobs_load() {
 rm -rf "$NEW_APP"
 mnt="$(mktemp -d)"
 hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$(ls "$OLD"/neodesk-*-macos-"$ARCH".dmg | head -n1)" >/dev/null
-ditto "$mnt/NeoDesk Client.app" "$OLD_APP"
+ditto "$mnt/$OLD_NAME.app" "$OLD_APP"
 hdiutil detach "$mnt" -force >/dev/null
 xattr -cr "$OLD_APP" || true
 sudo "$OLD_APP/Contents/MacOS/service" --write-plists > "$OUT/old-write-plists.log" 2>&1
 jobs_load
 sleep 10
-info "plists of 1.5.0" "$(grep -h -o '/Applications/[^<]*' "$DAEMON" "$AGENT" 2>/dev/null | sort -u | tr '\n' ' ')"
-check "1.5.0's jobs run from NeoDesk Client.app" sh -c "pgrep -fl 'NeoDesk Client.app/Contents/MacOS' | grep -q ."
+info "plists of the old Desktop" "$(grep -h -o '/Applications/[^<]*' "$DAEMON" "$AGENT" 2>/dev/null | sort -u | tr '\n' ' ')"
+check "the old Desktop's jobs run from $OLD_NAME.app" sh -c "pgrep -fl '$OLD_NAME.app/Contents/MacOS' | grep -q ."
 mnt="$(mktemp -d)"
 hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$(ls "$NEW_DESKTOP"/neodesk-*-"$ARCH".dmg | head -n1)" >/dev/null
+[ "$RENAMED" = yes ] || rm -rf "$NEW_APP"
 ditto "$mnt/NeoDesk Desktop.app" "$NEW_APP"
 hdiutil detach "$mnt" -force >/dev/null
 xattr -cr "$NEW_APP" || true
 start_app "$NEW_APP"
-check "with 1.5.0's jobs running, the old bundle stays at the first start" test -d "$OLD_APP"
+if [ "$RENAMED" = yes ]; then
+  check "with the old Desktop's jobs running, the old bundle stays at the first start" test -d "$OLD_APP"
+fi
 shots daemon-before-install "NeoDesk"
 quit_app "NeoDesk Desktop"
 sudo "$NEW_APP/Contents/MacOS/service" --write-plists > "$OUT/new-write-plists.log" 2>&1
 jobs_load
 sleep 10
 info "plists after the install" "$(grep -h -o '/Applications/[^<]*' "$DAEMON" "$AGENT" 2>/dev/null | sort -u | tr '\n' ' ')"
-check "the plists start NeoDesk Desktop.app" sh -c "grep -q 'NeoDesk Desktop.app' '$DAEMON' && grep -q 'NeoDesk Desktop.app' '$AGENT' && ! grep -q 'NeoDesk Client.app' '$DAEMON' '$AGENT'"
+check "the plists start NeoDesk Desktop.app" sh -c "grep -q 'NeoDesk Desktop.app' '$DAEMON' && grep -q 'NeoDesk Desktop.app' '$AGENT'"
+if [ "$RENAMED" = yes ]; then
+  check "the plists don't start $OLD_NAME.app" sh -c "! grep -q '$OLD_NAME.app' '$DAEMON' '$AGENT'"
+fi
 start_app "$NEW_APP"
 sleep 10
-check "with the jobs on the new bundle, the old bundle is removed" test ! -e "$OLD_APP"
-if [ -e "$OLD_APP" ]; then
+if [ "$RENAMED" = yes ]; then
+  check "with the jobs on the new bundle, the old bundle is removed" test ! -e "$OLD_APP"
+fi
+if [ "$RENAMED" = yes ] && [ -e "$OLD_APP" ]; then
   info "old bundle left: files not the person's" "$(find "$OLD_APP" ! -user "$(id -un)" 2>/dev/null | head -n 10 | tr '\n' ' ')"
   info "old bundle left: its id" "$(plist "$OLD_APP" CFBundleIdentifier) / new $(plist "$NEW_APP" CFBundleIdentifier)"
   info "old bundle left: the app's log" "$(grep -rh -i "bundle\|retire\|stays\|Removed" "$HOME/Library/Logs/NeoDesk Desktop" 2>/dev/null | tail -n 10 | tr '\n' ' ')"
-  info "old bundle left: processes" "$(pgrep -fl 'NeoDesk Client.app' | tr '\n' ';')"
+  info "old bundle left: processes" "$(pgrep -fl "$OLD_NAME.app" | tr '\n' ';')"
   info "old bundle left: now" "$(date -u '+%F %T')"
   info "old bundle left: NeoDesk Desktop processes" "$(ps -axo pid,lstart,args | grep 'NeoDesk Desktop.app/Contents/MacOS' | grep -v grep | tr -s ' ' | tr '\n' ';')"
   # The log reaches the file when the app ends
   osascript -e 'quit app "NeoDesk Desktop"' >/dev/null 2>&1 || true
   sleep 8
-  info "old bundle left: log lines naming it" "$(grep -rh 'NeoDesk Client.app\|retire\|bundle' "$HOME/Library/Logs/NeoDesk Desktop" 2>/dev/null | tail -n 12 | tr '\n' ' ')"
+  info "old bundle left: log lines naming it" "$(grep -rh "$OLD_NAME.app\|retire\|bundle" "$HOME/Library/Logs/NeoDesk Desktop" 2>/dev/null | tail -n 12 | tr '\n' ' ')"
   info "old bundle left: log files" "$(ls -la "$HOME/Library/Logs/NeoDesk Desktop" 2>&1 | tr '\n' ' ')"
   for log in "$HOME/Library/Logs/NeoDesk Desktop"/*.log; do
     info "old bundle left: $(basename "$log")" "$(tr '\n' ' ' < "$log" | cut -c1-3000)"
   done
   start_app "$NEW_APP"
 fi
-check "no process of NeoDesk Client.app runs after the install" test -z "$(app_processes "NeoDesk Client")"
+if [ "$RENAMED" = yes ]; then
+  check "no process of $OLD_NAME.app runs after the install" test -z "$(app_processes "$OLD_NAME")"
+fi
 check "the service runs from NeoDesk Desktop.app" sh -c "pgrep -fl 'NeoDesk Desktop.app/Contents/MacOS/service' | grep -q ."
 check "NeoDesk Desktop with its service joins the server" joined "$NEW_ID"
 new_dmg="$(ls "$NEW_DESKTOP"/neodesk-*-"$ARCH".dmg | head -n1)"
@@ -307,12 +327,15 @@ notarised "Desktop after the update, with its service" "$NEW_APP" "$new_dmg"
 # stored password and the person's files no longer do
 # (neodeskapp/neodesk#557). The person's settings keep the server through
 # that hand-over: 1.5.0's root service never ran, so the new one starts
-# without a config (neodeskapp/neodesk#642).
+# without a config (neodeskapp/neodesk#642). A release candidate's root
+# service did run, and the update keeps what it holds.
 ROOT_PREFS="/var/root/Library/Preferences/sk.neode.NeoDesk-Desktop"
 for _ in $(seq 1 30); do [ "$(key_hash "$new1")" = "none" ] && break; sleep 2; done
 check "service: the person's file no longer holds the key pair" test "$(key_hash "$new1")" = "none"
 check "service: the person's file holds no stored password" test -z "$(toml_value "$new1" password)"
-check "service: the old name's file no longer holds the key pair" test "$(key_hash "$old1")" = "none"
+if [ "$RENAMED" = yes ]; then
+  check "service: the old name's file no longer holds the key pair" test "$(key_hash "$old1")" = "none"
+fi
 check "service: the root service holds the key pair the computer had" test "$(key_hash "$ROOT_PREFS/NeoDesk Desktop.toml" sudo)" = "$OLD_KEYPAIR"
 check "service: the person's settings keep the server" grep -q "custom-rendezvous-server = '$SERVER_HOST'" "$new2"
 check "service: the person's settings keep the server key" grep -q "$KEY" "$new2"
@@ -369,31 +392,34 @@ sudo launchctl bootout "gui/$uid" "$AGENT" >/dev/null 2>&1 || true
 sudo rm -f "$DAEMON" "$AGENT"
 sudo pkill -f 'NeoDesk Desktop.app/Contents/MacOS' 2>/dev/null || true
 
-# --- Companion: NeoDesk Support Agent 0.0.12 -> NeoDesk Companion ---
+# --- Companion: the old Companion (NeoDesk Support Agent 0.0.12 or a NeoDesk Companion) -> NeoDesk Companion ---
 # The way the console's install script put it on a Mac: the bundle of the
-# tarball as /Applications/NeoDesk Support Agent.app.
+# tarball under its own name in /Applications.
 rm -rf "$OLD_APP" "$NEW_APP"
 start_server companion
-OLD_C="/Applications/NeoDesk Support Agent.app"
 NEW_C="/Applications/NeoDesk Companion.app"
-tgz="$(ls "$OLD"/NeoDesk-Support-*-macOS-"$LABEL".tar.gz | head -n1)"
+tgz="$(ls "$OLD"/NeoDesk-*-macOS-"$LABEL".tar.gz | head -n1)"
 x="$(mktemp -d)"; tar -xzf "$tgz" -C "$x"
 old_bundle="$(find "$x" -maxdepth 3 -name '*.app' -type d | head -n1)"
 info "old Companion tarball holds" "${old_bundle#$x/}"
+OLD_C_NAME="$(basename "$old_bundle" .app)"
+OLD_C="/Applications/$OLD_C_NAME.app"
+RENAMED_C=no; [ "$OLD_C" = "$NEW_C" ] || RENAMED_C=yes
+info "old Companion name" "$OLD_C_NAME (renamed by the update: $RENAMED_C)"
 ditto "$old_bundle" "$OLD_C"
 xattr -cr "$OLD_C" || true
 start_app "$OLD_C"
 oldexe="$(find "$OLD_C/Contents/MacOS" -maxdepth 1 -type f -perm -u+x ! -name service | head -n1)"
 quit_app "$(basename "$oldexe")"
-oc2="$(config_file "NeoDesk Support Agent" 2)"
-[ -n "$oc2" ] || oc2="$(dirname "$(config_file "NeoDesk Support Agent" "")")/NeoDesk Support Agent2.toml"
+oc2="$(config_file "$OLD_C_NAME" 2)"
+[ -n "$oc2" ] || oc2="$(dirname "$(config_file "$OLD_C_NAME" "")")/${OLD_C_NAME}2.toml"
 info "old Companion config" "$oc2"
 set_options "$oc2"
 start_app "$OLD_C"
 OLDC_ID="$("$oldexe" --get-id 2>/dev/null | tail -n1)"
 info "old Companion ID" "$OLDC_ID"
 info "old Companion settings" "$(options_of "$oc2")"
-OLDC_KEYPAIR="$(key_hash "$(config_file "NeoDesk Support Agent" "")")"
+OLDC_KEYPAIR="$(key_hash "$(config_file "$OLD_C_NAME" "")")"
 shots old-companion "NeoDesk"
 quit_app "$(basename "$oldexe")"
 
@@ -410,6 +436,7 @@ info "Companion settings after the start from the download" "$(options_of "$(con
 shots companion-uninstalled "NeoDesk"
 quit_app "NeoDesk Companion"
 
+[ "$RENAMED_C" = yes ] || rm -rf "$NEW_C"
 ditto "$new_bundle" "$NEW_C"
 xattr -cr "$NEW_C" || true
 start_app "$NEW_C"
@@ -427,8 +454,10 @@ check "Companion config carried over (key pair)" test "${#OLDC_KEYPAIR}" = 12 -a
 check "Companion keeps its server" grep -q "custom-rendezvous-server = '$SERVER_HOST'" "$nc2"
 check "NeoDesk Companion joins the server" joined "$NEWC_ID"
 notarised "Companion after the update" "$NEW_C" "$NEW_COMPANION"
-check "no process of the old Companion bundle runs" test -z "$(app_processes "NeoDesk Support Agent")"
-check "the old bundle NeoDesk Support Agent.app is gone" test ! -e "$OLD_C"
+if [ "$RENAMED_C" = yes ]; then
+  check "no process of the old Companion bundle runs" test -z "$(app_processes "$OLD_C_NAME")"
+  check "the old bundle $OLD_C_NAME.app is gone" test ! -e "$OLD_C"
+fi
 info "installed Companion settings" "$(options_of "$nc2")"
 info "Companion config folder before quick support" "$(ls -la "$(dirname "$nc2")" 2>&1 | tr '\n' ';')"
 shots new-companion "NeoDesk"
