@@ -718,6 +718,15 @@ jobs:
             gh release download "${{ inputs.kx_old_desktop }}" -R "$SRC" -D kx-old -p "neodesk-*-windows-x86_64.exe"
             ls kx-new | head -20; ls kx-old
           fi
+      - name: NeoDesk Headless of desktop_run, for the rules parts
+        if: endsWith(matrix.part, '-rules')
+        shell: bash
+        run: |
+          set -euo pipefail
+          os=linux-x86_64
+          if [ "$RUNNER_OS" = Windows ]; then os=windows-x86_64; fi
+          gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n "neodesk-headless-$os" -D run-headless
+          ls run-headless
       - name: Tools
         shell: bash
         run: |
@@ -745,8 +754,8 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           export OUT="$PWD/out" RELEASES="$PWD/releases" NEXT_RELEASES="$PWD/releases-next"
-          export RUN_DESKTOP="$PWD/run-desktop" RUN_COMPANION="$PWD/run-companion"
-          if [ "$RUNNER_OS" = Windows ]; then export RUN_DESKTOP="$(cygpath -w "$RUN_DESKTOP")" RUN_COMPANION="$(cygpath -w "$RUN_COMPANION")"; fi
+          export RUN_DESKTOP="$PWD/run-desktop" RUN_COMPANION="$PWD/run-companion" RUN_HEADLESS="$PWD/run-headless"
+          if [ "$RUNNER_OS" = Windows ]; then export RUN_DESKTOP="$(cygpath -w "$RUN_DESKTOP")" RUN_COMPANION="$(cygpath -w "$RUN_COMPANION")" RUN_HEADLESS="$(cygpath -w "$RUN_HEADLESS")"; fi
           if [ -n "${{ inputs.kx_old_desktop }}" ] && [ "$E2E_PART" = win-desktop ]; then
             export E2E_KX=1 KX_NEW_PORTABLE="$(cygpath -w "$PWD/kx-new")" KX_OLD_SETUP="$(cygpath -w "$PWD/kx-old")"
           fi

@@ -11,6 +11,11 @@ main (test repo only). One part per job:
                    the resource control rules the installed Companion applies:
                    drive rules, monitor rules on virtual screens, the disc
                    drive log with a mounted ISO
+    win-rules      NeoDesk Headless of desktop_run (a neodesk-headless.yml
+                   run), enrolled with a token, then the disk and usage rules
+                   (neodeskapp/neodesk#708, #709) set, followed, checked on
+                   the runner and lifted, and the uninstall with rules on
+    linux-rules    the same on Linux with Headless's deb
     win-pair       a Companion installed by hand with its MSI and no SERVER,
                    joined with an invite in the Companion's setup
     win-rdp        the silent install, then a person signed in over Remote
@@ -1638,6 +1643,432 @@ def win_disc_log(c, device_id, service_name):
     info("k: the app's log about drives", app_log_lines(r"drive event|resource"))
 
 
+# --- Disk and usage rules (neodeskapp/neodesk#708, #709) ------------------
+
+def rc_reports(c, device_id):
+    """The device's last report per kind, as the console's rules editor
+    reads it: {kind: {"state", "detail"}}."""
+    _, answer = c.json("GET", f"/api/panel/resource-control/policies/{device_id}")
+    return answer.get("reports") or (answer.get("data") or {}).get("reports") or {}
+
+
+def rc_rules(c, prefix, rules, restart):
+    """Saves `rules` as the default rules and has the app read them now."""
+    status, answer = c.json("PUT", "/api/panel/resource-control/org-policy", rules)
+    check(f"{prefix}: the console saves the rules {json.dumps(rules)[:200]}", status == 200, f"HTTP {status} {json.dumps(answer)[:300]}")
+    restart()
+
+
+def rc_report(c, prefix, device_id, kind, states, seconds=240, contains=""):
+    """Waits for the device's report on `kind` in one of `states`."""
+    def reported():
+        report = rc_reports(c, device_id).get(kind)
+        return report if report and report.get("state") in states and contains in report.get("detail", "") else None
+    report = wait_for(reported, seconds, 5)
+    last = rc_reports(c, device_id).get(kind)
+    check(f"{prefix}: the device reports {kind} as {' or '.join(states)}{' saying ' + repr(contains) if contains else ''}", bool(report), json.dumps(last))
+    return report or last or {}
+
+
+WIN_RC = {
+    "Deny_Write disks": (r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices\{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}", "Deny_Write"),
+    "NoDrives": (r"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoDrives"),
+}
+
+
+def win_rc_values():
+    return {label: ps(f"(Get-ItemProperty -Path '{key}' -Name '{name}' -ErrorAction SilentlyContinue).'{name}'") for label, (key, name) in WIN_RC.items()}
+
+
+def diskpart(lines):
+    script = WORK / "diskpart.txt"
+    script.write_text("\n".join(lines) + "\n", encoding="ascii")
+    return run(["diskpart", "/s", str(script)], 300)
+
+
+def can_write(path):
+    try:
+        Path(path).write_text("NeoDesk e2e", encoding="utf-8")
+        Path(path).unlink()
+        return True
+    except OSError as err:
+        info("j: the write failed", f"{path}: {err}")
+        return False
+
+
+def cpu_seconds(pids):
+    out = ps(f"(Get-Process -Id {','.join(str(p) for p in pids)} -ErrorAction SilentlyContinue | Measure-Object CPU -Sum).Sum")
+    try:
+        return float(out.replace(",", "."))
+    except ValueError:
+        return 0.0
+
+
+def cpu_over(pids, seconds=10):
+    before = cpu_seconds(pids)
+    time.sleep(seconds)
+    return cpu_seconds(pids) - before
+
+
+HEADLESS_WIN = PF / "NeoDesk Headless"
+
+
+def win_headless(c):
+    """j: NeoDesk Headless of desktop_run (a neodesk-headless.yml run of
+    the branch under test, fetched before the test: during it
+    api.github.com is the stand-in) from its zip with install.ps1, enrolled
+    with a device token. Its service runs as SYSTEM and follows the server's rules
+    over plain HTTP."""
+    folder = WORK / "headless-win"
+    archive = next(iter(sorted(Path(os.environ.get("RUN_HEADLESS", "run-headless")).glob("*.zip"))), None)
+    check("j: the Headless build's zip is there", bool(archive), os.environ.get("RUN_HEADLESS", ""))
+    if not archive:
+        return None
+    zipfile.ZipFile(archive).extractall(folder / "zip")
+    script = next(iter(sorted((folder / "zip").rglob("install.ps1"))), None)
+    code, out = run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)], 300)
+    info("j: install.ps1", f"exit {code} {out.strip()[-300:]}")
+    check("j: NeoDesk Headless is installed with its service", service("NeoDesk Headless") == "Running", service("NeoDesk Headless"))
+    status, made = c.json("POST", "/api/panel/tokens", {"name": "e2e headless"})
+    token = made.get("token") or (made.get("data") or {}).get("token") or ""
+    code, out = run([str(HEADLESS_WIN / "neodesk.exe"), "--enroll", "--server", "127.0.0.1", "--key", server_key(), "--token", token, "--api", API], 120)
+    info("j: neodesk --enroll", f"exit {code} {out.replace(token, '<token>').strip()[-300:]}")
+    device_id = wait_for(lambda: (lambda i: i if re.fullmatch(r"\d{6,}", i) else None)(cli(HEADLESS_WIN, "--get-id")), 90, 3) or ""
+    listed = wait_for(lambda: device_listed(c, device_id), 150, 5) if device_id else None
+    check("j: Headless is in the console's device list, enrolled by its token", bool(listed), f"ID {device_id} {short(listed)}")
+    return device_id if listed else None
+
+
+def win_disk_and_usage_rules(c, device_id, service_name):
+    """j: the disk and usage rules on the installed Companion: read-only
+    removable disks, hidden drives, disk health, CPU limit, allowed programs
+    and disk space per user. Each rule is set as the server's default rule,
+    its report and its effect checked, then lifted, and the computer checked
+    to be as before."""
+    restart = lambda: rc_restart(service_name)  # noqa: E731
+    before = win_rc_values()
+    info("j: the registry before any rule", before)
+    # A VHD as R:, which the read-only and hidden rules act on
+    vhd = WORK / "rb-disk.vhdx"
+    code, out = diskpart([f"create vdisk file={vhd} maximum=256 type=expandable", "attach vdisk", "create partition primary",
+                          "format fs=ntfs quick label=RBTEST", "assign letter=R"])
+    info("j: a VHD as R:", f"exit {code} {out.strip()[-300:]}")
+    check("j: R: takes files before any rule", can_write(r"R:\before.txt"))
+    info("j: R: as Windows sees it", ps("Get-Disk | Where-Object { $_.Location -like '*rb-disk*' } | Select-Object Number,BusType,IsBoot,IsSystem | ConvertTo-Json -Compress"))
+
+    with section("j: read-only removable disks, hidden drives and disk health"):
+        rc_rules(c, "j", {"disks": {"readonly": True, "smart_monitoring": True, "hidden_partitions": ["R:", "C:"]},
+                          "quotas": {"bandwidth_limit_bps": 10_000_000}}, restart)
+        report = rc_report(c, "j", device_id, "disks", ("compliant", "partial", "noncompliant", "unsupported"))
+        info("j: the disk report", report)
+        now = win_rc_values()
+        info("j: the registry with the rules", now)
+        check("j: removable disks are denied writes (Removable Disks policy)", now["Deny_Write disks"] == "1", now)
+        check("j: R: is hidden in File Explorer (NoDrives bit 17) and C: is not", now["NoDrives"] == str(1 << 17), now)
+        detail = report.get("detail", "")
+        check("j: the report says R: is hidden and C: stays visible", "R: hidden in File Explorer" in detail and "C: stays visible" in detail, detail)
+        check("j: the report says how the disks' health is", "healthy" in detail or "no health" in detail or "failing" in detail, detail)
+        # The policy holds for disks opened after it: plug the VHD in again
+        diskpart([f"select vdisk file={vhd}", "detach vdisk"])
+        diskpart([f"select vdisk file={vhd}", "attach vdisk"])
+        time.sleep(5)
+        info("j: R: after the read-only rule, plugged in again", "takes files" if can_write(r"R:\during.txt") else "refuses files")
+        quotas = rc_report(c, "j", device_id, "quotas", ("unsupported",), contains="Windows can't limit each user's bandwidth")
+        info("j: the usage limits report", quotas)
+        rc_rules(c, "j", {}, restart)
+        back = wait_for(lambda: win_rc_values() == before, 240, 5)
+        check("j: without the rules the registry is as before", bool(back), f"before {before} after {win_rc_values()}")
+        diskpart([f"select vdisk file={vhd}", "detach vdisk"])
+        diskpart([f"select vdisk file={vhd}", "attach vdisk"])
+        time.sleep(5)
+        check("j: R: takes files again after the rules went", can_write(r"R:\after.txt"))
+
+    with section("j: CPU limit per user (job objects)"):
+        # Started by the desktop's Explorer, outside the runner's job
+        # object: a program in a job of its own can't join the user's job
+        # (the app reports how many)
+        script = WORK / "rbbusy.cmd"
+        script.write_text(f'@"{sys.executable}" -c "while True: pass" rbbusy\r\n', encoding="ascii")
+        for _ in range(3):
+            run(["explorer.exe", str(script)], 30)
+        time.sleep(8)
+        listed = ps("Get-CimInstance Win32_Process -Filter \"Name = 'python.exe'\" | Where-Object { $_.CommandLine -like '*rbbusy*' } | ForEach-Object { $_.ProcessId }")
+        pids = [int(p) for p in listed.split() if p.isdigit()]
+        info("j: busy loops started by Explorer", pids)
+        busy = []
+        try:
+            free = cpu_over(pids)
+            info("j: three busy loops, CPU seconds in 10 s without a limit", f"{free:.1f}")
+            rc_rules(c, "j", {"quotas": {"cpu_limit_percent": 25}}, restart)
+            report = rc_report(c, "j", device_id, "quotas", ("compliant", "partial"), contains="job objects")
+            info("j: the usage limits report", report)
+            time.sleep(5)
+            limited = cpu_over(pids)
+            cpus = os.cpu_count() or 4
+            info("j: CPU seconds in 10 s with a 25 percent limit", f"{limited:.1f} on {cpus} CPUs")
+            check("j: the busy loops get at most a quarter of the computer (with a margin)", limited <= 10 * cpus * 0.25 * 1.3 and limited < free * 0.7, f"{limited:.1f} s, without the limit {free:.1f} s")
+            rc_rules(c, "j", {}, restart)
+            again = wait_for(lambda: (lambda s: s if s > free * 0.8 else None)(cpu_over(pids, 5) * 2), 240, 5)
+            check("j: without the rule the busy loops get the CPU back", bool(again), f"{again} s in 10 s, before {free:.1f} s")
+            info("j: the app's log about the usage limits", app_log_lines(r"usage limits"))
+        finally:
+            ps(f"Stop-Process -Id {','.join(str(p) for p in pids) or '0'} -Force -ErrorAction SilentlyContinue")
+
+    with section("j: allowed programs (checked after the start)"):
+        folder = Path(r"C:\rb-programs")
+        folder.mkdir(exist_ok=True)
+        ping = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "PING.EXE"
+        for name in ("rbping.exe", "rbping-ok.exe"):
+            shutil.copy(ping, folder / name)
+        # What this job runs itself while the rule holds stays allowed
+        allowed = ["rbping-ok.exe", "python.exe", Path(os.environ["SERVER_NEW"]).name, "node.exe", "Runner.Worker.exe", "Runner.Listener.exe", "git.exe", "gh.exe", "bash.exe"]
+        rc_rules(c, "j", {"quotas": {"process_whitelist": allowed}}, restart)
+        report = rc_report(c, "j", device_id, "quotas", ("partial",), contains="Checked after the start")
+        info("j: the usage limits report", report)
+        time.sleep(3)
+        unlisted = subprocess.Popen([str(folder / "rbping.exe"), "-t", "127.0.0.1"], stdout=subprocess.DEVNULL)
+        listed = subprocess.Popen([str(folder / "rbping-ok.exe"), "-t", "127.0.0.1"], stdout=subprocess.DEVNULL)
+        ended = wait_for(lambda: unlisted.poll() is not None, 20, 1)
+        check("j: a program that isn't on the list is ended within seconds", bool(ended), f"exit {unlisted.poll()}")
+        check("j: a program on the list keeps running", listed.poll() is None, f"exit {listed.poll()}")
+        info("j: the app's log about the programs", app_log_lines(r"allowed program"))
+        rc_rules(c, "j", {}, restart)
+        time.sleep(20)
+        free = subprocess.Popen([str(folder / "rbping.exe"), "-t", "127.0.0.1"], stdout=subprocess.DEVNULL)
+        time.sleep(8)
+        check("j: without the rule the same program keeps running", free.poll() is None, f"exit {free.poll()}")
+        for p in (unlisted, listed, free):
+            if p.poll() is None:
+                p.kill()
+
+    with section("j: disk space per user (NTFS quotas)"):
+        def quota_state():
+            return ps("(Get-CimInstance Win32_QuotaSetting | Where-Object { $_.VolumePath -like 'C:*' }).State")
+        state_before = quota_state()
+        info("j: NTFS quota state of C: before", state_before)
+        # The calls the app makes through the DiskQuota COM object, one by
+        # one, so a failure says which
+        info("j: the DiskQuota COM object", ps("foreach ($step in @("
+            "{ $script:dq = New-Object -ComObject Microsoft.DiskQuota }, "
+            "{ $dq.Initialize('C:\\', $false) }, "
+            "{ $dq.UserNameResolution = 0 }, "
+            "{ $dq.QuotaState }, "
+            "{ $dq.QuotaFileIncomplete }, "
+            "{ $dq.QuotaFileRebuilding }, "
+            "{ $dq.FindUser(\"$env:COMPUTERNAME\\$env:USERNAME\") | Select-Object QuotaUsed, QuotaLimit, QuotaThreshold | ConvertTo-Json -Compress })) "
+            "{ try { \"ok $step => $(& $step)\" } catch { \"FAILED $step => $($_.Exception.Message)\" } }", 120))
+        rc_rules(c, "j", {"quotas": {"disk_quota_bytes": 900 * 10**9}}, restart)
+        rc_report(c, "j", device_id, "quotas", ("partial", "compliant"), 300)
+
+        def counted():
+            text = ps("fsutil quota query C: | Out-String")
+            m = re.search(r"0x([0-9a-fA-F]{8})", text)
+            return m and not int(m.group(1), 16) & 0x300
+        done = wait_for(counted, 1200, 15)
+        check("j: Windows has counted each user's files", bool(done), ps("fsutil quota query C: | Select-Object -First 3 | Out-String"))
+        restart()
+        report = rc_report(c, "j", device_id, "quotas", ("compliant",), 300, contains="900 GB")
+        info("j: the usage limits report", report)
+        me = ps("$n = $env:USERNAME; (Get-CimInstance Win32_DiskQuota | Where-Object { $_.QuotaVolume.DeviceID -eq 'C:' -and $_.User.Name -eq $n } | Select-Object -First 1 | "
+                "ForEach-Object { \"$($_.DiskSpaceUsed) $($_.Limit)\" })")
+        info("j: this account's use and limit on C:", me)
+        used = int(me.split()[0]) if me.split() else 0
+        check("j: this account's limit on C: is 900 GB", me.split()[1:] == [str(900 * 10**9)], me)
+        # A limit just above what it has: a big file must not fit
+        limit_gb = -(-int(used / 0.9 + 3 * 10**9) // 10**9)
+        rc_rules(c, "j", {"quotas": {"disk_quota_bytes": limit_gb * 10**9}}, restart)
+        rc_report(c, "j", device_id, "quotas", ("compliant",), 300, contains=f"{limit_gb} GB")
+        big = Path(r"C:\rb-programs\big.bin")
+        size = limit_gb * 10**9 - used + 10**9
+        code, out = run(["fsutil", "file", "createnew", str(big), str(size)], 300)
+        check(f"j: a file past the {limit_gb} GB limit doesn't fit", code != 0 and not big.exists(), f"exit {code} {out.strip()[-200:]}")
+        big.unlink(missing_ok=True)
+        rc_rules(c, "j", {}, restart)
+        back = wait_for(lambda: quota_state() == state_before, 300, 10)
+        check("j: without the rule the quota state of C: is as before", bool(back), f"before {state_before} now {quota_state()}")
+        if state_before != "0":
+            mine = ps("$n = $env:USERNAME; (Get-CimInstance Win32_DiskQuota | Where-Object { $_.QuotaVolume.DeviceID -eq 'C:' -and $_.User.Name -eq $n } | Select-Object -First 1).Limit")
+            check("j: this account has no limit again", mine in ("18446744073709551615", "-1", ""), mine)
+        code, out = run(["fsutil", "file", "createnew", str(big), str(size)], 300)
+        check("j: the same file fits without the rule", code == 0, f"exit {code} {out.strip()[-200:]}")
+        big.unlink(missing_ok=True)
+
+    with section("j: uninstalling lifts the rules"):
+        rc_rules(c, "j", {"disks": {"readonly": True, "hidden_partitions": ["R:"]}}, restart)
+        on = wait_for(lambda: win_rc_values()["Deny_Write disks"] == "1", 240, 5)
+        check("j: the rules hold before the uninstall", bool(on), win_rc_values())
+        script = next(iter(sorted((WORK / "headless-win" / "zip").rglob("install.ps1"))), None)
+        code, out = run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-Uninstall"], 300)
+        info("j: install.ps1 -Uninstall", f"exit {code} {out.strip()[-300:]}")
+        check("j: after the uninstall the registry is as before", win_rc_values() == before, f"before {before} after {win_rc_values()}")
+    diskpart([f"select vdisk file={vhd}", "detach vdisk"])
+
+
+def linux_headless(c):
+    """k: NeoDesk Headless of desktop_run (a neodesk-headless.yml run of
+    the branch under test) from its deb, enrolled with a device token. It
+    follows the server's rules over plain HTTP, as the Companion does on
+    Windows."""
+    folder = Path(os.environ.get("RUN_HEADLESS", "run-headless"))
+    deb = next(iter(sorted(folder.glob("*amd64.deb")) or sorted(folder.glob("*.deb"))), None)
+    check("k: the Headless build's deb is there", bool(deb), sorted(p.name for p in folder.glob("*")) if folder.exists() else str(folder))
+    if not deb:
+        return None
+    code, out = sh(f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq '{deb}'", 900)
+    check("k: NeoDesk Headless installs with its service", code == 0 and sh("systemctl is-active neodesk")[1].strip() == "active", out.strip()[-300:])
+    status, made = c.json("POST", "/api/panel/tokens", {"name": "e2e headless"})
+    token = made.get("token") or (made.get("data") or {}).get("token") or ""
+    code, out = sh(f"sudo neodesk --enroll --server 127.0.0.1 --key '{server_key()}' --token '{token}' --api '{API}'", 120)
+    info("k: neodesk --enroll", f"exit {code} {out.replace(token, '<token>').strip()[-300:]}")
+    def headless_id():
+        lines = sh("sudo neodesk --get-id")[1].strip().splitlines()
+        found = lines[-1].strip() if lines else ""
+        return found if re.fullmatch(r"\d{6,}", found) else None
+    device_id = wait_for(headless_id, 60, 3) or ""
+    listed = wait_for(lambda: device_listed(c, device_id), 150, 5) if device_id else None
+    check("k: Headless is in the console's device list, enrolled by its token", bool(listed), f"ID {device_id} {short(listed)}")
+    return device_id if listed else None
+
+
+def scsi_debug_disk():
+    _, out = sh("lsblk -dno NAME,MODEL | awk '$2 == \"scsi_debug\" {print $1}' | head -1")
+    return out.strip()
+
+
+def linux_disk_and_usage_rules(c, device_id):
+    """k: the disk and usage rules on NeoDesk Headless: read-only removable
+    disks (a removable scsi_debug disk), hidden partitions, disk health,
+    bandwidth (a download from a user's slice), disk space per user (an
+    ext4 image with user quotas) and allowed programs (apps of a user's
+    systemd). Each rule is set as the server's default rule, its report and
+    its effect checked, then lifted; at the end the package is removed
+    with rules on, which must lift them too."""
+    restart = lambda: sh("sudo systemctl restart neodesk")  # noqa: E731
+    me = os.environ.get("USER") or sh("id -un")[1].strip()
+    uid = sh("id -u")[1].strip()
+    # One package per call: a missing one must not take the others along
+    for package in ("smartmontools", "nftables", "linux-modules-extra-$(uname -r)"):
+        code, out = sh(f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \"{package}\" 2>&1 | tail -2", 900)
+        info(f"k: apt-get install {package}", f"exit {code} {out.strip()[-200:]}")
+    code, out = sh("sudo modprobe scsi_debug removable=1 dev_size_mb=64 && sleep 5", 120)
+    disk = scsi_debug_disk()
+    check("k: a removable test disk (scsi_debug) is there", bool(disk), f"exit {code} {out.strip()[-200:]} {sh('lsblk -o NAME,RM,MODEL,TRAN')[1]}")
+    stick = "/mnt/rbstick"
+    if disk:
+        sh(f"sudo mkfs.vfat /dev/{disk} >/dev/null && sudo mkdir -p {stick} && sudo mount -o uid={uid} /dev/{disk} {stick}")
+    writable = lambda: sh(f"touch {stick}/probe && rm -f {stick}/probe")[0] == 0  # noqa: E731
+    check("k: the test disk takes files before any rule", bool(disk) and writable())
+
+    with section("k: read-only removable disks, hidden partitions and disk health"):
+        rc_rules(c, "k", {"disks": {"readonly": True, "smart_monitoring": True, "hidden_partitions": [stick, "/"]}}, restart)
+        report = rc_report(c, "k", device_id, "disks", ("compliant", "partial", "noncompliant", "unsupported"))
+        info("k: the disk report", report)
+        detail = report.get("detail", "")
+        check("k: the report says the removable disks are read-only", "removable disks are read-only" in detail.lower(), detail)
+        check(f"k: the report says {stick} is hidden and / stays visible", f"{stick} hidden from file managers" in detail and "/ stays visible" in detail, detail)
+        check("k: the report says how the disks' health is", "healthy" in detail or "no health" in detail or "failing" in detail, detail)
+        check("k: the kernel holds the test disk read-only", sh(f"cat /sys/block/{disk}/ro")[1].strip() == "1")
+        check("k: its file system is mounted read-only now", sh(f"findmnt -no OPTIONS {stick}")[1].startswith("ro"), sh(f"findmnt -no OPTIONS {stick}")[1])
+        check("k: it takes no files", not writable())
+        props = sh(f"udevadm info --query=property --name=/dev/{disk}")[1]
+        check("k: UDisks is told to ignore the hidden file system (UDISKS_IGNORE=1)", "UDISKS_IGNORE=1" in props, props[-300:])
+        # Plugged in again: the udev rule makes it read-only as it appears
+        sh(f"sudo umount {stick}; echo 1 | sudo tee /sys/block/{disk}/device/delete >/dev/null; sleep 2; "
+           "for h in /sys/class/scsi_host/host*/scan; do echo '- - -' | sudo tee $h >/dev/null; done; sleep 5")
+        disk = scsi_debug_disk()
+        check("k: plugged in again, the disk is read-only from the start", bool(disk) and sh(f"cat /sys/block/{disk}/ro")[1].strip() == "1", disk)
+        sh(f"sudo mount -o uid={uid} /dev/{disk} {stick}")
+        rc_rules(c, "k", {}, restart)
+        back = wait_for(lambda: sh(f"cat /sys/block/{disk}/ro")[1].strip() == "0", 240, 5)
+        check("k: without the rules the disk is writable again", bool(back))
+        sh(f"sudo mount -o remount,rw {stick}")
+        check("k: and takes files", writable())
+        check("k: the udev rules NeoDesk wrote are gone", sh("ls /etc/udev/rules.d/72-neodesk-readonly-disks.rules /etc/udev/rules.d/72-neodesk-hidden-partitions.rules 2>/dev/null")[1].strip() == "")
+        props = sh(f"udevadm info --query=property --name=/dev/{disk}")[1]
+        check("k: UDisks no longer ignores it", "UDISKS_IGNORE=1" not in props, props[-200:])
+
+    with section("k: bandwidth per user (nftables)"):
+        url = "https://speed.cloudflare.com/__down?bytes=60000000"
+
+        def speed(slice_unit=True):
+            where = f"--uid={me} --slice=user-{uid}.slice" if slice_unit else ""
+            _, out = sh(f"sudo systemd-run --quiet {where} --wait --pipe curl -s -o /dev/null -m 15 -w '%{{speed_download}}' '{url}'", 60)
+            try:
+                return float(out.strip().splitlines()[-1].replace(",", "."))
+            except (ValueError, IndexError):
+                return 0.0
+        free = speed()
+        info("k: a download in the user's slice without a limit, bytes/s", f"{free:.0f}")
+        rc_rules(c, "k", {"quotas": {"bandwidth_limit_bps": 8_000_000}}, restart)
+        report = rc_report(c, "k", device_id, "quotas", ("compliant",), contains="8 Mbit/s")
+        info("k: the usage limits report", report)
+        check("k: the nftables table is loaded", sh("sudo nft list table inet neodesk_bandwidth")[0] == 0)
+        limited = speed()
+        info("k: the same download with 8 Mbit/s, bytes/s", f"{limited:.0f}")
+        check("k: the user's download stays near 1 MB/s", 0 < limited <= 1_000_000 * 1.35 and limited < free / 3, f"{limited:.0f} B/s, without the limit {free:.0f} B/s")
+        system = speed(False)
+        check("k: a system service's download is not limited", system > 3_000_000, f"{system:.0f} B/s")
+        rc_rules(c, "k", {}, restart)
+        gone = wait_for(lambda: sh("sudo nft list table inet neodesk_bandwidth")[0] != 0, 240, 5)
+        check("k: without the rule the table is gone", bool(gone))
+        again = speed()
+        check("k: and the user's download is fast again", again > 3_000_000, f"{again:.0f} B/s")
+
+    with section("k: disk space per user (file system quotas)"):
+        sh("sudo truncate -s 3G /var/tmp/rbq.img && sudo mkfs.ext4 -q -F -O quota -E quotatype=usrquota /var/tmp/rbq.img && "
+           "sudo mkdir -p /home2 && sudo mount -o loop /var/tmp/rbq.img /home2 && sudo useradd -m -d /home2/rbq rbq")
+        fits = lambda: sh("sudo -u rbq fallocate -l 1500M /home2/rbq/big; r=$?; sudo rm -f /home2/rbq/big; exit $r")  # noqa: E731
+        check("k: 1.5 GB fit into the test user's home before the rule", fits()[0] == 0)
+        rc_rules(c, "k", {"quotas": {"disk_quota_bytes": 1_000_000_000}}, restart)
+        report = rc_report(c, "k", device_id, "quotas", ("compliant", "partial"), contains="1 GB for")
+        info("k: the usage limits report", report)
+        code, out = fits()
+        check("k: 1.5 GB don't fit any more (Disk quota exceeded)", code != 0 and "quota" in out.lower(), out.strip()[-200:])
+        rc_rules(c, "k", {}, restart)
+        back = wait_for(lambda: fits()[0] == 0, 240, 10)
+        check("k: without the rule they fit again", bool(back))
+
+    with section("k: allowed programs (checked after the start)"):
+        sh(f"sudo loginctl enable-linger {me}")
+        wait_for(lambda: Path(f"/run/user/{uid}/bus").exists(), 60, 2)
+        sh("cp /usr/bin/sleep /tmp/rbsleep && cp /usr/bin/sleep /tmp/rbsleep-ok")
+        user = f"XDG_RUNTIME_DIR=/run/user/{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"
+
+        def start(unit, exe):
+            return sh(f"{user} systemd-run --user --slice=app.slice --unit={unit} {exe} 300")
+
+        def active(unit):
+            return sh(f"{user} systemctl --user is-active {unit}")[1].strip() == "active"
+        rc_rules(c, "k", {"quotas": {"process_whitelist": ["rbsleep-ok"]}}, restart)
+        report = rc_report(c, "k", device_id, "quotas", ("partial",), contains="Checked after the start")
+        info("k: the usage limits report", report)
+        time.sleep(3)
+        start("app-rbtest-unlisted-1", "/tmp/rbsleep")
+        start("app-rbtest-listed-2", "/tmp/rbsleep-ok")
+        ended = wait_for(lambda: not active("app-rbtest-unlisted-1"), 20, 1)
+        check("k: a program the desktop starts that isn't on the list is ended within seconds", bool(ended))
+        check("k: a program on the list keeps running", active("app-rbtest-listed-2"))
+        _, cgroup = sh(f"{user} systemctl --user show -p ControlGroup app-rbtest-listed-2")
+        info("k: where the test apps run", cgroup.strip())
+        info("k: the app's log about the programs", sh("sudo journalctl -u neodesk --no-pager | grep -i 'allowed program' | tail -5")[1])
+        rc_rules(c, "k", {}, restart)
+        time.sleep(20)
+        start("app-rbtest-unlisted-3", "/tmp/rbsleep")
+        time.sleep(8)
+        check("k: without the rule the same program keeps running", active("app-rbtest-unlisted-3"))
+        sh(f"{user} systemctl --user stop app-rbtest-listed-2 app-rbtest-unlisted-3; true")
+
+    with section("k: removing the package lifts the rules"):
+        rc_rules(c, "k", {"disks": {"readonly": True, "hidden_partitions": [stick]}, "quotas": {"bandwidth_limit_bps": 8_000_000}}, restart)
+        rc_report(c, "k", device_id, "quotas", ("compliant",), contains="8 Mbit/s")
+        check("k: the disk is read-only before the removal", sh(f"cat /sys/block/{disk}/ro")[1].strip() == "1")
+        code, out = sh("sudo DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq neodesk-headless", 300)
+        info("k: apt-get remove", f"exit {code} {out.strip()[-200:]}")
+        check("k: after the removal the disk is writable", sh(f"cat /sys/block/{disk}/ro")[1].strip() == "0")
+        check("k: the nftables table is gone", sh("sudo nft list table inet neodesk_bandwidth")[0] != 0)
+        check("k: NeoDesk's udev rules are gone", sh("ls /etc/udev/rules.d/ | grep -c neodesk")[1].strip() == "0", sh("ls /etc/udev/rules.d/")[1])
+
+
 def locked_after_pairing(title):
     """b: the installed Companion's Server page is locked until Unlock. With
     no server yet Pair with code worked without it (the pairing above); now
@@ -3154,6 +3585,7 @@ def win_rdp(c):
     info("r: refusals in the service log", log.count(IPC_REFUSED))
     shot("rdp-end")
 
+
 def keep_app_logs():
     """The apps' own logs, next to the results."""
     target = OUT / "app-logs"
@@ -3282,6 +3714,18 @@ def main():
                         win_monitor_rules(c, device_id, "NeoDesk Companion")
                     with section("k: Log disc drive use (neodeskapp/neodesk#710)"):
                         win_disc_log(c, device_id, "NeoDesk Companion")
+        elif PART == "win-rules":
+            device_id = None
+            with section("j: NeoDesk Headless joins the console"):
+                device_id = win_headless(c)
+            if device_id:
+                win_disk_and_usage_rules(c, device_id, "NeoDesk Headless")
+        elif PART == "linux-rules":
+            device_id = None
+            with section("k: NeoDesk Headless joins the console"):
+                device_id = linux_headless(c)
+            if device_id:
+                linux_disk_and_usage_rules(c, device_id)
         elif PART == "mac":
             with section("d: quick support on macOS"):
                 mac_quick_support(c, support, label)
