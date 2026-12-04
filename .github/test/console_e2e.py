@@ -3894,8 +3894,10 @@ def fields(path):
             keep.append(f"{key}={value.strip()[:120]}")
     return f"{path}: " + "; ".join(keep)
 for home in sys.argv[1:]:
-    for path in sorted(glob.glob(os.path.join(home, "Library/Preferences/NeoDesk*/*.toml"))):
-        print(fields(path))
+    for root, _dirs, files in os.walk(os.path.join(home, "Library")):
+        for name in sorted(files):
+            if name.endswith(".toml") and "NeoDesk" in root + name:
+                print(fields(os.path.join(root, name)))
 """
 
 
