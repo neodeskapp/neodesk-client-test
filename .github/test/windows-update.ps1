@@ -86,6 +86,14 @@ function Processes {
 function Opt($dir, $key) { (& (App $dir) --option $key 2>$null | Select-Object -Last 1) }
 function Set-Opt($dir, $key, $value) { & (App $dir) --option $key $value 2>$null | Out-Null }
 function Get-Id($dir) { (& (App $dir) --get-id 2>$null | Select-Object -Last 1) }
+# Removes the configs an app of this name left: the service's, the older
+# services' and this account's (the Companion's exe run here before keeps
+# its ID in it, and the MSI's install takes it over).
+function Clear-Config($name) {
+  foreach ($dir in "$env:ProgramData\$name", "$env:APPDATA\$name", "$env:WINDIR\ServiceProfiles\LocalService\AppData\Roaming\$name", "$env:WINDIR\System32\config\systemprofile\AppData\Roaming\$name") {
+    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+  }
+}
 $pf = $env:ProgramFiles
 $startMenu = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs"
 $publicDesktop = "$env:PUBLIC\Desktop"
@@ -253,6 +261,9 @@ Info 'old Companion name' "$oldCName (renamed by the update: $renamedC)"
 Check "Companion MSI keeps the upgrade code of $oldCName" { $oc -and $oc -eq $nc }
 Check 'new Companion MSI product name is NeoDesk Companion' { (Msi-Property $newC.FullName 'ProductName') -eq 'NeoDesk Companion' }
 $silent = @('SERVER=127.0.0.1:21116', "KEY=$key", 'API=http://127.0.0.1:21114')
+# A Companion installed today without Desktop: the ID it derives from the
+# computer, Desktop's, which the update must keep (neodeskapp/neodesk#616)
+Clear-Config 'NeoDesk Companion'
 Msi 'old Companion (silent install)' $oldC.FullName 'old-companion.log' $silent | Out-Null
 Start-Sleep 10
 $oldCDir = Join-Path $pf $oldCName
@@ -263,6 +274,7 @@ Set-Opt $oldCDir 'rename-test-marker' 'kept'
 Start-Sleep 5
 $oldCId = Get-Id $oldCDir
 Info 'old Companion ID' $oldCId
+Check 'old Companion has the ID derived from the computer, as Desktop' { $oldCId -and $oldCId -eq $oldId }
 Check 'old Companion joins the server' { Joined $oldCId }
 Shot 'old-companion'
 
@@ -337,6 +349,7 @@ function Peer($id) {
   $token = (Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri http://127.0.0.1:21114/api/auth/login -Body (@{ username = 'admin'; password = $adminPass } | ConvertTo-Json)).token
   Invoke-RestMethod -Headers @{ Authorization = "Bearer $token" } -Uri "http://127.0.0.1:21114/api/peers/$id"
 }
+Clear-Config 'NeoDesk Companion'
 Msi 'both apps: old Companion' $oldC.FullName 'both-old-companion.log' $silent | Out-Null
 Start-Sleep 10
 $bothOldC = Get-Id $oldCDir
@@ -351,7 +364,8 @@ Set-Opt $oldDir 'api-server' 'http://127.0.0.1:21114'
 Start-Sleep 30
 $bothOldD = Get-Id $oldDir
 Info 'both apps: old Desktop ID' $bothOldD
-Info 'both apps: PK mismatches before the updates' (Mismatches $bothOldD)
+Check 'both apps: the old apps have the same ID (#616)' { $bothOldD -and $bothOldD -eq $bothOldC }
+Check 'both apps: the server refuses the old Desktop key (#616)' { (Mismatches $bothOldD) -gt 0 } "$(Mismatches $bothOldD) PK mismatches"
 Info 'both apps: services before the updates' ((Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'NeoDesk*' } | ForEach-Object { "$($_.Name) $($_.State)" }) -join ' | ')
 
 Msi 'both apps: new Companion (update)' $newC.FullName 'both-new-companion.log' | Out-Null
