@@ -1782,15 +1782,18 @@ def win_disk_and_usage_rules(c, device_id, service_name):
         check("j: R: takes files again after the rules went", can_write(r"R:\after.txt"))
 
     with section("j: CPU limit per user (job objects)"):
-        # Outside the runner's job object where it lets go: a program in a
-        # job of its own can't join the user's (the app reports those)
-        def loop():
-            try:
-                return subprocess.Popen([sys.executable, "-c", "while True: pass"], creationflags=0x01000000)
-            except OSError:
-                return subprocess.Popen([sys.executable, "-c", "while True: pass"])
-        busy = [loop() for _ in range(3)]
-        pids = [p.pid for p in busy]
+        # Started by the desktop's Explorer, outside the runner's job
+        # object: a program in a job of its own can't join the user's job
+        # (the app reports how many)
+        script = WORK / "rbbusy.cmd"
+        script.write_text(f'@"{sys.executable}" -c "while True: pass" rbbusy\r\n', encoding="ascii")
+        for _ in range(3):
+            run(["explorer.exe", str(script)], 30)
+        time.sleep(8)
+        listed = ps("Get-CimInstance Win32_Process -Filter \"Name = 'python.exe'\" | Where-Object { $_.CommandLine -like '*rbbusy*' } | ForEach-Object { $_.ProcessId }")
+        pids = [int(p) for p in listed.split() if p.isdigit()]
+        info("j: busy loops started by Explorer", pids)
+        busy = []
         try:
             free = cpu_over(pids)
             info("j: three busy loops, CPU seconds in 10 s without a limit", f"{free:.1f}")
@@ -1806,8 +1809,7 @@ def win_disk_and_usage_rules(c, device_id, service_name):
             again = wait_for(lambda: (lambda s: s if s > free * 0.8 else None)(cpu_over(pids, 5) * 2), 240, 5)
             check("j: without the rule the busy loops get the CPU back", bool(again), f"{again} s in 10 s, before {free:.1f} s")
         finally:
-            for p in busy:
-                p.kill()
+            ps(f"Stop-Process -Id {','.join(str(p) for p in pids) or '0'} -Force -ErrorAction SilentlyContinue")
 
     with section("j: allowed programs (checked after the start)"):
         folder = Path(r"C:\rb-programs")
@@ -1841,6 +1843,17 @@ def win_disk_and_usage_rules(c, device_id, service_name):
             return ps("(Get-CimInstance Win32_QuotaSetting | Where-Object { $_.VolumePath -like 'C:*' }).State")
         state_before = quota_state()
         info("j: NTFS quota state of C: before", state_before)
+        # The calls the app makes through the DiskQuota COM object, one by
+        # one, so a failure says which
+        info("j: the DiskQuota COM object", ps("foreach ($step in @("
+            "{ $script:dq = New-Object -ComObject Microsoft.DiskQuota }, "
+            "{ $dq.Initialize('C:\\', $false) }, "
+            "{ $dq.UserNameResolution = 0 }, "
+            "{ $dq.QuotaState }, "
+            "{ $dq.QuotaFileIncomplete }, "
+            "{ $dq.QuotaFileRebuilding }, "
+            "{ $dq.FindUser(\"$env:COMPUTERNAME\\$env:USERNAME\") | Select-Object QuotaUsed, QuotaLimit, QuotaThreshold | ConvertTo-Json -Compress })) "
+            "{ try { \"ok $step => $(& $step)\" } catch { \"FAILED $step => $($_.Exception.Message)\" } }", 120))
         rc_rules(c, "j", {"quotas": {"disk_quota_bytes": 900 * 10**9}}, restart)
         rc_report(c, "j", device_id, "quotas", ("partial", "compliant"), 300)
 
