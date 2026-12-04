@@ -1172,6 +1172,38 @@ def kx_viewer(c, folder, device_id, label):
     return lines
 
 
+def kx_signal_tcp(folder, device_id, label, app_logs_version):
+    """The computer registers over TCP (disable-udp), which runs the secure
+    handshake with the signal server: what the server and, when
+    app_logs_version, the app say about its key exchange version. With a
+    server of neodeskapp/neodesk#728 a new app runs 1 and an old one 0; an
+    older server says nothing and the new app runs 0."""
+    def server_lines():
+        log = OUT / "server-new.log"
+        return log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else []
+    mark, before = len(server_lines()), set(kx_log_lines(400))
+    cli(folder, "--option", "disable-udp", "Y")
+    ps("Restart-Service -Name 'NeoDesk Desktop' -Force -ErrorAction Continue", 120)
+    online = wait_for(lambda: (peer(device_id) or {}).get("live_online") is True, 120, 3)
+    time.sleep(20)
+    secured = [line for line in server_lines()[mark:] if "Secure TCP established" in line or "picked key exchange" in line]
+    app = [line for line in kx_log_lines(400) if line not in before and "Connection secured" in line]
+    info(f"k: {label}: the server's secure TCP lines", secured[-6:])
+    info(f"k: {label}: the app's lines", app[-6:])
+    check(f"k: {label}: online over TCP with a secured signal channel", bool(online) and bool(secured), short(peer(device_id), ("id", "live_online", "version")))
+    new_server = any("key exchange version" in line for line in secured)
+    if new_server:
+        want = f"key exchange version {1 if app_logs_version else 0}"
+        check(f"k: {label}: the server ran {want}", any(want in line for line in secured), secured[-3:])
+    if app_logs_version:
+        want = f"Connection secured with key exchange version {1 if new_server else 0}"
+        check(f"k: {label}: the app ran {want[-25:]}", any(want in line for line in app), app[-3:])
+    cli(folder, "--option", "disable-udp", "N")
+    ps("Restart-Service -Name 'NeoDesk Desktop' -Force -ErrorAction Continue", 120)
+    wait_for(lambda: (peer(device_id) or {}).get("live_online") is True, 120, 3)
+    time.sleep(10)
+
+
 def kx_old_device(c, folder, device_id):
     """The old release on the computer: a session from the new build's
     portable program (new controller, old computer) and from the Viewer.
@@ -1181,7 +1213,8 @@ def kx_old_device(c, folder, device_id):
     info("k: the old release installed", f"{setups[0].name} exit {exit_code} {out[-200:]}")
     wait_for(lambda: service("NeoDesk Desktop") == "Running", 90, 3)
     back = wait_for(lambda: (peer(device_id) or {}).get("live_online") is True and peer(device_id), 120, 3)
-    check("k: online with the old release", bool(back), short(peer(device_id), ("id", "live_online", "version")))
+    # The version the server shows lags a heartbeat behind the install
+    check("k: online after the old release's install", bool(back), short(peer(device_id), ("id", "live_online", "version")))
     time.sleep(15)
     shutil.copytree(folder, WORK / "kx-old-app", dirs_exist_ok=True)
     info("k: the computer's own lines so far (signal server channel)", kx_log_lines(10))
@@ -1195,6 +1228,7 @@ def kx_old_device(c, folder, device_id):
         lines = kx_session(exe, device_id, password, "new app to old computer")
         kx_expect(lines, "new app to old computer", "Peer connection", 0)
     kx_viewer(c, folder, device_id, "Viewer to old computer")
+    kx_signal_tcp(folder, device_id, "old app to the signal server", False)
 
 
 def kx_new_device(c, folder, device_id):
@@ -1215,6 +1249,7 @@ def kx_new_device(c, folder, device_id):
     lines = kx_viewer(c, folder, device_id, "Viewer to new computer")
     info("k: the Viewer's version on the new computer: 1 with a server of neodeskapp/neodesk#728, 0 with an older one",
          [line for line in lines if "Controller connection" in line])
+    kx_signal_tcp(folder, device_id, "new app to the signal server", True)
 
 
 def win_quick_support(c, support, label):
