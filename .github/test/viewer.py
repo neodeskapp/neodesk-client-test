@@ -7,12 +7,15 @@ client at /remote) with Playwright (test repo only).
 Signs in on the Viewer's own sign-in page, opens /remote/<id>?standalone=1,
 types the device password when asked and waits for a picture. Prints one
 JSON object: how far it got (loaded, signed_in, viewer_opened,
-password_asked, connected, frame), what the page said, and the console's
+password_asked, connected, frame, and with VIEWER_SWITCH_SESSION switch),
+what the page said, and the console's
 /api/remote/sessions while the session ran. Screenshots go to <out dir> as
 <label>-*.png.
 """
 
 import json
+import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -82,6 +85,52 @@ def painted(page):
         return [{"error": repr(err)[:200]}]
 
 
+# VIEWER_SWITCH_SESSION: after the first picture, pick the Windows session
+# whose name starts with this under Keyboard, Windows sessions, reconnect
+# once the device ends the connection, and wait for a picture again
+# (result "switch").
+SWITCH = os.environ.get("VIEWER_SWITCH_SESSION", "")
+
+
+def switch_session(page):
+    sw = result["switch"] = {"clicked": False, "reconnected": False, "frame": False}
+    try:
+        page.locator('button[aria-haspopup="menu"]', has_text="Keyboard").first.click(timeout=15000)
+        time.sleep(1)
+        shot(page, "7-keyboard-menu")
+        sw["sessions"] = page.get_by_role("menuitemradio").all_inner_texts()
+        target = page.get_by_role("menuitemradio", name=re.compile("^" + re.escape(SWITCH)))
+        target.first.click(timeout=10000)
+        sw["clicked"] = True
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            time.sleep(2)
+            button = page.get_by_role("button", name="Reconnect")
+            if button.count() > 0 and button.first.is_visible():
+                shot(page, "8-ended")
+                button.first.click()
+                sw["reconnected"] = True
+                break
+        deadline = time.time() + 180
+        last = ""
+        while time.time() < deadline:
+            time.sleep(2)
+            pictures = painted(page)
+            last = json.dumps(pictures)
+            if sw["reconnected"] and any(pic.get("colours", 0) > 8 for pic in pictures):
+                sw["frame"] = True
+                break
+        sw["pictures"] = last
+        sw["text"] = visible_text(page)[:800]
+        shot(page, "9-after-switch")
+        if sw["frame"]:
+            time.sleep(25)
+            shot(page, "10-after-switch-later")
+    except Exception as err:  # noqa: BLE001
+        sw["error"] = repr(err)[:400]
+        shot(page, "9-switch-stopped")
+
+
 with sync_playwright() as p:
     browser = p.chromium.launch(args=["--use-gl=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"])
     context = browser.new_context(viewport={"width": 1280, "height": 800})
@@ -139,6 +188,8 @@ with sync_playwright() as p:
         if result["frame"]:
             time.sleep(5)
             shot(page, "6-later")
+        if result["frame"] and SWITCH:
+            switch_session(page)
     except Exception as err:  # noqa: BLE001
         result["notes"].append(f"stopped: {err!r}"[:600])
         result["text"] = visible_text(page)

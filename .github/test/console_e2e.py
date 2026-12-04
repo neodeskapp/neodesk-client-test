@@ -11,6 +11,9 @@ main (test repo only). One part per job:
                    the resource control rules the installed Companion applies
     win-pair       a Companion installed by hand with its MSI and no SERVER,
                    joined with an invite in the Companion's setup
+    win-rdp        the silent install, then a person signed in over Remote
+                   Desktop while the console shows the sign-in screen: the
+                   connection window, the bar and the tray in their session
     win-connect    the Companion's program .exe started without installing:
                    setup with an invite, the home under the note that it
                    isn't installed, then Install, which keeps its ID
@@ -2809,6 +2812,221 @@ def update_main(new_binary):
         fake_github_off()
 
 
+# --- win-rdp: a person on Remote Desktop (neodeskapp/neodesk#821, #820) ---
+
+RDP_TOOL = HERE / "windows-rdp.ps1"
+RDP_COMPANY = "E2E Fernhill IT"
+RDP_OLD_COMPANY = "Old Lab GmbH"
+IPC_REFUSED = "Rejected unauthorized connection on ipc channel"
+BAR_SENTENCE = "is viewing and controlling your computer"
+
+
+def rdp(action, timeout=300):
+    code, out = run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(RDP_TOOL), "-Action", action], timeout)
+    return out.strip()
+
+
+def companion_service_log():
+    """The logs of the Companion's service and server processes."""
+    text = ""
+    for root in (Path(os.environ.get("ProgramData", r"C:\ProgramData")), Path(r"C:\Windows\System32\config\systemprofile\AppData\Roaming")):
+        for f in sorted(root.glob("NeoDesk Companion/log/**/*.log")):
+            if f.parent.name in ("server", "service", "log"):
+                text += f.read_text(encoding="utf-8", errors="replace")
+    return text
+
+
+def console_server_sent_screen():
+    """Whether the newest server process, the one the service started in
+    the console's session, started to send the screen."""
+    folder = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "NeoDesk Companion" / "log" / "server"
+    current = folder / "neodesk_rCURRENT.log"
+    return current.exists() and "new video service" in current.read_text(encoding="utf-8", errors="replace")
+
+
+def refusals():
+    return companion_service_log().count(IPC_REFUSED)
+
+
+def session_of(procs, arg):
+    """The Windows sessions the app's processes with `arg` run in."""
+    return sorted({int(m.group(1)) for p in procs if arg in p for m in [re.match(r"\d+/s(\d+) ", p)] if m})
+
+
+def stale_branding_copy():
+    """An old copy of the branding in the person's own options, as the
+    rename migration carried it over from another server (#820)."""
+    for p in processes():
+        if re.search(r'neodesk\.exe"?\s*$', p):
+            kill_tree(p.split("/", 1)[0])
+    time.sleep(3)
+    config = Path(os.environ["APPDATA"]) / "NeoDesk Companion" / "config"
+    config.mkdir(parents=True, exist_ok=True)
+    file = config / "NeoDesk Companion_local.toml"
+    text = file.read_text(encoding="utf-8", errors="replace") if file.exists() else ""
+    lines = [l for l in text.splitlines() if not l.strip().startswith("branding-")]
+    ours = [f"branding-company-name = '{RDP_OLD_COMPANY}'", "branding-source = 'server'", "branding-mode = 'custom'",
+            "branding-powered-by = 'Y'", "branding-revision = '1700000000000'", "branding-synced-api = 'https://old-lab.example'"]
+    if "[options]" in lines:
+        i = lines.index("[options]") + 1
+        lines[i:i] = ours
+    else:
+        lines += ["", "[options]", *ours]
+    file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    info("r: the person's options with an old company", [l for l in lines if "branding-company" in l])
+
+
+class Watch(threading.Thread):
+    """Every few seconds: the app's processes, Allow in any window of the
+    app that asks, and what each window of the app says."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.stop = threading.Event()
+        self.seen = []  # (seconds, processes, {title: texts})
+        self.clicks = []
+        self.shots = set()
+        self.t0 = time.monotonic()
+
+    def run(self):
+        while not self.stop.is_set():
+            procs = processes()
+            texts = {}
+            for w in windows():
+                title = w.split(":", 1)[1] if ":" in w else ""
+                if not title or title in texts:
+                    continue
+                code, out = ui("dump", title)
+                texts[title] = out
+                if "\tAllow\t" in out:
+                    code, out = ui("click", title, "Allow")
+                    self.clicks.append((round(time.monotonic() - self.t0), title, " ".join(out.split())[:120]))
+                    if code == 0:
+                        info("r: the person clicks Allow", f"{title}: {' '.join(out.split())[:120]}")
+            self.seen.append((round(time.monotonic() - self.t0), procs, texts))
+            servers = session_of(procs, "--server")
+            if any(BAR_SENTENCE in t for t in texts.values()) and servers and servers[0] not in self.shots:
+                self.shots.add(servers[0])
+                shot(f"rdp-bar-server-in-session-{servers[0]}")
+            self.stop.wait(3)
+
+
+def win_install_run_msi(c):
+    """The Companion's MSI of the build run, with the properties the
+    console's Silent install hands msiexec (SERVER, KEY, API, TOKEN)."""
+    msis = sorted(Path(os.environ["RUN_COMPANION"]).rglob("*.msi"))
+    info("r: the run's MSIs", [m.name for m in msis])
+    if not check("r: the build run has a Windows MSI", bool(msis)):
+        return None
+    msi = next((m for m in msis if "companion" in m.name.lower()), msis[0])
+    _, setup = c.json("GET", "/api/panel/companion/setup")
+    server = setup.get("server") or {}
+    status, made = c.json("POST", "/api/panel/tokens", {"name": "e2e rdp install"})
+    token = made.get("token") or (made.get("data") or {}).get("token") or ""
+    check("r: the console makes a device token", status in (200, 201) and bool(token), f"HTTP {status}")
+    props = [f"{k}={v}" for k, v in (("SERVER", server.get("id_server")), ("KEY", server.get("key")), ("API", server.get("api_server")), ("TOKEN", token)) if v]
+    info("r: msiexec properties", [p.split("=", 1)[0] + "=" + ("<token>" if p.startswith("TOKEN=") else p.split("=", 1)[1]) for p in props])
+    code, out = run(["msiexec", "/i", str(msi), "/qn", "/norestart", "/l*v", str(OUT / "msi.log"), *props], 900)
+    info("r: msiexec", f"exit {code} {out[-300:]}")
+    app = PF / "NeoDesk Companion"
+    check("r: NeoDesk Companion is installed with its service", bool(wait_for(lambda: service("NeoDesk Companion") == "Running", 120, 3)) and (app / "neodesk.exe").exists(), f"service {service('NeoDesk Companion')}")
+    time.sleep(10)
+    device_id = cli(app, "--get-id")
+    info("r: this computer's ID", device_id)
+    check("r: the server sees the Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    return device_id
+
+
+def win_rdp(c):
+    """r: the Companion while the person works over Remote Desktop and the
+    console shows the sign-in screen (neodeskapp/neodesk#821). The staff
+    member's session goes to the console (the Viewer's Keyboard, Windows
+    sessions, Console), where nobody is signed in. The person hears about
+    it in their own session: the connection window asks them and shows
+    the bar, their tray stays connected, and the bar names the server's
+    company, not the old one of their own options (#820)."""
+    with section("r: the server's branding names a company"):
+        status, answer = c.json("POST", "/api/settings/branding", {"brandingMode": "custom"})
+        info("r: custom branding mode", f"HTTP {status} {json.dumps(answer)[:200]}")
+        status, answer = c.json("POST", "/api/client-branding", {"company_name": RDP_COMPANY})
+        check("r: the console saves the client branding's company", status == 200, f"HTTP {status} {json.dumps(answer)[:200]}")
+    device_id = None
+    with section("r: the Companion of companion_run, installed with msiexec"):
+        device_id = win_install_run_msi(c)
+    if not device_id:
+        return
+    with section("r: the person's session moves to Remote Desktop"):
+        stale_branding_copy()
+        info("r: before", rdp("sessions"))
+        info("r: the move", rdp("takeover", 400))
+        sessions = rdp("sessions")
+        me = int(ps("(Get-Process -Id $PID).SessionId") or -1)
+        console = re.search(r"console\s+(\d+)\s", sessions)
+        console = int(console.group(1)) if console else -1
+        if not check("r: this job's session is on Remote Desktop and the console is a session of its own",
+                     re.search(rf"rdp-tcp#\d+\s+{re.escape(os.environ.get('USERNAME', ''))}\s+{me}\s+Active", sessions) is not None and console not in (-1, me), sessions):
+            return
+        time.sleep(20)
+        procs = processes()
+        info("r: processes", procs)
+        info("r: the server runs in session", session_of(procs, "--server"))
+        check("r: the person's tray runs in their session", me in session_of(procs, "--tray"), procs)
+        shot("rdp-person")
+    watch = Watch()
+    watch.start()
+    report = {}
+    with section("r: the staff member's session goes to the sign-in screen"):
+        pw = WORK / "rdp-device-password"
+        pw.write_text("not-the-password", encoding="utf-8")
+        code, out = run([sys.executable, str(HERE / "viewer.py"), CONSOLE, "admin", str(WORK / "admin-password"), str(device_id), str(pw), str(OUT), "viewer-rdp"],
+                        900, env=dict(os.environ, VIEWER_SWITCH_SESSION="Console"))
+        (OUT / "viewer-rdp.json").write_text(out, encoding="utf-8")
+        try:
+            report = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            info("r: viewer.py", f"exit {code} {out[-600:]}")
+        watch.stop.set()
+        watch.join(60)
+        sw = report.get("switch") or {}
+        info("r: the Viewer", {k: report.get(k) for k in ("connected", "frame", "notes")})
+        info("r: the switch", {k: sw.get(k) for k in ("sessions", "clicked", "reconnected", "frame", "error", "text")})
+        info("r: Allow clicks", watch.clicks)
+        check("r: the first session shows the person's desktop after Allow", bool(report.get("frame")), report.get("notes", [])[-3:])
+        check("r: the Viewer offers the console's session under Windows sessions and switches to it", sw.get("clicked") and sw.get("reconnected"), sw)
+        on_console = [(t, p, texts) for t, p, texts in watch.seen if console in session_of(p, "--server")]
+        info("r: seconds with the server in the console's session", [t for t, _, _ in on_console])
+        check("r: the server serves the console's sign-in screen after the switch", bool(on_console), [session_of(p, "--server") for _, p, _ in watch.seen][-12:])
+        cm_sessions = sorted({s for _, p, _ in on_console for s in session_of(p, "--cm")})
+        check("r: while it does, the connection window runs in the person's session", me in cm_sessions, f"connection windows in sessions {cm_sessions}, the person's is {me}")
+        check("r: after the switch the server sends the sign-in screen once the person allowed it in their session", console_server_sent_screen(),
+              "the newest server log (the server in the console's session) has no video service")
+        bars = [texts for _, _, texts in on_console for texts in texts.values() if BAR_SENTENCE in texts]
+        bar = bars[-1] if bars else ""
+        (OUT / "rdp-bar.txt").write_text(bar, encoding="utf-8")
+        check("r: the bar in the person's session says who is connected", bool(bar), [list(texts) for _, _, texts in on_console][-5:])
+        any_bars = [texts for _, _, seen in watch.seen for texts in seen.values() if BAR_SENTENCE in texts]
+        named = [l for b in any_bars for l in b.splitlines() if RDP_COMPANY in l or RDP_OLD_COMPANY in l]
+        check(f"r: the bar names the server's company ({RDP_COMPANY}), not the old one of the person's options (#820)",
+              bool(any_bars) and all(RDP_COMPANY in b and RDP_OLD_COMPANY not in b for b in any_bars), sorted(set(named))[:6])
+        trays = sorted({s for _, p, _ in on_console for s in session_of(p, "--tray")})
+        check("r: the person's tray keeps running", me in trays, trays)
+    with section("r: the person's tray while the server stays on the sign-in screen"):
+        before = refusals()
+        time.sleep(90)
+        procs = processes()
+        info("r: the server runs in session", session_of(procs, "--server"))
+        refused = refusals() - before
+        check("r: the server still serves the console's sign-in screen", console in session_of(procs, "--server"), procs)
+        # On the runner the tray of either build doesn't reach the server's
+        # protected pipe from another session at all, so nothing is logged;
+        # the lab's Windows 11 logged a refusal every 5 s
+        info("r: refusals of the person's tray logged in 90 s", refused)
+    log = companion_service_log()
+    (OUT / "companion-service.log").write_text(log, encoding="utf-8")
+    info("r: the service and the server about sessions", [l.strip()[:240] for l in log.splitlines() if re.search(r"session changed|sign-in screen|connection window goes|launch|Rejected unauthorized", l)][-20:])
+    info("r: refusals in the service log", log.count(IPC_REFUSED))
+    shot("rdp-end")
+
 def keep_app_logs():
     """The apps' own logs, next to the results."""
     target = OUT / "app-logs"
@@ -2841,6 +3059,16 @@ def main():
     info("part and mode", f"{PART} {MODE}")
     if PART in UPDATE_PARTS:
         update_main(new_binary)
+        return summary()
+    if PART == "win-rdp":
+        server = Server(new_binary, "new")
+        server.start()
+        try:
+            win_rdp(sign_in("new"))
+        finally:
+            keep_app_logs()
+            info("processes at the end", processes())
+            server.stop()
         return summary()
 
     if MODE == "upgrade":

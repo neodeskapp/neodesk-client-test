@@ -670,6 +670,13 @@ jobs:
           if [ -z "$SERVER_REF" ]; then
             gh release view "${{ inputs.console_server }}" -R neodeskapp/neodesk --json name,targetCommitish -q '"server under test: " + .name + " " + .targetCommitish'
           fi
+          if [ "${{ matrix.part }}" = win-rdp ]; then
+            # The Companion's MSI of companion_run, installed with msiexec:
+            # no release import, so a run whose other platforms failed will do
+            gh run download "${{ inputs.companion_run }}" -R "$SRC" -n neodesk-windows-installers-x86_64 -D run-companion
+            find run-companion -type f
+            exit 0
+          fi
           if [ "$BUILDS" = runs ]; then
             # The Companion as companion_run signed it, under the source
             # repository's name, so the server checks it with its built-in key.
@@ -738,8 +745,8 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           export OUT="$PWD/out" RELEASES="$PWD/releases" NEXT_RELEASES="$PWD/releases-next"
-          export RUN_DESKTOP="$PWD/run-desktop"
-          if [ "$RUNNER_OS" = Windows ]; then export RUN_DESKTOP="$(cygpath -w "$RUN_DESKTOP")"; fi
+          export RUN_DESKTOP="$PWD/run-desktop" RUN_COMPANION="$PWD/run-companion"
+          if [ "$RUNNER_OS" = Windows ]; then export RUN_DESKTOP="$(cygpath -w "$RUN_DESKTOP")" RUN_COMPANION="$(cygpath -w "$RUN_COMPANION")"; fi
           if [ -n "${{ inputs.kx_old_desktop }}" ] && [ "$E2E_PART" = win-desktop ]; then
             export E2E_KX=1 KX_NEW_PORTABLE="$(cygpath -w "$PWD/kx-new")" KX_OLD_SETUP="$(cygpath -w "$PWD/kx-old")"
           fi
