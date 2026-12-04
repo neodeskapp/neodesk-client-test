@@ -2611,6 +2611,9 @@ def win_update_embedded(c):
     info(f"{prefix}: neodesk.exe --silent-install from the zip", f"exit {exit_code} {out[-300:]}")
     check(f"{prefix}: the zip's program installs NeoDesk Companion with its service",
           bool(wait_for(lambda: service("NeoDesk Companion") == "Running", 180, 3)) and (app / "neodesk.exe").exists(), f"service {service('NeoDesk Companion')}")
+    # An install from before neodeskapp/neodesk#805 writes none: the install
+    # is the Companion's package without the managed rules
+    info(f"{prefix}: neodesk-install.txt after the zip's --silent-install of {old_version}", install_file_text(app) or "(none)")
     time.sleep(10)
     device_id = cli(app, "--get-id")
     info(f"{prefix}: this computer's ID", device_id)
@@ -2630,8 +2633,40 @@ def win_update_embedded(c):
         return
     new_programs = zip_programs(new_zip)
     check(f"{prefix}: the two builds' neodesk.exe differ", new_programs.get("neodesk.exe") and new_programs.get("neodesk.exe") != old_programs.get("neodesk.exe"))
-    restart_and_update(c, prefix, "embedded", app, device_id, settings, old_version, new_version, new_programs, old_programs)
+    if restart_and_update(c, prefix, "embedded", app, device_id, settings, old_version, new_version, new_programs, old_programs):
+        embedded_install_file(prefix, app, new_zip, new_version, device_id)
     info(f"{prefix}: the part", f"{(time.monotonic() - t_start) / 60:.1f} min")
+
+
+def install_file_text(app):
+    path = Path(app) / "neodesk-install.txt"
+    return path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+
+
+def embedded_install_file(prefix, app, new_zip, new_version, device_id):
+    """neodeskapp/neodesk#805: after the update the install has the
+    install-time file Install in the Companion's window writes, and so does
+    a --silent-install of the new build from its zip."""
+    text = install_file_text(app)
+    info(f"{prefix}: neodesk-install.txt after the update to {new_version}", text or "(none)")
+    check(f"{prefix}: after the update the install is the managed Companion of this server (companion=Y, no token)",
+          "companion=Y" in text and "127.0.0.1" in text and "token=" not in text)
+    folder = WORK / "embedded-next"
+    zipfile.ZipFile(io.BytesIO(new_zip)).extractall(folder)
+    exe = next(folder.rglob("neodesk.exe"), None)
+    if not exe:
+        check(f"{prefix}: the new zip has neodesk.exe", False)
+        return
+    exit_code, out = run([str(exe), "--silent-install"], 420)
+    info(f"{prefix}: the new zip's --silent-install over it", f"exit {exit_code} {out[-300:]}")
+    running = wait_for(lambda: service("NeoDesk Companion") == "Running", 180, 3)
+    text = install_file_text(app)
+    info(f"{prefix}: neodesk-install.txt after the new zip's --silent-install", text or "(none)")
+    check(f"{prefix}: --silent-install of {new_version} from its zip installs the managed Companion of this server",
+          bool(running) and "companion=Y" in text and "127.0.0.1" in text and "token=" not in text, f"service {service('NeoDesk Companion')}")
+    time.sleep(10)
+    check(f"{prefix}: it keeps its ID", cli(app, "--get-id") == device_id)
+    check(f"{prefix}: the server sees it online", online(device_id, 180), short(peer(device_id), ("id", "last_online", "hostname")))
 
 
 def mac_tar_app(data, folder):
