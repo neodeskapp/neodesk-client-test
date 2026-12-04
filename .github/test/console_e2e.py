@@ -3724,8 +3724,57 @@ def api_tls():
         code, out = sh(f"sudo cp '{ca_file}' /usr/local/share/ca-certificates/neodesk-e2e-api.crt && sudo update-ca-certificates", 120)
     check("the system trusts the API port's test CA", code == 0, out.strip()[-200:])
     TLS_CONTEXT = ssl.create_default_context(cafile=str(ca_file))
-    API = "https://localhost:21114"
+    # The apps drop :21114 from an https API address (a RustDesk rule that
+    # expects a proxy on 443), so they reach the TLS port through a plain
+    # TCP relay on another port
+    for host in ("127.0.0.1", "::1"):
+        tcp_relay(host, TLS_RELAY_PORT, 21114)
+    API = f"https://localhost:{TLS_RELAY_PORT}"
     return {"TLS_CERT": str(API_TLS_DIR / "server.pem"), "TLS_KEY": str(API_TLS_DIR / "server.key"), "TLS_API": "Y"}
+
+
+TLS_RELAY_PORT = 21443
+
+
+def tcp_relay(host, port, target):
+    """Forwards connections to host:port to 127.0.0.1:target, bytes as they
+    are (the TLS stays end to end)."""
+    import socket
+
+    def pipe(a, b):
+        try:
+            while data := a.recv(65536):
+                b.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s_ in (a, b):
+                try:
+                    s_.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def serve(listener):
+        while True:
+            client, _ = listener.accept()
+            try:
+                upstream = socket.create_connection(("127.0.0.1", target), timeout=10)
+                upstream.settimeout(None)
+            except OSError:
+                client.close()
+                continue
+            threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
+            threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
+
+    try:
+        listener = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((host, port))
+        listener.listen(64)
+    except OSError as err:
+        info(f"TCP relay on {host}:{port}", repr(err))
+        return
+    threading.Thread(target=serve, args=(listener,), daemon=True).start()
 
 
 def mac_daemon_label():
