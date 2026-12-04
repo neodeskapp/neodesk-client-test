@@ -1790,7 +1790,6 @@ def win_disk_and_usage_rules(c, device_id, service_name):
             except OSError:
                 return subprocess.Popen([sys.executable, "-c", "while True: pass"])
         busy = [loop() for _ in range(3)]
-        info("j: the busy loops are in a job object already", ps(f"Get-Process -Id {busy[0].pid} | Out-Null; 'started'"))
         pids = [p.pid for p in busy]
         try:
             free = cpu_over(pids)
