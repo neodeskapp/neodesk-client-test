@@ -3097,6 +3097,10 @@ def win_rdp(c):
         procs = processes()
         info("r: processes", procs)
         info("r: the server runs in session", session_of(procs, "--server"))
+        # The owner's call of 4 Dec 2026: the service serves the person's
+        # session by default, so the viewer lands there without switching
+        check("r: the service serves the person's Remote Desktop session by default, not the sign-in screen",
+              session_of(procs, "--server") == [me], f"server in {session_of(procs, '--server')}, the person's session is {me}, the console's {console}")
         check("r: the person's tray runs in their session", me in session_of(procs, "--tray"), procs)
         shot("rdp-person")
     watch = Watch()
@@ -3119,6 +3123,11 @@ def win_rdp(c):
         info("r: the switch", {k: sw.get(k) for k in ("sessions", "clicked", "reconnected", "frame", "error", "text")})
         info("r: Allow clicks", watch.clicks)
         check("r: the first session shows the person's desktop after Allow", bool(report.get("frame")), report.get("notes", [])[-3:])
+        clicked_at = next((t for t, title, _ in watch.clicks), None)
+        # Until the person allowed the first session; the switch comes later
+        before_switch = [session_of(p, "--server") for t, p, _ in watch.seen if clicked_at is None or t <= clicked_at + 3]
+        check("r: until the staff member switches, the server stays in the person's session",
+              [me] in before_switch and all(s in ([me], []) for s in before_switch), before_switch[-8:])
         check("r: the Viewer offers the console's session under Windows sessions and switches to it", sw.get("clicked") and sw.get("reconnected"), sw)
         on_console = [(t, p, texts) for t, p, texts in watch.seen if console in session_of(p, "--server")]
         info("r: seconds with the server in the console's session", [t for t, _, _ in on_console])
