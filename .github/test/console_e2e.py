@@ -1611,6 +1611,10 @@ def win_disc_log(c, device_id, service_name):
         followed = wait_for(lambda: device_report(c, device_id, "optical").get("state") == "compliant", 180, 5)
         check(f"k {label}: the device reports the optical rule followed", bool(followed), json.dumps(device_report(c, device_id, "optical")))
         seen = len(disc_events(c, device_id))
+        # The watcher's first look after a start only notes the drives that
+        # are there (nothing is saved before the first rule that logs):
+        # give it two looks (5 s each) before the disc goes in
+        time.sleep(12)
         info(f"k {label}: the disc goes in", mount())
         if want:
             new = wait_for(lambda: disc_events(c, device_id)[: len(disc_events(c, device_id)) - seen] or None, 120, 5)
