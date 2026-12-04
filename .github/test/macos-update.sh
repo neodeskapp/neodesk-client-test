@@ -298,6 +298,27 @@ jobs_load
 sleep 10
 info "plists of the old Desktop" "$(grep -h -o '/Applications/[^<]*' "$DAEMON" "$AGENT" 2>/dev/null | sort -u | tr '\n' ' ')"
 check "the old Desktop's jobs run from $OLD_NAME.app" sh -c "pgrep -fl '$OLD_NAME.app/Contents/MacOS' | grep -q ."
+# Since 1.6.0 the root service keeps the unlock PIN, and the person's
+# processes drop a copy in their own settings without handing it over (the
+# PIN 1.5.0 stored there is lost with a release candidate's jobs, #680). On
+# such a Mac the PIN was set in the app and lives with root, so it is set
+# there through the old Desktop, and the update must keep it.
+OLD_VERSION="$(plist "$OLD_APP" CFBundleShortVersionString)"
+info "old Desktop version" "$OLD_VERSION"
+case "$OLD_VERSION" in
+  1.5.*) ;;
+  *)
+    info "old Desktop: set the unlock PIN" "$(sudo "$OLD_APP/Contents/MacOS/$OLD_NAME" --set-unlock-pin "$UNLOCK_PIN" 2>&1 | tail -n 3 | tr '\n' ' ')"
+    old_root2="$RUNNER_TEMP/old-root2.toml"
+    for _ in $(seq 1 15); do
+      sudo cat "/var/root/Library/Preferences/sk.neode.NeoDesk-Desktop/NeoDesk Desktop2.toml" > "$old_root2" 2>/dev/null || true
+      secret_box pin "$old_root2" "$UNLOCK_PIN" && break
+      sleep 2
+    done
+    check "the old Desktop's root service holds the unlock PIN" secret_box pin "$old_root2" "$UNLOCK_PIN"
+    rm -f "$old_root2"
+    ;;
+esac
 mnt="$(mktemp -d)"
 hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$(ls "$NEW_DESKTOP"/neodesk-*-"$ARCH".dmg | head -n1)" >/dev/null
 [ "$RENAMED" = yes ] || rm -rf "$NEW_APP"
@@ -368,7 +389,8 @@ check "service: the root service has the server" sudo grep -q "custom-rendezvous
 check "service: a setting of the old app is kept (rename-test-marker)" grep -q "rename-test-marker = 'kept'" "$new2"
 # The 2FA secret and the unlock PIN of 1.5.0 go the same way: they leave the
 # person's files, and the root service holds them (neodeskapp/neodesk#557,
-# neodeskapp/neodesk#680)
+# neodeskapp/neodesk#680). From a release candidate root keeps the PIN it
+# had (set above).
 ROOT2="$ROOT_PREFS/NeoDesk Desktop2.toml"
 root2_copy="$RUNNER_TEMP/root2.toml"
 sudo cat "$ROOT2" > "$root2_copy" 2>/dev/null || true
