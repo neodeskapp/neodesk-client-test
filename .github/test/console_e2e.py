@@ -1204,6 +1204,59 @@ def kx_signal_tcp(folder, device_id, label, app_logs_version):
     time.sleep(10)
 
 
+# --- unencrypted sessions (neodeskapp/neodesk#786) -----------------------------
+
+UNENCRYPTED_LINE = r"Refused an unencrypted connection|The connection is not encrypted: asking the operator"
+
+
+def log_lines_matching(pattern, limit=400):
+    """kx_log_lines for another pattern."""
+    roots = [Path(os.environ.get("APPDATA", "")), Path(os.environ.get("ProgramData", r"C:\ProgramData")),
+             Path(r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming"),
+             Path(r"C:\Windows\System32\config\systemprofile\AppData\Roaming")]
+    lines = []
+    for root in roots:
+        for file in sorted(root.glob("*/log/**/*")) if root.is_dir() else []:
+            try:
+                if file.is_file():
+                    lines += [f"{file.parent.name}: {line.strip()[:240]}" for line in
+                              file.read_text(encoding="utf-8", errors="replace").splitlines() if re.search(pattern, line)]
+            except OSError:
+                continue
+    return lines[-limit:]
+
+
+def kx_direct_ip(folder, exe, password, label, refused):
+    """A direct IP session (never encrypted) from the program exe to this
+    computer, with direct IP access on. refused: the computer is an
+    installed app of neodeskapp/neodesk#786, which ends it; otherwise the
+    old release takes it and only a controller of #786 asks the operator
+    first. Returns the new lines."""
+    cli(folder, "--option", "direct-server", "Y")
+    time.sleep(5)
+    before = set(log_lines_matching(UNENCRYPTED_LINE))
+    viewer = subprocess.Popen([str(exe), "--connect", "127.0.0.1", "--password", password])
+    time.sleep(20)
+    cm = [p for p in processes() if "--cm" in p]
+    shot(f"direct-ip-{label}")
+    lines = [line for line in log_lines_matching(UNENCRYPTED_LINE) if line not in before]
+    info(f"u: {label}: lines", lines)
+    if refused:
+        check(f"u: {label}: the computer refuses the unencrypted connection",
+              any("Refused an unencrypted connection" in line for line in lines), lines[-4:])
+    else:
+        check(f"u: {label}: the computer takes it as before",
+              not any("Refused an unencrypted connection" in line for line in lines), lines[-4:])
+    check(f"u: {label}: no session window on the computer", not cm, cm[:3])
+    kill_tree(viewer.pid)
+    for line in processes():
+        if "--connect" in line or "--cm" in line:
+            kill_tree(line.split("/", 1)[0])
+    cli(folder, "--option", "direct-server", "N")
+    time.sleep(5)
+    return lines
+
+
 def kx_old_device(c, folder, device_id):
     """The old release on the computer: a session from the new build's
     portable program (new controller, old computer) and from the Viewer.
@@ -1227,6 +1280,9 @@ def kx_old_device(c, folder, device_id):
     if exe:
         lines = kx_session(exe, device_id, password, "new app to old computer")
         kx_expect(lines, "new app to old computer", "Peer connection", 0)
+        lines = kx_direct_ip(folder, exe, password, "new app to old computer by IP", refused=False)
+        check("u: new app to old computer by IP: the new app asks before it goes on unencrypted",
+              any("asking the operator" in line for line in lines), lines[-4:])
     kx_viewer(c, folder, device_id, "Viewer to old computer")
     kx_signal_tcp(folder, device_id, "old app to the signal server", False)
 
@@ -1246,6 +1302,9 @@ def kx_new_device(c, folder, device_id):
     if old.exists():
         lines = kx_session(old, device_id, password, "old app to new computer")
         kx_expect(lines, "old app to new computer", "Controller connection", 0)
+    kx_direct_ip(folder, folder / "neodesk.exe", password, "new app to new computer by IP", refused=True)
+    if old.exists():
+        kx_direct_ip(folder, old, password, "old app to new computer by IP", refused=True)
     lines = kx_viewer(c, folder, device_id, "Viewer to new computer")
     info("k: the Viewer's version on the new computer: 1 with a server of neodeskapp/neodesk#728, 0 with an older one",
          [line for line in lines if "Controller connection" in line])
