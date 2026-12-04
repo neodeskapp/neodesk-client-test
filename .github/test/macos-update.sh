@@ -107,6 +107,29 @@ else:
 open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
 PY
 }
+# A 2FA secret and an unlock PIN in an old app's settings, the way 1.5.0
+# stored them; PyNaCl seals the 2FA secret with this computer's key
+# (secret_box.py). TWO_FA stays empty when that can't be set up.
+NACL="$RUNNER_TEMP/nacl"
+secret_box() { "$NACL/bin/python3" "$HERE/secret_box.py" "$@"; }
+TWO_FA=""
+if python3 -m venv "$NACL" >/dev/null 2>&1 && "$NACL/bin/pip" install -q pynacl >/dev/null 2>&1; then
+  TWO_FA="$(secret_box totp 2>/dev/null || true)"
+fi
+UNLOCK_PIN=2468
+plant_secrets() { # config2 file
+  python3 - "$1" "$TWO_FA" "$UNLOCK_PIN" <<'PY'
+import sys
+path, two_fa, pin = sys.argv[1:]
+lines = [l for l in open(path, encoding="utf-8").read().splitlines() if not l.startswith(("2fa =", "unlock_pin ="))]
+if two_fa:
+    if "[options]" not in lines:
+        lines += ["", "[options]"]
+    lines.insert(lines.index("[options]") + 1, f"2fa = '{two_fa}'")
+lines.insert(0, f"unlock_pin = '{pin}'")
+open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+}
 online() { curl -fsS http://127.0.0.1:21114/api/health/detail 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("peers_online", 0))' 2>/dev/null || echo 0; }
 wait_online() { # minimum
   for _ in $(seq 1 45); do
@@ -185,6 +208,8 @@ old2="$(config_file "$OLD_NAME" 2)"
 [ -n "$old2" ] || old2="$(dirname "$(config_file "$OLD_NAME" "")")/${OLD_NAME}2.toml"
 info "old Desktop config" "$old2"
 set_options "$old2"
+check "a 2FA secret sealed with this computer's key for the old Desktop" test -n "$TWO_FA"
+plant_secrets "$old2"
 start_app "$OLD_APP"
 OLD_ID="$("$OLD_APP/Contents/MacOS/$OLD_NAME" --get-id 2>/dev/null | tail -n1)"
 info "old Desktop ID" "$OLD_ID"
@@ -341,6 +366,20 @@ check "service: the person's settings keep the server" grep -q "custom-rendezvou
 check "service: the person's settings keep the server key" grep -q "$KEY" "$new2"
 check "service: the root service has the server" sudo grep -q "custom-rendezvous-server = '$SERVER_HOST'" "$ROOT_PREFS/NeoDesk Desktop2.toml"
 check "service: a setting of the old app is kept (rename-test-marker)" grep -q "rename-test-marker = 'kept'" "$new2"
+# The 2FA secret and the unlock PIN of 1.5.0 go the same way: they leave the
+# person's files, and the root service holds them (neodeskapp/neodesk#557,
+# neodeskapp/neodesk#680)
+ROOT2="$ROOT_PREFS/NeoDesk Desktop2.toml"
+root2_copy="$RUNNER_TEMP/root2.toml"
+sudo cat "$ROOT2" > "$root2_copy" 2>/dev/null || true
+check "service: the person's settings no longer hold the 2FA secret" sh -c "! grep -qE '^2fa = ' '$new2'"
+check "service: the old name's settings no longer hold the 2FA secret" sh -c "! grep -qE '^2fa = ' '$old2'"
+check "service: the root service holds the 2FA secret the computer had" secret_box same-2fa "$TWO_FA" "$(grep -E "^2fa = " "$root2_copy" | head -n1 | sed -E "s/^2fa = '(.*)'$/\1/")"
+check "service: the person's settings no longer hold the unlock PIN" sh -c "! grep -qE \"^unlock_pin = '.+'\" '$new2'"
+check "service: the old name's settings no longer hold the unlock PIN" sh -c "! grep -qE \"^unlock_pin = '.+'\" '$old2'"
+check "service: the root service holds the unlock PIN the computer had" secret_box pin "$root2_copy" "$UNLOCK_PIN"
+info "service: root's settings hold" "$(grep -oE '^(2fa|unlock_pin) = ' "$root2_copy" | tr '\n' ' ')"
+rm -f "$root2_copy"
 SERVICE_ID="$("$NEW_APP/Contents/MacOS/NeoDesk Desktop" --get-id 2>/dev/null | tail -n1)"
 info "service: ID" "$SERVICE_ID"
 check "service: same ID with the service" test -n "$SERVICE_ID" -a "$SERVICE_ID" = "$OLD_ID"
