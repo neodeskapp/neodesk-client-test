@@ -1641,6 +1641,8 @@ def win_disc_log(c, device_id, service_name):
         time.sleep(12)
     set_rules(c, {}, service_name, "k")
     info("k: the app's log about drives", app_log_lines(r"drive event|resource"))
+
+
 # --- Disk and usage rules (neodeskapp/neodesk#708, #709) ------------------
 
 def rc_reports(c, device_id):
@@ -3582,6 +3584,7 @@ def win_rdp(c):
     info("r: the service and the server about sessions", [l.strip()[:240] for l in log.splitlines() if re.search(r"session changed|sign-in screen|connection window goes|launch|Rejected unauthorized", l)][-20:])
     info("r: refusals in the service log", log.count(IPC_REFUSED))
     shot("rdp-end")
+
 
 def keep_app_logs():
     """The apps' own logs, next to the results."""
