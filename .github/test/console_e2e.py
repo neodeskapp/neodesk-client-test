@@ -97,6 +97,11 @@ REAL = os.environ.get("E2E_REAL", "") == "1"
 # built-in keys: no key settings, no old release.
 RUNS = os.environ.get("E2E_BUILDS", "") == "runs"
 PAIRING = PART in ("win-pair", "win-connect", "linux-pair", "mac-pair")
+# win-desktop: sessions between an old and a new app in both directions and
+# the key exchange version each one ran (neodeskapp/neodesk#728). KX_OLD_SETUP
+# is the setup file of the old release, KX_NEW_PORTABLE the folder of the new
+# build's portable program.
+KX = os.environ.get("E2E_KX", "") == "1"
 WINDOWS = os.name == "nt"
 MAC = sys.platform == "darwin"
 CONSOLE = "http://127.0.0.1:3375"
@@ -1061,6 +1066,10 @@ def win_desktop(c, invite, label):
         check("f: the server recorded the Viewer's session for the device", "panel-web-remote" in json.dumps(after) and json.dumps(after) != json.dumps(before))
         shot("viewer-desktop-target")
 
+    if KX:
+        with section("k: key exchange versions with the old release on the computer"):
+            kx_old_device(c, folder, device_id)
+
     with section("g: paused connections show as paused (neodeskapp/neodesk#433)"):
         # The invite hands out the release; the pause needs the build of desktop_run
         setups = sorted(Path(os.environ.get("RUN_DESKTOP", "")).glob("neodesk-*.exe")) if os.environ.get("RUN_DESKTOP") else []
@@ -1086,6 +1095,161 @@ def win_desktop(c, invite, label):
         back = wait_for(lambda: (peer(device_id) or {}).get("live_online") is True and peer(device_id), 120, 3)
         check("g: Accept connections, online again and not paused", bool(back) and not back.get("paused"),
               short(peer(device_id), ("id", "live_online", "paused", "status_text", "last_online")))
+
+    if KX:
+        with section("k: key exchange versions with the new build on the computer"):
+            time.sleep(15)
+            kx_new_device(c, folder, device_id)
+
+
+# --- key exchange versions (neodeskapp/neodesk#728) ---------------------------
+
+KX_LINE = r"key exchange version|Secure TCP established"
+
+
+def kx_log_lines(limit=60):
+    """The lines every app and the server under test wrote about key
+    exchange versions, from every folder the apps log to."""
+    roots = [Path(os.environ.get("APPDATA", "")), Path(os.environ.get("ProgramData", r"C:\ProgramData")),
+             Path(r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming"),
+             Path(r"C:\Windows\System32\config\systemprofile\AppData\Roaming")]
+    lines = []
+    for root in roots:
+        for file in sorted(root.glob("*/log/**/*")) if root.is_dir() else []:
+            try:
+                if file.is_file():
+                    lines += [f"{file.parent.name}: {line.strip()[:240]}" for line in
+                              file.read_text(encoding="utf-8", errors="replace").splitlines() if re.search(KX_LINE, line)]
+            except OSError:
+                continue
+    return lines[-limit:]
+
+
+def kx_server_lines(limit=20):
+    log = OUT / "server-new.log"
+    if not log.exists():
+        return []
+    return [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines() if re.search(KX_LINE, line)][-limit:]
+
+
+def kx_session(exe, device_id, password, label):
+    """A session from the program exe to the computer: whether the computer
+    opened its connection window and the remote window opened, and the
+    key exchange lines written meanwhile."""
+    before = set(kx_log_lines(400))
+    viewer = subprocess.Popen([str(exe), "--connect", device_id, "--password", password])
+    cm = wait_for(lambda: [p for p in processes() if "--cm" in p], 60, 3)
+    time.sleep(12)
+    titles = windows()
+    shot(f"kx-{label}")
+    lines = [line for line in kx_log_lines(400) if line not in before]
+    info(f"k: {label}: key exchange lines", lines)
+    check(f"k: {label}: the session opens (connection window and remote window)",
+          bool(cm) and any(device_id in t for t in titles), titles)
+    kill_tree(viewer.pid)
+    for line in processes():
+        if "--connect" in line or "--cm" in line:
+            kill_tree(line.split("/", 1)[0])
+    time.sleep(5)
+    return lines
+
+
+def kx_expect(lines, label, side, version):
+    """side: "Peer connection" (the controller's line) or "Controller
+    connection" (the computer's line)."""
+    want = f"{side} secured with key exchange version {version}"
+    check(f"k: {label}: {side.lower()} ran version {version}", any(want in line for line in lines), lines[-6:])
+
+
+def kx_viewer(c, folder, device_id, label):
+    password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
+    cli(folder, "--password", password)
+    before = set(kx_log_lines(400))
+    report = viewer_session(device_id, password, f"kx-{label}")
+    lines = [line for line in kx_log_lines(400) if line not in before]
+    info(f"k: {label}: key exchange lines", lines)
+    check(f"k: {label}: the Viewer shows the computer's screen", report.get("frame"), report.get("notes", [])[-3:])
+    return lines
+
+
+def kx_signal_tcp(folder, device_id, label, app_logs_version):
+    """The computer registers over TCP (disable-udp), which runs the secure
+    handshake with the signal server: what the server and, when
+    app_logs_version, the app say about its key exchange version. With a
+    server of neodeskapp/neodesk#728 a new app runs 1 and an old one 0; an
+    older server says nothing and the new app runs 0."""
+    def server_lines():
+        log = OUT / "server-new.log"
+        return log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else []
+    mark, before = len(server_lines()), set(kx_log_lines(400))
+    cli(folder, "--option", "disable-udp", "Y")
+    ps("Restart-Service -Name 'NeoDesk Desktop' -Force -ErrorAction Continue", 120)
+    online = wait_for(lambda: (peer(device_id) or {}).get("live_online") is True, 120, 3)
+    time.sleep(20)
+    secured = [line for line in server_lines()[mark:] if "Secure TCP established" in line or "picked key exchange" in line]
+    app = [line for line in kx_log_lines(400) if line not in before and "Connection secured" in line]
+    info(f"k: {label}: the server's secure TCP lines", secured[-6:])
+    info(f"k: {label}: the app's lines", app[-6:])
+    check(f"k: {label}: online over TCP with a secured signal channel", bool(online) and bool(secured), short(peer(device_id), ("id", "live_online", "version")))
+    new_server = any("key exchange version" in line for line in secured)
+    if new_server:
+        want = f"key exchange version {1 if app_logs_version else 0}"
+        check(f"k: {label}: the server ran {want}", any(want in line for line in secured), secured[-3:])
+    if app_logs_version:
+        want = f"Connection secured with key exchange version {1 if new_server else 0}"
+        check(f"k: {label}: the app ran {want[len('Connection secured with '):]}", any(want in line for line in app), app[-3:])
+    cli(folder, "--option", "disable-udp", "N")
+    ps("Restart-Service -Name 'NeoDesk Desktop' -Force -ErrorAction Continue", 120)
+    wait_for(lambda: (peer(device_id) or {}).get("live_online") is True, 120, 3)
+    time.sleep(10)
+
+
+def kx_old_device(c, folder, device_id):
+    """The old release on the computer: a session from the new build's
+    portable program (new controller, old computer) and from the Viewer.
+    Keeps a copy of the old program for kx_new_device."""
+    setups = sorted(Path(os.environ["KX_OLD_SETUP"]).glob("neodesk-*.exe"))
+    exit_code, out = run([str(setups[0]), "--silent-install"], 420)
+    info("k: the old release installed", f"{setups[0].name} exit {exit_code} {out[-200:]}")
+    wait_for(lambda: service("NeoDesk Desktop") == "Running", 90, 3)
+    back = wait_for(lambda: (peer(device_id) or {}).get("live_online") is True and peer(device_id), 120, 3)
+    # The version the server shows lags a heartbeat behind the install
+    check("k: online after the old release's install", bool(back), short(peer(device_id), ("id", "live_online", "version")))
+    time.sleep(15)
+    shutil.copytree(folder, WORK / "kx-old-app", dirs_exist_ok=True)
+    info("k: the computer's own lines so far (signal server channel)", kx_log_lines(10))
+    info("k: the server's lines so far", kx_server_lines())
+    password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
+    cli(folder, "--password", password)
+    new = Path(os.environ["KX_NEW_PORTABLE"])
+    exe = next(iter(sorted(new.glob("neodesk*.exe")) or sorted(new.glob("rustdesk*.exe"))), None)
+    check("k: the new build's portable program is there", exe is not None, sorted(p.name for p in new.iterdir())[:20])
+    if exe:
+        lines = kx_session(exe, device_id, password, "new app to old computer")
+        kx_expect(lines, "new app to old computer", "Peer connection", 0)
+    kx_viewer(c, folder, device_id, "Viewer to old computer")
+    kx_signal_tcp(folder, device_id, "old app to the signal server", False)
+
+
+def kx_new_device(c, folder, device_id):
+    """The new build on the computer: a session from itself (new to new),
+    from the copy of the old release (old controller, new computer) and from
+    the Viewer, and the version the signal server channel ran."""
+    info("k: the computer's lines (signal server channel)", kx_log_lines(10))
+    info("k: the server's lines", kx_server_lines())
+    password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
+    cli(folder, "--password", password)
+    lines = kx_session(folder / "neodesk.exe", device_id, password, "new app to new computer")
+    kx_expect(lines, "new app to new computer", "Peer connection", 1)
+    kx_expect(lines, "new app to new computer", "Controller connection", 1)
+    old = WORK / "kx-old-app" / "neodesk.exe"
+    if old.exists():
+        lines = kx_session(old, device_id, password, "old app to new computer")
+        kx_expect(lines, "old app to new computer", "Controller connection", 0)
+    lines = kx_viewer(c, folder, device_id, "Viewer to new computer")
+    info("k: the Viewer's version on the new computer: 1 with a server of neodeskapp/neodesk#728, 0 with an older one",
+         [line for line in lines if "Controller connection" in line])
+    kx_signal_tcp(folder, device_id, "new app to the signal server", True)
 
 
 def win_quick_support(c, support, label):
