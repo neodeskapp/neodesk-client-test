@@ -11,12 +11,11 @@ main (test repo only). One part per job:
                    the resource control rules the installed Companion applies:
                    drive rules, monitor rules on virtual screens, the disc
                    drive log with a mounted ISO
-    win-rules      the Companion's silent install, then the disk and usage
-                   rules (neodeskapp/neodesk#708, #709) set, followed, checked
-                   on the runner and lifted
-    linux-rules    NeoDesk Headless of desktop_run (a neodesk-headless.yml
+    win-rules      NeoDesk Headless of desktop_run (a neodesk-headless.yml
                    run), enrolled with a token, then the disk and usage rules
-                   as in win-rules and the package removed with rules on
+                   (neodeskapp/neodesk#708, #709) set, followed, checked on
+                   the runner and lifted, and the uninstall with rules on
+    linux-rules    the same on Linux with Headless's deb
     win-pair       a Companion installed by hand with its MSI and no SERVER,
                    joined with an invite in the Companion's setup
     win-rdp        the silent install, then a person signed in over Remote
@@ -1709,6 +1708,36 @@ def cpu_over(pids, seconds=10):
     return cpu_seconds(pids) - before
 
 
+HEADLESS_WIN = PF / "NeoDesk Headless"
+
+
+def win_headless(c):
+    """j: NeoDesk Headless of desktop_run (a neodesk-headless.yml run of
+    the branch under test) from its zip with install.ps1, enrolled with a
+    device token. Its service runs as SYSTEM and follows the server's rules
+    over plain HTTP."""
+    folder = WORK / "headless-win"
+    code, out = run(["gh", "run", "download", os.environ.get("E2E_DESKTOP_RUN", ""), "-R", os.environ.get("SRC", ""),
+                     "-n", "neodesk-headless-windows-x86_64", "-D", str(folder)], 600)
+    archive = next(iter(sorted(folder.glob("*.zip"))), None)
+    check("j: the Headless build's zip is there", bool(archive), f"exit {code} {out.strip()[-200:]}")
+    if not archive:
+        return None
+    zipfile.ZipFile(archive).extractall(folder / "zip")
+    script = next(iter(sorted((folder / "zip").rglob("install.ps1"))), None)
+    code, out = run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)], 300)
+    info("j: install.ps1", f"exit {code} {out.strip()[-300:]}")
+    check("j: NeoDesk Headless is installed with its service", service("NeoDesk Headless") == "Running", service("NeoDesk Headless"))
+    status, made = c.json("POST", "/api/panel/tokens", {"name": "e2e headless"})
+    token = made.get("token") or (made.get("data") or {}).get("token") or ""
+    code, out = run([str(HEADLESS_WIN / "neodesk.exe"), "--enroll", "--server", "127.0.0.1", "--key", server_key(), "--token", token, "--api", API], 120)
+    info("j: neodesk --enroll", f"exit {code} {out.replace(token, '<token>').strip()[-300:]}")
+    device_id = wait_for(lambda: (lambda i: i if re.fullmatch(r"\d{6,}", i) else None)(cli(HEADLESS_WIN, "--get-id")), 90, 3) or ""
+    listed = wait_for(lambda: device_listed(c, device_id), 150, 5) if device_id else None
+    check("j: Headless is in the console's device list, enrolled by its token", bool(listed), f"ID {device_id} {short(listed)}")
+    return device_id if listed else None
+
+
 def win_disk_and_usage_rules(c, device_id, service_name):
     """j: the disk and usage rules on the installed Companion: read-only
     removable disks, hidden drives, disk health, CPU limit, allowed programs
@@ -1841,6 +1870,15 @@ def win_disk_and_usage_rules(c, device_id, service_name):
         code, out = run(["fsutil", "file", "createnew", str(big), str(size)], 300)
         check("j: the same file fits without the rule", code == 0, f"exit {code} {out.strip()[-200:]}")
         big.unlink(missing_ok=True)
+
+    with section("j: uninstalling lifts the rules"):
+        rc_rules(c, "j", {"disks": {"readonly": True, "hidden_partitions": ["R:"]}}, restart)
+        on = wait_for(lambda: win_rc_values()["Deny_Write disks"] == "1", 240, 5)
+        check("j: the rules hold before the uninstall", bool(on), win_rc_values())
+        script = next(iter(sorted((WORK / "headless-win" / "zip").rglob("install.ps1"))), None)
+        code, out = run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-Uninstall"], 300)
+        info("j: install.ps1 -Uninstall", f"exit {code} {out.strip()[-300:]}")
+        check("j: after the uninstall the registry is as before", win_rc_values() == before, f"before {before} after {win_rc_values()}")
     diskpart([f"select vdisk file={vhd}", "detach vdisk"])
 
 
@@ -3551,7 +3589,7 @@ def keep_app_logs():
 
 def main():
     new_binary, old_binary = os.environ["SERVER_NEW"], os.environ.get("SERVER_OLD", "")
-    wants_import = PART in ("linux", "win-companion", "win-rules") or PAIRING
+    wants_import = PART in ("linux", "win-companion") or PAIRING
     made = {}
     info("part and mode", f"{PART} {MODE}")
     if PART in UPDATE_PARTS:
@@ -3654,10 +3692,10 @@ def main():
                         win_disc_log(c, device_id, "NeoDesk Companion")
         elif PART == "win-rules":
             device_id = None
-            with section("e: silent install from the console"):
-                device_id = win_silent_install(c)
+            with section("j: NeoDesk Headless joins the console"):
+                device_id = win_headless(c)
             if device_id:
-                win_disk_and_usage_rules(c, device_id, "NeoDesk Companion")
+                win_disk_and_usage_rules(c, device_id, "NeoDesk Headless")
         elif PART == "linux-rules":
             device_id = None
             with section("k: NeoDesk Headless joins the console"):
