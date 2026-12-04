@@ -2978,6 +2978,10 @@ def main():
             finally:
                 first.stop()
 
+    if PART == "win-companion" and MODE != "upgrade":
+        # j's virtual screens: the driver comes from GitHub, which the
+        # stand-in answers for once it runs
+        info("j: the virtual screen driver", ps(f". '{DISPLAYS}'; Install-NdVirtualScreenDriver", 240))
     server = None
     try:
         extra = {} if REAL else fake_github_on()
