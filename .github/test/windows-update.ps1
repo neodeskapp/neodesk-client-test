@@ -392,13 +392,38 @@ Check 'both apps: the server refuses neither key after the updates' { $after.Cou
 Info 'both apps: pipes' ((Get-ChildItem \\.\pipe\ -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*neodesk*' } | ForEach-Object { $_.Name }) -join ', ')
 Info 'both apps: processes' ((Processes) -join ' | ')
 Shot 'both-apps'
+# neodesk:// next to each other (neodeskapp/neodesk#812): Desktop opens the
+# links and hands the Companion's on; removing one leaves them to the other
+function Link-Command { (Get-ItemProperty -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\neodesk\shell\open\command' -ErrorAction SilentlyContinue).'(default)' }
+function With-Link($code) { @(Get-CimInstance Win32_Process -Filter "Name='neodesk.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*$code*" }) }
+$deskExe = Join-Path $newDir 'neodesk.exe'
+$compExe = Join-Path $newCDir 'neodesk.exe'
+Info 'both apps: neodesk:// opens' (Link-Command)
+Check 'both apps: neodesk:// starts NeoDesk Desktop (#812)' { (Link-Command) -eq "`"$deskExe`" `"%1`"" } (Link-Command)
+Check 'both apps: the Companion recorded its exe (#812)' { (Get-ItemProperty 'HKLM:\SOFTWARE\NeoDesk\Companion' -ErrorAction Stop).Exe -eq $compExe }
+Start-Process -FilePath $deskExe -ArgumentList 'neodesk://support/127.0.0.1:21114/ABCDEF23?http=1'
+Start-Sleep 8
+$handed = With-Link 'ABCDEF23'
+Info 'both apps: processes with the support invite' (($handed | ForEach-Object { "$($_.ExecutablePath) $($_.CommandLine)" }) -join ' | ')
+Check 'both apps: Desktop hands a support invite to the Companion (#812)' { @($handed | Where-Object { $_.ExecutablePath -eq $compExe }).Count -gt 0 }
+$handed | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Start-Process -FilePath $deskExe -ArgumentList 'neodesk://support/127.0.0.1:21114/ABCDEF24" --uninstall'
+Start-Sleep 8
+$refused = With-Link 'ABCDEF24'
+Info 'both apps: processes with the doctored link' (($refused | ForEach-Object { "$($_.ExecutablePath) $($_.CommandLine)" }) -join ' | ')
+Check 'both apps: a link with a quote is not handed to the Companion (#812)' { @($refused | Where-Object { $_.ExecutablePath -eq $compExe }).Count -eq 0 }
+Check 'both apps: the Companion is still installed after the doctored link' { (Get-Service 'NeoDesk Companion' -ErrorAction Stop).Status -eq 'Running' }
+$refused | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 # Removing one leaves the other running
 $product = Product-Code 'NeoDesk Companion'
 if ($product) { Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -Wait }
 Start-Sleep 5
 Check 'both apps: Desktop runs on after the Companion is removed' { (Get-Service 'NeoDesk Desktop' -ErrorAction Stop).Status -eq 'Running' -and (Joined $bothD) }
+Check 'both apps: neodesk:// still starts Desktop after the Companion is removed (#812)' { (Link-Command) -eq "`"$deskExe`" `"%1`"" } (Link-Command)
+Check "both apps: the Companion's record goes with it (#812)" { -not (Test-Path 'HKLM:\SOFTWARE\NeoDesk\Companion') }
 $product = Product-Code 'NeoDesk Desktop'
 if ($product) { Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -Wait }
+Check 'both apps: neodesk:// goes with the last app (#812)' { -not (Link-Command) } (Link-Command)
 Server-Logs
 
 # --- Desktop installed with its exe: the old Desktop -> NeoDesk Desktop ---
