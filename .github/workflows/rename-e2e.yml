@@ -54,6 +54,9 @@ on:
       mac_notarised:
         description: "macOS: yes when the new builds must be Developer ID signed and notarised; auto checks the notarisation of the installed apps when the builds are signed"
         default: auto
+      kx_old_desktop:
+        description: "console, win-desktop: a released Desktop (e.g. desktop-v1.6.0-rc.3) for sessions between it and desktop_run in both directions, with the key exchange version each ran (empty: skipped)"
+        default: ""
       console_matrix:
         description: "console: the parts to run, as a JSON list"
         default: >-
@@ -703,6 +706,11 @@ jobs:
           set -euo pipefail
           gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n neodesk-windows-installers-x86_64 -D run-desktop
           ls run-desktop
+          if [ -n "${{ inputs.kx_old_desktop }}" ]; then
+            gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n rustdesk-unsigned-windows-x86_64 -D kx-new
+            gh release download "${{ inputs.kx_old_desktop }}" -R "$SRC" -D kx-old -p "neodesk-*-windows-x86_64.exe"
+            ls kx-new | head -20; ls kx-old
+          fi
       - name: Tools
         shell: bash
         run: |
@@ -732,6 +740,9 @@ jobs:
           export OUT="$PWD/out" RELEASES="$PWD/releases" NEXT_RELEASES="$PWD/releases-next"
           export RUN_DESKTOP="$PWD/run-desktop"
           if [ "$RUNNER_OS" = Windows ]; then export RUN_DESKTOP="$(cygpath -w "$RUN_DESKTOP")"; fi
+          if [ -n "${{ inputs.kx_old_desktop }}" ] && [ "$E2E_PART" = win-desktop ]; then
+            export E2E_KX=1 KX_NEW_PORTABLE="$(cygpath -w "$PWD/kx-new")" KX_OLD_SETUP="$(cygpath -w "$PWD/kx-old")"
+          fi
           export SERVER_NEW="$(ls "$PWD"/server-new/neodesk-server-*)" SERVER_OLD="$(ls "$PWD"/server-old/neodesk-server-*)"
           if [ "$RUNNER_OS" = Windows ]; then
             export OUT="$(cygpath -w "$OUT")" RELEASES="$(cygpath -w "$RELEASES")" NEXT_RELEASES="$(cygpath -w "$NEXT_RELEASES")"
