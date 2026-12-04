@@ -3873,6 +3873,51 @@ def mac_image(name):
     return f"/Volumes/{name}"
 
 
+
+MAC_DIAG_SCRIPT = r"""
+import glob, os, re, sys
+def fields(path):
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError as err:
+        return f"{path}: {err.__class__.__name__}"
+    keep = []
+    for line in text.splitlines():
+        m = re.match(r"\s*'?([A-Za-z0-9_-]+)'?\s*=\s*(.*)", line)
+        if not m:
+            continue
+        key, value = m.groups()
+        if key in ("neodesk-device-token", "password", "key_pair", "salt", "enc_id", "unlock_pin") or "secret" in key:
+            value = f"<{len(value.strip())} chars>"
+        if key in ("id", "api-server", "custom-rendezvous-server", "key", "neodesk-device-token", "neodesk-device-token-id",
+                   "neodesk-device-token-api", "companion", "receiver", "conn-type") or key.startswith("neodesk-"):
+            keep.append(f"{key}={value.strip()[:120]}")
+    return f"{path}: " + "; ".join(keep)
+for home in sys.argv[1:]:
+    for path in sorted(glob.glob(os.path.join(home, "Library/Preferences/NeoDesk*/*.toml"))):
+        print(fields(path))
+"""
+
+
+def mac_rules_diag(prefix):
+    """What the root service and the agent hold: the server, the ID and the
+    device token's ID and API (not the token), and the root service's log."""
+    import shlex
+
+    script = WORK / "mac-diag.py"
+    script.write_text(MAC_DIAG_SCRIPT, encoding="utf-8")
+    _, out = run(["sudo", "/usr/bin/python3", "-I", str(script), "/var/root", str(Path.home())], 60)
+    for line in out.splitlines():
+        info(f"{prefix}: config", line[:600])
+    _, out = run(["sudo", "sh", "-c", "find /var/root/Library/Logs /Library/Logs " + shlex.quote(str(Path.home() / "Library/Logs")) + " -path '*NeoDesk*' -type f 2>/dev/null"], 60)
+    info(f"{prefix}: NeoDesk log files", out.strip().splitlines()[-30:])
+    _, out = run(["sudo", "sh", "-c", "for f in /var/root/Library/Logs/NeoDesk*/*/*.log /var/root/Library/Logs/NeoDesk*/*.log; do [ -f \"$f\" ] && echo \"== $f\" && tail -n 120 \"$f\"; done"], 60)
+    (OUT / f"{prefix}-root-service.log").write_text(out, encoding="utf-8")
+    info(f"{prefix}: root service log lines", [l.strip()[:300] for l in out.splitlines() if re.search(r"resource|token|policy|TLS|enroll|sync", l, re.I)][-30:])
+    _, out = run(["sh", "-c", "ps -axo user,pid,command | grep -i '[N]eoDesk'"], 30)
+    info(f"{prefix}: processes", out.strip().splitlines())
+
+
 def mac_rules(c):
     """m: the Companion of companion_run on macOS, joined to a server whose
     API port speaks HTTPS, follows the disk rules (read-only disks and
@@ -3904,6 +3949,8 @@ def mac_rules(c):
     check(f"{prefix}: the Companion's API address is HTTPS", mac_app("--option", "api-server") == API, mac_app("--option", "api-server"))
     approve_if_waiting(c, prefix, device_id)
     check(f"{prefix}: the server sees the Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    time.sleep(45)
+    mac_rules_diag(prefix)
 
     def restart():
         run(["sudo", "launchctl", "kickstart", "-k", mac_daemon_label()], 60)
@@ -4035,7 +4082,7 @@ def keep_app_logs():
             for folder in Path.home().glob("Library/Logs/NeoDesk*"):
                 shutil.copytree(folder, target / folder.name, dirs_exist_ok=True)
             # The root service's
-            sh(f"mkdir -p '{target}/root'; sudo cp -R /var/root/Library/Logs/NeoDesk* '{target}/root/' 2>/dev/null; "
+            sh(f"mkdir -p '{target}/root'; sudo sh -c 'cp -R /var/root/Library/Logs/NeoDesk* \"$1\"/' _ '{target}/root' 2>/dev/null; "
                f"sudo cp /var/log/*service.err /var/log/*service.out '{target}/root/' 2>/dev/null; sudo chown -R $(id -u) '{target}'; true")
         else:
             sh(f"mkdir -p '{target}/user' '{target}/root'; cp -r ~/.local/share/logs/. '{target}/user/' 2>/dev/null; "
