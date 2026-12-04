@@ -739,6 +739,7 @@ jobs:
           E2E_REAL: ${{ inputs.release_repo != '' && '1' || '' }}
           E2E_BUILDS: ${{ env.BUILDS }}
           E2E_CLIENT_REPO: ${{ github.repository }}
+          E2E_DESKTOP_RUN: ${{ inputs.desktop_run }}
           E2E_GITHUB_TOKEN: ${{ endsWith(matrix.part, 'update-embedded') && github.token || '' }}
           COMPANION_KEY: ${{ vars.NEODESK_SUPPORT_RELEASE_PUBLIC_KEY }}
           DESKTOP_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
