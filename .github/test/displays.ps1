@@ -39,23 +39,25 @@ function Get-NdScreens { [NdScreens]::List() | Where-Object { $_.On -or $_.Kind 
 function Set-NdScreen($Name, [int]$Width, [int]$Height) { [NdScreens]::Set($Name, $Width, $Height) }
 
 # Virtual screens through the driver the NeoDesk builds ship (Amyuni
-# usbmmidd, from the mirror flutter-build.yml downloads). Install before
-# the job points github.com at the stand-in.
-function Install-NdVirtualScreenDriver {
+# usbmmidd, from the mirror flutter-build.yml downloads). Fetched before
+# the job points github.com at the stand-in, installed when needed: the
+# Companion's installer removes a usbmmidd driver it finds.
+function Get-NdVirtualScreenDriver {
   $dir = Join-Path $env:RUNNER_TEMP 'usbmmidd'
-  if (Test-Path "$dir\usbmmidd_v2\deviceinstaller64.exe") { return 'installed already' }
-  Invoke-WebRequest -UseBasicParsing https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile "$dir.zip"
-  Expand-Archive "$dir.zip" -DestinationPath $dir -Force
-  Push-Location "$dir\usbmmidd_v2"; .\deviceinstaller64.exe install usbmmidd.inf usbmmidd | Out-Null; Pop-Location
-  Start-Sleep 5
-  'installed'
+  if (-not (Test-Path "$dir\usbmmidd_v2\deviceinstaller64.exe")) {
+    Invoke-WebRequest -UseBasicParsing https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile "$dir.zip"
+    Expand-Archive "$dir.zip" -DestinationPath $dir -Force
+  }
+  'fetched'
 }
 
 function Add-NdVirtualScreens([int]$Count) {
   $dir = Join-Path $env:RUNNER_TEMP 'usbmmidd'
-  Install-NdVirtualScreenDriver | Out-Null
+  Get-NdVirtualScreenDriver | Out-Null
   Push-Location "$dir\usbmmidd_v2"
-  for ($i = 0; $i -lt $Count; $i++) { .\deviceinstaller64.exe enableidd 1 | Out-Null; Start-Sleep 4 }
+  .\deviceinstaller64.exe install usbmmidd.inf usbmmidd
+  Start-Sleep 5
+  for ($i = 0; $i -lt $Count; $i++) { .\deviceinstaller64.exe enableidd 1; Start-Sleep 4 }
   Pop-Location
 }
 
