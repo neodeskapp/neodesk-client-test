@@ -9,10 +9,12 @@ types the device password when asked and waits for a picture. Prints one
 JSON object: how far it got (loaded, signed_in, viewer_opened,
 password_asked, connected, frame), what the page said, and the console's
 /api/remote/sessions while the session ran. Screenshots go to <out dir> as
-<label>-*.png.
+<label>-*.png. VIEWER_HEADERS, a JSON object, adds headers to every
+request.
 """
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -84,7 +86,10 @@ def painted(page):
 
 with sync_playwright() as p:
     browser = p.chromium.launch(args=["--use-gl=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"])
-    context = browser.new_context(viewport={"width": 1280, "height": 800})
+    # VIEWER_HEADERS (JSON): headers on every request, X-Forwarded-Proto for
+    # a console that trusts its proxy (TRUST_PROXY) as behind HTTPS
+    headers = json.loads(os.environ.get("VIEWER_HEADERS") or "{}")
+    context = browser.new_context(viewport={"width": 1280, "height": 800}, extra_http_headers=headers)
     page = context.new_page()
     page.on("console", lambda m: result["console"].append(f"{m.type}: {m.text}"[:300]) if len(result["console"]) < 60 else None)
     try:

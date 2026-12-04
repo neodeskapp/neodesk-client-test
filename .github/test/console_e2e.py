@@ -699,11 +699,12 @@ def short(value, keys=("id", "hostname", "display_name", "note", "status", "stat
     return {k: value[k] for k in keys if k in value}
 
 
-def viewer_session(device_id, device_password, label):
+def viewer_session(device_id, device_password, label, headers=None):
     """f: the Viewer in a browser. Returns what viewer.py reports."""
     pw = WORK / f"{label}-device-password"
     pw.write_text(device_password, encoding="utf-8")
-    code, out = run([sys.executable, str(HERE / "viewer.py"), CONSOLE, "admin", str(WORK / "admin-password"), str(device_id), str(pw), str(OUT), label], 420)
+    env = dict(os.environ, VIEWER_HEADERS=json.dumps(headers or {}))
+    code, out = run([sys.executable, str(HERE / "viewer.py"), CONSOLE, "admin", str(WORK / "admin-password"), str(device_id), str(pw), str(OUT), label], 420, env=env)
     (OUT / f"{label}.json").write_text(out, encoding="utf-8")
     try:
         report = json.loads(out.strip().splitlines()[-1])
@@ -2664,7 +2665,7 @@ def win_notice(c):
         frames.mkdir(exist_ok=True)
         recorder = subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(capture),
                                      "-Out", str(frames), "-Prefix", "notice", "-Seconds", "60"])
-        report = viewer_session(device_id, "not-the-password", f"notice-{name}")
+        report = viewer_session(device_id, "not-the-password", f"notice-{name}", {"X-Forwarded-Proto": "https"})
         check(f"i: {name}: the Viewer gets in without the password (unattended)",
               bool(report.get("connected")) and not report.get("password_asked"),
               {k: report.get(k) for k in ("loaded", "signed_in", "viewer_opened", "password_asked", "connected", "frame")})
@@ -2709,6 +2710,11 @@ def main():
             "NEODESK_CLIENT_REPO": REPO,
             "NEODESK_CLIENT_RELEASE_PUBLIC_KEY": os.environ["DESKTOP_KEY"],
           })
+        if PART == "win-notice":
+            # The console hands the Viewer the caller secret of an
+            # unattended session only over HTTPS; the Viewer comes in as
+            # through a proxy that ends HTTPS (X-Forwarded-Proto).
+            extra["TRUST_PROXY"] = "on"
         server = Server(new_binary, "new", extra)
         server.start()
         c = sign_in("new")
