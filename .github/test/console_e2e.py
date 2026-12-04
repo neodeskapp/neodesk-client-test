@@ -3918,6 +3918,51 @@ def mac_rules_diag(prefix):
     info(f"{prefix}: processes", out.strip().splitlines())
 
 
+
+def mac_screens():
+    """The screens as the Companion's own helper lists them in this
+    session: [{"id", "primary", "size": [w, h], "sizes": [[w, h], ...]}]."""
+    _, out = run([str(MAC_BIN), "--resource-screens", "list"], 60)
+    for line in reversed(out.splitlines()):
+        if line.strip().startswith("["):
+            try:
+                return json.loads(line)
+            except ValueError:
+                break
+    return []
+
+
+def mac_fake_app(name):
+    """/Applications/<name>.app whose program is a copy of /bin/sleep: an
+    app of the person's as the allowed-programs rule sees it."""
+    bundle = Path("/Applications") / f"{name}.app"
+    program = bundle / "Contents" / "MacOS" / name
+    run(["sudo", "mkdir", "-p", str(program.parent)], 30)
+    run(["sudo", "cp", "/bin/sleep", str(program)], 30)
+    run(["sudo", "chmod", "755", str(program)], 30)
+    return program
+
+
+def mac_start(program):
+    """Starts `program 600` as this user: its Popen."""
+    return subprocess.Popen([str(program), "600"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def still_running(proc, seconds):
+    """Whether `proc` still runs after `seconds`."""
+    try:
+        proc.wait(timeout=seconds)
+        return False
+    except subprocess.TimeoutExpired:
+        return True
+
+
+def mac_display_sleeps():
+    """How many times pmset's log says the display went to sleep."""
+    _, out = run(["pmset", "-g", "log"], 60)
+    return len(re.findall(r"Display is turned off", out))
+
+
 def mac_rules(c):
     """m: the Companion of companion_run on macOS, joined to a server whose
     API port speaks HTTPS, follows the disk rules (read-only disks and
@@ -4018,6 +4063,63 @@ def mac_rules(c):
         info("m: pf's enable references before and after", f"{pf_before.strip()[-200:]} / {pf_after.strip()[-200:]}")
         again = speed()
         check("m: and the download is fast again", again > 3_000_000, f"{again:.0f} B/s")
+
+    with section("m: monitors (highest resolution, screen power schedule)"):
+        screens = mac_screens()
+        info("m: the screens", screens)
+        primary = next((s_ for s_ in screens if s_.get("primary")), screens[0] if screens else None)
+        cap = None
+        if primary:
+            w, h = primary["size"]
+            smaller = sorted((tuple(z) for z in primary.get("sizes", []) if z[0] < w and z[1] < h), reverse=True)
+            cap = smaller[0] if smaller else None
+        info("m: the cap below the current size", cap)
+        rule = {"power_schedule": "off:00:00-23:59"}
+        if cap:
+            rule["resolution"] = f"{cap[0]}x{cap[1]}"
+        sleeps = mac_display_sleeps()
+        rc_rules(c, prefix, {"monitors": rule}, restart)
+        report = rc_report(c, prefix, device_id, "monitors", ("compliant", "partial"))
+        info("m: the monitors report", report)
+        if cap:
+            capped = wait_for(lambda: next((s_["size"] for s_ in mac_screens() if s_["id"] == primary["id"] and tuple(s_["size"]) == cap), None), 120, 5)
+            check(f"m: the screen runs at most {cap[0]}x{cap[1]} now", bool(capped), mac_screens())
+        slept = wait_for(lambda: mac_display_sleeps() > sleeps, 240, 10)
+        check("m: the screens went to sleep inside the schedule while nobody used the Mac", bool(slept), f"before {sleeps}, now {mac_display_sleeps()}")
+        rc_rules(c, prefix, {}, restart)
+        rc_report(c, prefix, device_id, "monitors", ("compliant",))
+        if cap:
+            back = wait_for(lambda: next((s_ for s_ in mac_screens() if s_["id"] == primary["id"] and s_["size"] == primary["size"]), None), 120, 5)
+            check(f"m: without the rule the screen is back at {primary['size'][0]}x{primary['size'][1]}", bool(back), mac_screens())
+
+    with section("m: disk health"):
+        rc_rules(c, prefix, {"disks": {"smart_monitoring": True}}, restart)
+        report = rc_report(c, prefix, device_id, "disks", ("compliant", "noncompliant", "unsupported"))
+        info("m: the disk health report", report)
+        check("m: the report reads the disks' health", report.get("state") in ("compliant", "noncompliant") and bool(report.get("detail")), report)
+        rc_rules(c, prefix, {}, restart)
+        rc_report(c, prefix, device_id, "disks", ("compliant",))
+
+    with section("m: allowed programs"):
+        allowed, blocked = mac_fake_app("NDAllowed"), mac_fake_app("NDBlocked")
+        before = mac_start(blocked)
+        time.sleep(2)
+        rc_rules(c, prefix, {"quotas": {"process_whitelist": ["NDAllowed", "Terminal"]}}, restart)
+        report = rc_report(c, prefix, device_id, "quotas", ("partial", "compliant"), contains="unlisted apps are ended")
+        info("m: the usage limits report", report)
+        ok = mac_start(allowed)
+        bad = mac_start(blocked)
+        check("m: an app not on the list ends within seconds of its start", not still_running(bad, 20))
+        check("m: an app on the list keeps running", ok.poll() is None)
+        check("m: an app that ran before the rule keeps running", before.poll() is None)
+        rc_rules(c, prefix, {}, restart)
+        rc_report(c, prefix, device_id, "quotas", ("compliant",))
+        time.sleep(5)
+        again = mac_start(blocked)
+        check("m: without the rule that app runs again", still_running(again, 15))
+        for proc in (before, ok, again):
+            proc.kill()
+        run(["sudo", "rm", "-rf", "/Applications/NDAllowed.app", "/Applications/NDBlocked.app"], 30)
 
     with section("m: uninstalling lifts the rules"):
         ro = mac_image("NDUN")
