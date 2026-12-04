@@ -106,7 +106,7 @@ REAL = os.environ.get("E2E_REAL", "") == "1"
 # The releases of the build runs, through the stand-in, with the server's
 # built-in keys: no key settings, no old release.
 RUNS = os.environ.get("E2E_BUILDS", "") == "runs"
-PAIRING = PART in ("win-pair", "win-connect", "linux-pair", "mac-pair", "linux-companion-rules", "mac-rules")
+PAIRING = PART in ("win-pair", "win-connect", "linux-pair", "mac-pair", "linux-rules-https", "mac-rules-https")
 # win-desktop: sessions between an old and a new app in both directions and
 # the key exchange version each one ran (neodeskapp/neodesk#728). KX_OLD_SETUP
 # is the setup file of the old release, KX_NEW_PORTABLE the folder of the new
@@ -3673,7 +3673,7 @@ def win_rdp(c):
 # The installed Companion on macOS and Linux reads its rules only from an
 # HTTPS server: these parts give the server's API port a certificate from a
 # test CA the machine trusts (Linux and macOS system trust).
-TLS_PARTS = ("mac-rules", "linux-companion-rules")
+TLS_PARTS = ("mac-rules-https", "linux-rules-https")
 API_TLS_DIR = WORK / "api-tls"
 TLS_CONTEXT = None
 
@@ -4037,10 +4037,10 @@ def main():
         elif PART == "linux-pair":
             with section("b: a Companion on Linux waits for approval"):
                 linux_pair(c, portal)
-        elif PART == "linux-companion-rules":
+        elif PART == "linux-rules-https":
             with section("n: the Companion's rules over HTTPS on Linux (neodeskapp/neodesk#826)"):
                 linux_companion_rules(c, portal)
-        elif PART == "mac-rules":
+        elif PART == "mac-rules-https":
             with section("m: the Companion's rules over HTTPS on macOS (neodeskapp/neodesk#826, #831)"):
                 mac_rules(c)
         elif PART == "mac-pair":
