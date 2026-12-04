@@ -1712,15 +1712,14 @@ HEADLESS_WIN = PF / "NeoDesk Headless"
 
 
 def win_headless(c):
-    """j: NeoDesk Headless of desktop_run (a neodesk-headless.yml run of
+    """j: NeoDesk Headless of desktop_run (fetched before the test: during
+    it api.github.com is the stand-in) (a neodesk-headless.yml run of
     the branch under test) from its zip with install.ps1, enrolled with a
     device token. Its service runs as SYSTEM and follows the server's rules
     over plain HTTP."""
     folder = WORK / "headless-win"
-    code, out = run(["gh", "run", "download", os.environ.get("E2E_DESKTOP_RUN", ""), "-R", os.environ.get("SRC", ""),
-                     "-n", "neodesk-headless-windows-x86_64", "-D", str(folder)], 600)
-    archive = next(iter(sorted(folder.glob("*.zip"))), None)
-    check("j: the Headless build's zip is there", bool(archive), f"exit {code} {out.strip()[-200:]}")
+    archive = next(iter(sorted(Path(os.environ.get("RUN_HEADLESS", "run-headless")).glob("*.zip"))), None)
+    check("j: the Headless build's zip is there", bool(archive), os.environ.get("RUN_HEADLESS", ""))
     if not archive:
         return None
     zipfile.ZipFile(archive).extractall(folder / "zip")
@@ -1887,11 +1886,9 @@ def linux_headless(c):
     the branch under test) from its deb, enrolled with a device token. It
     follows the server's rules over plain HTTP, as the Companion does on
     Windows."""
-    folder = WORK / "headless"
-    code, out = run(["gh", "run", "download", os.environ.get("E2E_DESKTOP_RUN", ""), "-R", os.environ.get("SRC", ""),
-                     "-n", "neodesk-headless-linux-x86_64", "-D", str(folder)], 600)
+    folder = Path(os.environ.get("RUN_HEADLESS", "run-headless"))
     deb = next(iter(sorted(folder.glob("*amd64.deb")) or sorted(folder.glob("*.deb"))), None)
-    check("k: the Headless build's deb is there", bool(deb), f"exit {code} {out.strip()[-200:]} {sorted(p.name for p in folder.glob('*')) if folder.exists() else ''}")
+    check("k: the Headless build's deb is there", bool(deb), sorted(p.name for p in folder.glob("*")) if folder.exists() else str(folder))
     if not deb:
         return None
     code, out = sh(f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq '{deb}'", 900)
