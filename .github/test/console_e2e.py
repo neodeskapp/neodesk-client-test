@@ -8,7 +8,9 @@ main (test repo only). One part per job:
                    one from the Viewer
     win-companion  release import, quick support from the link's file with a
                    helper's session, the silent install from the console, and
-                   the resource control rules the installed Companion applies
+                   the resource control rules the installed Companion applies:
+                   drive rules, monitor rules on virtual screens, the disc
+                   drive log with a mounted ISO
     win-pair       a Companion installed by hand with its MSI and no SERVER,
                    joined with an invite in the Companion's setup
     win-connect    the Companion's program .exe started without installing:
@@ -1491,12 +1493,13 @@ def win_resource_rules(c, app, device_id, service_name):
     def reported():
         _, summary = c.json("GET", "/api/panel/resource-control/compliance")
         states = (summary.get("devices") or {}).get(device_id)
-        return states == {"usb": "compliant", "optical": "compliant", "monitors": "unsupported"} and summary
+        return states == {"usb": "compliant", "optical": "compliant", "monitors": "compliant"} and summary
     summary = wait_for(reported, 180, 5)
     _, last = c.json("GET", "/api/panel/resource-control/compliance")
     info("h: the console's summary", json.dumps(last)[:600])
-    check("h: the console shows the USB and optical rules followed and the monitor rule not supported", bool(summary), json.dumps((last.get("devices") or {}).get(device_id)))
-    check("h: the device counts as breaking a rule (the monitor rule)", bool(summary) and summary.get("non_compliant", 0) >= 1, json.dumps(last)[:300])
+    # The runner has one screen here, so at most one screen on is followed (#707)
+    check("h: the console shows the USB, optical and monitor rules followed", bool(summary), json.dumps((last.get("devices") or {}).get(device_id)))
+    check("h: the device counts as following its rules", bool(summary) and summary.get("compliant", 0) >= 1, json.dumps(last)[:300])
 
     status, answer = c.json("PUT", "/api/panel/resource-control/org-policy", {})
     check("h: the console drops the default rules", status == 200, f"HTTP {status} {json.dumps(answer)[:200]}")
@@ -1506,6 +1509,126 @@ def win_resource_rules(c, app, device_id, service_name):
     info("h: the registry after the rules went", after)
     check("h: without rules the registry is as before", bool(back), f"before {before} after {after}")
     info("h: the app's log about the rules", app_log_lines(r"resource"))
+
+
+DISPLAYS = HERE / "displays.ps1"
+
+
+def screens():
+    """The screens of this session, as displays.ps1 lists them."""
+    out = ps(f". '{DISPLAYS}'; Get-NdScreens", 60)
+    try:
+        data = json.loads(out or "[]")
+    except ValueError:
+        info("screens unreadable", out[:300])
+        return []
+    return [s for s in (data if isinstance(data, list) else [data]) if s.get("On")]
+
+
+def screens_text(list_):
+    return ", ".join(f"{s['Name']} {s['Width']}x{s['Height']} at {s['X']},{s['Y']}" for s in list_) or "none"
+
+
+def fits(screen, cap=(1920, 1080)):
+    w, h = screen["Width"], screen["Height"]
+    return max(w, h) <= max(cap) and min(w, h) <= min(cap)
+
+
+def device_report(c, device_id, kind):
+    """What the device last reported on its rule of this kind ({} for none)."""
+    _, answer = c.json("GET", f"/api/panel/resource-control/policies/{device_id}")
+    return (answer.get("reports") or {}).get(kind) or {}
+
+
+def set_rules(c, rules, service_name, label):
+    status, answer = c.json("PUT", "/api/panel/resource-control/org-policy", rules)
+    check(f"{label}: the console saves the default rules {json.dumps(rules)}", status == 200, f"HTTP {status} {json.dumps(answer)[:300]}")
+    rc_restart(service_name)
+
+
+def win_monitor_rules(c, device_id, service_name):
+    """j: the monitor rule on Windows (neodeskapp/neodesk#707): two virtual
+    screens next to the runner's own, the extra ones switched off and the
+    one left capped at 1920x1080, held when a person raises it again, and
+    everything as before when the rule goes."""
+    info("j: virtual screens", ps(f". '{DISPLAYS}'; Add-NdVirtualScreens 2; 'added'", 240))
+    for s in screens():
+        # Above 1920x1080: 1600x1200 on the runner's screen, 2560x1440 on a virtual one
+        size = "1600x1200" if "Virtual" not in s["Kind"] else "2560x1440"
+        if size in s.get("Sizes", []):
+            w, h = size.split("x")
+            info(f"j: {s['Name']} set to {size} by hand", ps(f". '{DISPLAYS}'; Set-NdScreen '{s['Name']}' {w} {h}", 60))
+    before = screens()
+    info("j: the screens before the rule", screens_text(before))
+    check("j: more than one screen, and one above 1920x1080, before the rule", len(before) >= 2 and any(not fits(s) for s in before), screens_text(before))
+    set_rules(c, {"monitors": {"max_count": 1, "resolution": "1920x1080", "brightness_percent": 50, "power_schedule": ""}}, service_name, "j")
+    held = wait_for(lambda: (lambda now: len(now) == 1 and all(fits(s) for s in now) and now)(screens()), 240, 5)
+    now = screens()
+    info("j: the screens with the rule", screens_text(now))
+    check("j: one screen stays on, the primary one", len(now) == 1 and now[0]["X"] == 0 and now[0]["Y"] == 0, screens_text(now))
+    check("j: it runs at 1920x1080 or less", bool(held), screens_text(now))
+    report = wait_for(lambda: (lambda r: r.get("state") == "partial" and r)(device_report(c, device_id, "monitors")), 180, 5)
+    last = device_report(c, device_id, "monitors")
+    info("j: the device's report", json.dumps(last))
+    detail = last.get("detail", "")
+    check("j: the report says partly followed: screens held, brightness not settable on these screens",
+          bool(report) and "1 of at most 1 screens on" in detail and "Screens run at 1920x1080 or less" in detail
+          and "No screen of this computer lets NeoDesk set its brightness" in detail, json.dumps(last))
+    if now:
+        primary = now[0]
+        if "1600x1200" in primary.get("Sizes", []):
+            info("j: the person sets 1600x1200 again", ps(f". '{DISPLAYS}'; Set-NdScreen '{primary['Name']}' 1600 1200", 60))
+            again = wait_for(lambda: (lambda n: n and all(fits(s) for s in n) and n)(screens()), 90, 3)
+            check("j: a size above the cap set by hand goes back within the rule's next check", bool(again), screens_text(screens()))
+    set_rules(c, {}, service_name, "j")
+    key = lambda list_: sorted((s["Name"], s["Width"], s["Height"]) for s in list_)
+    back = wait_for(lambda: key(screens()) == key(before), 240, 5)
+    after = screens()
+    info("j: the screens after the rule went", screens_text(after))
+    check("j: without the rule the screens are on again at their sizes from before", bool(back), f"before {screens_text(before)}; after {screens_text(after)}")
+    gone = wait_for(lambda: not device_report(c, device_id, "monitors"), 120, 5)
+    check("j: no report on monitors without a rule", bool(gone), json.dumps(device_report(c, device_id, "monitors")))
+    info("j: the app's log about the screens", app_log_lines(r"monitor|screen|resource"))
+
+
+def disc_events(c, device_id):
+    _, answer = c.json("GET", "/api/panel/security-audit/events?action=disc_drive_used&limit=100")
+    return [e for e in (answer.get("events") or []) if e.get("target") == device_id]
+
+
+def win_disc_log(c, device_id, service_name):
+    """k: Log disc drive use on Windows (neodeskapp/neodesk#710): an ISO
+    mounted as a disc drive is under Activity as Disc drive used, allowed
+    or blocked as the rule says, and nothing is logged with the switch off."""
+    iso = WORK / "holiday.iso"
+    info("k: the disc image", ps(f". '{DISPLAYS}'; New-NdDiscImage '{iso}' 'HOLIDAY_2026'; (Get-Item '{iso}').Length", 120))
+    mount = lambda: ps(f"Mount-DiskImage -ImagePath '{iso}' | Out-Null; Start-Sleep 2; (Get-DiskImage -ImagePath '{iso}' | Get-Volume).DriveLetter", 60)
+    dismount = lambda: ps(f"Dismount-DiskImage -ImagePath '{iso}' | Out-Null; 'out'", 60)
+    for label, rule, want in (("allowed", {"policy": "allowed", "audit_log": True}, "allowed"),
+                              ("blocked", {"policy": "blocked", "audit_log": True}, "blocked"),
+                              ("switch off", {"policy": "allowed", "audit_log": False}, None)):
+        set_rules(c, {"optical": rule}, service_name, f"k {label}")
+        followed = wait_for(lambda: device_report(c, device_id, "optical").get("state") == "compliant", 180, 5)
+        check(f"k {label}: the device reports the optical rule followed", bool(followed), json.dumps(device_report(c, device_id, "optical")))
+        seen = len(disc_events(c, device_id))
+        info(f"k {label}: the disc goes in", mount())
+        if want:
+            new = wait_for(lambda: disc_events(c, device_id)[: len(disc_events(c, device_id)) - seen] or None, 120, 5)
+            events = disc_events(c, device_id)
+            info(f"k {label}: Activity", json.dumps(events[:3])[:600])
+            details = (new or [{}])[0].get("details") or {}
+            check(f"k {label}: the disc is under Activity as Disc drive used, {want}", bool(new) and details.get("result") == want, json.dumps(details))
+            if want == "allowed":
+                check("k: with the disc's name", details.get("label") == "HOLIDAY_2026", json.dumps(details))
+        else:
+            # Twice the drive watcher's and the sync loop's period, and some
+            wait_for(lambda: len(disc_events(c, device_id)) > seen, 30, 5)
+            check("k switch off: nothing is logged with the switch off", len(disc_events(c, device_id)) == seen, json.dumps(disc_events(c, device_id)[:2])[:400])
+        info(f"k {label}: the disc goes out", dismount())
+        # The watcher sees the drive empty before the next one goes in
+        time.sleep(12)
+    set_rules(c, {}, service_name, "k")
+    info("k: the app's log about drives", app_log_lines(r"drive event|resource"))
 
 
 def locked_after_pairing(title):
@@ -2919,6 +3042,10 @@ def main():
                 if device_id:
                     with section("h: resource control rules (neodeskapp/neodesk#481)"):
                         win_resource_rules(c, PF / "NeoDesk Companion", device_id, "NeoDesk Companion")
+                    with section("j: monitor rules (neodeskapp/neodesk#707)"):
+                        win_monitor_rules(c, device_id, "NeoDesk Companion")
+                    with section("k: Log disc drive use (neodeskapp/neodesk#710)"):
+                        win_disc_log(c, device_id, "NeoDesk Companion")
         elif PART == "mac":
             with section("d: quick support on macOS"):
                 mac_quick_support(c, support, label)
