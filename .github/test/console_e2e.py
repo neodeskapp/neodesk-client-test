@@ -1808,6 +1808,7 @@ def win_disk_and_usage_rules(c, device_id, service_name):
             rc_rules(c, "j", {}, restart)
             again = wait_for(lambda: (lambda s: s if s > free * 0.8 else None)(cpu_over(pids, 5) * 2), 240, 5)
             check("j: without the rule the busy loops get the CPU back", bool(again), f"{again} s in 10 s, before {free:.1f} s")
+            info("j: the app's log about the usage limits", app_log_lines(r"usage limits"))
         finally:
             ps(f"Stop-Process -Id {','.join(str(p) for p in pids) or '0'} -Force -ErrorAction SilentlyContinue")
 
