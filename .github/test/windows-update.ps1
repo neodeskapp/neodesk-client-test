@@ -344,7 +344,9 @@ Start-Sleep 3
 Start-Server 'both'
 Check 'both apps: the server answers /api/health' { Invoke-RestMethod http://127.0.0.1:21114/api/health }
 $bothLog = Join-Path $srv 'both-err.log'
-function Mismatches($id) { @(Select-String -Path $bothLog -SimpleMatch "PK mismatch for $id" -ErrorAction SilentlyContinue).Count }
+# The server's refusals of a key it doesn't hold for the ID: at registration
+# or on the sealed heartbeat.
+function Mismatches($id) { @(Select-String -Path $bothLog -Pattern "PK mismatch for $id|envelope rejected for ${id}: telemetry signature verification failed" -ErrorAction SilentlyContinue).Count }
 function Peer($id) {
   $token = (Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri http://127.0.0.1:21114/api/auth/login -Body (@{ username = 'admin'; password = $adminPass } | ConvertTo-Json)).token
   Invoke-RestMethod -Headers @{ Authorization = "Bearer $token" } -Uri "http://127.0.0.1:21114/api/peers/$id"
@@ -365,7 +367,7 @@ Start-Sleep 30
 $bothOldD = Get-Id $oldDir
 Info 'both apps: old Desktop ID' $bothOldD
 Check 'both apps: the old apps have the same ID (#616)' { $bothOldD -and $bothOldD -eq $bothOldC }
-Check 'both apps: the server refuses the old Desktop key (#616)' { (Mismatches $bothOldD) -gt 0 } "$(Mismatches $bothOldD) PK mismatches"
+Check 'both apps: the server refuses one of the old keys (#616)' { (Mismatches $bothOldD) -gt 0 } "$(Mismatches $bothOldD) refusals"
 Info 'both apps: services before the updates' ((Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'NeoDesk*' } | ForEach-Object { "$($_.Name) $($_.State)" }) -join ' | ')
 
 Msi 'both apps: new Companion (update)' $newC.FullName 'both-new-companion.log' | Out-Null
