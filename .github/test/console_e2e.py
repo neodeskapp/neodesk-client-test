@@ -1197,7 +1197,7 @@ def kx_signal_tcp(folder, device_id, label, app_logs_version):
         check(f"k: {label}: the server ran {want}", any(want in line for line in secured), secured[-3:])
     if app_logs_version:
         want = f"Connection secured with key exchange version {1 if new_server else 0}"
-        check(f"k: {label}: the app ran {want[-25:]}", any(want in line for line in app), app[-3:])
+        check(f"k: {label}: the app ran {want[len('Connection secured with '):]}", any(want in line for line in app), app[-3:])
     cli(folder, "--option", "disable-udp", "N")
     ps("Restart-Service -Name 'NeoDesk Desktop' -Force -ErrorAction Continue", 120)
     wait_for(lambda: (peer(device_id) or {}).get("live_online") is True, 120, 3)
