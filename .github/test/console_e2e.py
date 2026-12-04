@@ -2885,6 +2885,37 @@ def win_update_generic(c):
 # --- macOS ---
 
 MAC_DAEMON = "system/sk.neode.neodesk_service"
+# The Companion's own jobs since neodeskapp/neodesk#812; a Companion
+# installed before keeps Desktop's until its root service moves it
+MAC_OWN_DAEMON = "system/sk.neode.neodesk-companion_service"
+MAC_OWN_PLIST = Path("/Library/LaunchDaemons/sk.neode.neodesk-companion_service.plist")
+MAC_SHARED_PLIST = Path("/Library/LaunchDaemons/sk.neode.neodesk_service.plist")
+
+
+def mac_daemon_label():
+    """The Companion's root service: its own label, or the one it shared
+    with Desktop before neodesk#812."""
+    return MAC_OWN_DAEMON if MAC_OWN_PLIST.exists() else MAC_DAEMON
+
+def mac_own_jobs(prefix, device_id):
+    """A Companion updated from a release before neodeskapp/neodesk#812 ran
+    on the launchd jobs and sockets it shared with Desktop. Its root service
+    moves it to its own once the update is done (about two minutes)."""
+    shared_before = MAC_SHARED_PLIST.exists() and "NeoDesk Companion" in MAC_SHARED_PLIST.read_text(errors="replace")
+    info(f"{prefix}: the shared daemon's plist starts the Companion", shared_before)
+    moved = wait_for(lambda: MAC_OWN_PLIST.exists() and not MAC_SHARED_PLIST.exists() and mac_daemon_state()[0] == "running", 420, 10)
+    _, log = run(["sudo", "cat", "/var/log/neodesk-companion-move.log"], 30)
+    info(f"{prefix}: the move's log", log.strip()[-400:])
+    check(f"{prefix}: the Companion runs on launchd jobs of its own (#812)", bool(moved),
+          f"own plist {MAC_OWN_PLIST.exists()} shared plist {MAC_SHARED_PLIST.exists()} daemon {mac_daemon_state()}")
+    _, sockets = run(["sh", "-c", "ls -d /tmp/neodesk-* 2>/dev/null"], 30)
+    info(f"{prefix}: socket folders", sockets.split())
+    check(f"{prefix}: its root service answers on its own socket", Path("/tmp/neodesk-companion-service/ipc_service").exists(), sockets.split())
+    after = mac_wait_id(180)
+    check(f"{prefix}: the Companion's agent answers on its own socket with the same ID", after == device_id, f"before {device_id} after {after} {mac_processes()}")
+    _, agents = run(["sh", "-c", "launchctl list | grep -i neodesk"], 30)
+    info(f"{prefix}: the person's launchd jobs", agents.strip().splitlines())
+    check(f"{prefix}: the shared agent is gone and the own agent runs", "sk.neode.neodesk-companion_server" in agents and "sk.neode.neodesk_server" not in agents, agents.strip())
 # The target of the macOS embedded build: this runner's.
 MAC_TARGET = {"platform": "macos", "arch": "arm64" if os.uname().machine == "arm64" else "x64", "format": "portable"} if MAC else {}
 
@@ -2943,7 +2974,7 @@ def mac_install_dmg(dmg):
 
 def mac_daemon_state():
     """The root service's launchd state and program."""
-    _, out = run(["sudo", "launchctl", "print", MAC_DAEMON], 30)
+    _, out = run(["sudo", "launchctl", "print", mac_daemon_label()], 30)
     state = re.search(r"^\s*state = (\S+)", out, re.M)
     program = re.search(r"^\s*program = (.+)$", out, re.M)
     return (state.group(1) if state else "", program.group(1).strip() if program else "")
@@ -3023,7 +3054,7 @@ def mac_update_generic(c):
         want = (release_dir(COMPANION_NEXT_TAG) / name).read_bytes()
         check(f"{prefix}: {base} serves the newest release's signed {name} under latest", status == 200 and body == want, f"HTTP {status} {len(body)} bytes")
     t0 = time.monotonic()
-    code, out = run(["sudo", "launchctl", "kickstart", "-k", MAC_DAEMON], 60)
+    code, out = run(["sudo", "launchctl", "kickstart", "-k", mac_daemon_label()], 60)
     info(f"{prefix}: the root service restarted", f"exit {code} {out.strip()[-200:]}")
 
     def updated():
@@ -3048,6 +3079,7 @@ def mac_update_generic(c):
     if new_dmg:
         mac_notarised(f"{prefix}: the Companion the root service installed", MAC_APP, release_dir(COMPANION_NEXT_TAG) / new_dmg["name"])
     info(f"{prefix}: processes after the update", mac_processes())
+    mac_own_jobs(prefix, device_id)
     info(f"{prefix}: the root service's log about the update", mac_root_log_lines())
     info(f"{prefix}: the part", f"{(time.monotonic() - t_start) / 60:.1f} min")
 
@@ -3377,7 +3409,7 @@ def mac_update_embedded(c):
     changed = [rel for rel, digest in new_programs.items() if old_programs.get(rel) != digest]
     check(f"{prefix}: the two builds' programs differ", bool(changed), changed[:6])
     t0 = time.monotonic()
-    code, out = run(["sudo", "launchctl", "kickstart", "-k", MAC_DAEMON], 60)
+    code, out = run(["sudo", "launchctl", "kickstart", "-k", mac_daemon_label()], 60)
     info(f"{prefix}: the root service restarted", f"exit {code} {out.strip()[-200:]}")
 
     def updated():
@@ -3398,6 +3430,7 @@ def mac_update_embedded(c):
     check(f"{prefix}: the Companion keeps its ID", after == device_id, f"before {device_id} after {after}")
     check(f"{prefix}: the server sees the updated Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
     info(f"{prefix}: processes after the update", mac_processes())
+    mac_own_jobs(prefix, device_id)
     info(f"{prefix}: the root service's log about the update", mac_root_log_lines())
     info(f"{prefix}: the part", f"{(time.monotonic() - t_start) / 60:.1f} min")
 
