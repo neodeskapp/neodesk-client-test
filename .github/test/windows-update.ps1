@@ -2,7 +2,8 @@
 # and Companion MSIs, joins them to a NeoDesk server on this runner, updates
 # them with the new MSIs and checks names, service, folder, registry,
 # shortcuts, firewall, ID, server and settings; runs the Companion's exe as
-# a quick support file and a silent install. The old apps' names, folders
+# a quick support file and a silent install, and both apps on one computer
+# (each with an ID of its own). The old apps' names, folders
 # and services come from the old MSIs: NeoDesk Client and NeoDesk Support
 # Agent (1.5.0, 0.0.12) are renamed by the update, a release candidate of
 # NeoDesk Desktop or a NeoDesk Companion keeps its name, folder and service.
@@ -319,6 +320,70 @@ Check 'service NeoDesk Companion runs after the silent install' { (Get-Service '
 Check 'the silent install joins the server' { Joined (Get-Id $newCDir) }
 $product = Product-Code 'NeoDesk Companion'
 if ($product) { Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -Wait }
+
+# --- Desktop and the Companion on one computer (neodeskapp/neodesk#616) ---
+# The old apps derive the same ID from the machine, each with a key of its
+# own. The old Companion joins first, then the old Desktop, whose key the
+# server refuses. After the updates the Companion has an ID of its own and
+# its device moved there on the server, Desktop keeps the ID it had, both
+# join and the server refuses no key any more.
+Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($env:SERVER_EXE)) -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep 3
+Start-Server 'both'
+Check 'both apps: the server answers /api/health' { Invoke-RestMethod http://127.0.0.1:21114/api/health }
+$bothLog = Join-Path $srv 'both-err.log'
+function Mismatches($id) { @(Select-String -Path $bothLog -SimpleMatch "PK mismatch for $id" -ErrorAction SilentlyContinue).Count }
+function Peer($id) {
+  $token = (Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri http://127.0.0.1:21114/api/auth/login -Body (@{ username = 'admin'; password = $adminPass } | ConvertTo-Json)).token
+  Invoke-RestMethod -Headers @{ Authorization = "Bearer $token" } -Uri "http://127.0.0.1:21114/api/peers/$id"
+}
+Msi 'both apps: old Companion' $oldC.FullName 'both-old-companion.log' $silent | Out-Null
+Start-Sleep 10
+$bothOldC = Get-Id $oldCDir
+Info 'both apps: old Companion ID' $bothOldC
+Check 'both apps: the old Companion joins the server' { Joined $bothOldC }
+$bothCreated = (Peer $bothOldC).created_at
+Info 'both apps: the old Companion device created' $bothCreated
+Msi 'both apps: old Desktop' $oldMsi.FullName 'both-old-desktop.log' @('DESKTOPSHORTCUTS=0') | Out-Null
+Set-Opt $oldDir 'custom-rendezvous-server' '127.0.0.1'
+Set-Opt $oldDir 'key' $key
+Set-Opt $oldDir 'api-server' 'http://127.0.0.1:21114'
+Start-Sleep 30
+$bothOldD = Get-Id $oldDir
+Info 'both apps: old Desktop ID' $bothOldD
+Info 'both apps: PK mismatches before the updates' (Mismatches $bothOldD)
+Info 'both apps: services before the updates' ((Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'NeoDesk*' } | ForEach-Object { "$($_.Name) $($_.State)" }) -join ' | ')
+
+Msi 'both apps: new Companion (update)' $newC.FullName 'both-new-companion.log' | Out-Null
+Start-Sleep 20
+Check 'both apps: Desktop keeps running while the Companion updates' { (Get-Service $oldName -ErrorAction Stop).Status -eq 'Running' }
+Msi 'both apps: new Desktop (update)' $newMsi.FullName 'both-new-desktop.log' | Out-Null
+Start-Sleep 20
+Check 'both apps: the Companion keeps running while Desktop updates' { (Get-Service 'NeoDesk Companion' -ErrorAction Stop).Status -eq 'Running' }
+$bothC = Get-Id $newCDir
+$bothD = Get-Id $newDir
+Info 'both apps: IDs after the updates (Desktop / Companion)' "$bothD / $bothC"
+Check 'both apps: Desktop keeps its ID' { $bothD -and $bothD -eq $bothOldD }
+Check 'both apps: the Companion has an ID of its own' { $bothC -and $bothC -ne $bothD }
+$mark = (Get-Content $bothLog -ErrorAction SilentlyContinue).Count
+Check 'both apps: the Companion joins the server' { Joined $bothC }
+Check 'both apps: Desktop joins the server' { Joined $bothD }
+Check "both apps: the Companion's device moved to its new ID" { (Peer $bothC).created_at -eq $bothCreated } "created $((Peer $bothC).created_at), was $bothCreated"
+Start-Sleep 30
+$after = @(Get-Content $bothLog -ErrorAction SilentlyContinue | Select-Object -Skip $mark | Where-Object { $_ -match 'PK mismatch|signature verification failed' })
+Info 'both apps: key refusals after the updates' ($after -join ' | ')
+Check 'both apps: the server refuses neither key after the updates' { $after.Count -eq 0 }
+Info 'both apps: pipes' ((Get-ChildItem \\.\pipe\ -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*neodesk*' } | ForEach-Object { $_.Name }) -join ', ')
+Info 'both apps: processes' ((Processes) -join ' | ')
+Shot 'both-apps'
+# Removing one leaves the other running
+$product = Product-Code 'NeoDesk Companion'
+if ($product) { Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -Wait }
+Start-Sleep 5
+Check 'both apps: Desktop runs on after the Companion is removed' { (Get-Service 'NeoDesk Desktop' -ErrorAction Stop).Status -eq 'Running' -and (Joined $bothD) }
+$product = Product-Code 'NeoDesk Desktop'
+if ($product) { Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -Wait }
+Server-Logs
 
 # --- Desktop installed with its exe: the old Desktop -> NeoDesk Desktop ---
 $oldExe = Get-ChildItem $env:OLD -Filter 'neodesk-*-windows-x86_64.exe' | Select-Object -First 1
