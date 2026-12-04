@@ -394,7 +394,8 @@ sudo pkill -f 'NeoDesk Desktop.app/Contents/MacOS' 2>/dev/null || true
 
 # --- Companion: the old Companion (NeoDesk Support Agent 0.0.12 or a NeoDesk Companion) -> NeoDesk Companion ---
 # The way the console's install script put it on a Mac: the bundle of the
-# tarball under its own name in /Applications.
+# tarball in /Applications under the app's name, NeoDesk Support Agent for
+# 0.0.12 (whose tarball holds NeoDesk Client.app) and NeoDesk Companion since.
 rm -rf "$OLD_APP" "$NEW_APP"
 start_server companion
 NEW_C="/Applications/NeoDesk Companion.app"
@@ -402,7 +403,10 @@ tgz="$(ls "$OLD"/NeoDesk-*-macOS-"$LABEL".tar.gz | head -n1)"
 x="$(mktemp -d)"; tar -xzf "$tgz" -C "$x"
 old_bundle="$(find "$x" -maxdepth 3 -name '*.app' -type d | head -n1)"
 info "old Companion tarball holds" "${old_bundle#$x/}"
-OLD_C_NAME="$(basename "$old_bundle" .app)"
+case "$(basename "$tgz")" in
+  NeoDesk-Support-*) OLD_C_NAME="NeoDesk Support Agent" ;;
+  *) OLD_C_NAME="$(basename "$old_bundle" .app)" ;;
+esac
 OLD_C="/Applications/$OLD_C_NAME.app"
 RENAMED_C=no; [ "$OLD_C" = "$NEW_C" ] || RENAMED_C=yes
 info "old Companion name" "$OLD_C_NAME (renamed by the update: $RENAMED_C)"
