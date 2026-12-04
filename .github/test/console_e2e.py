@@ -106,7 +106,7 @@ REAL = os.environ.get("E2E_REAL", "") == "1"
 # The releases of the build runs, through the stand-in, with the server's
 # built-in keys: no key settings, no old release.
 RUNS = os.environ.get("E2E_BUILDS", "") == "runs"
-PAIRING = PART in ("win-pair", "win-connect", "linux-pair", "mac-pair")
+PAIRING = PART in ("win-pair", "win-connect", "linux-pair", "mac-pair", "linux-companion-rules", "mac-rules")
 # win-desktop: sessions between an old and a new app in both directions and
 # the key exchange version each one ran (neodeskapp/neodesk#728). KX_OLD_SETUP
 # is the setup file of the old release, KX_NEW_PORTABLE the folder of the new
@@ -242,8 +242,10 @@ def fetch(url, method="GET", body=None, headers=None, timeout=300):
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    # The API port of the TLS parts, with the job's test CA
+    context = TLS_CONTEXT if url.startswith("https://localhost:") else None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
             return resp.status, resp.headers, resp.read()
     except urllib.error.HTTPError as err:
         return err.code, err.headers, err.read()
@@ -3666,6 +3668,227 @@ def win_rdp(c):
     shot("rdp-end")
 
 
+# --- the Companion's rules over HTTPS on macOS and Linux (neodesk#826) ---
+
+# The installed Companion on macOS and Linux reads its rules only from an
+# HTTPS server: these parts give the server's API port a certificate from a
+# test CA the machine trusts (Linux and macOS system trust).
+TLS_PARTS = ("mac-rules", "linux-companion-rules")
+API_TLS_DIR = WORK / "api-tls"
+TLS_CONTEXT = None
+
+
+def api_tls():
+    """A CA and a certificate for localhost and 127.0.0.1, the CA trusted by
+    the system, and the server's environment for TLS on its API port."""
+    global API, TLS_CONTEXT
+    import datetime
+    import ipaddress
+    import ssl
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    API_TLS_DIR.mkdir(parents=True, exist_ok=True)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "NeoDesk e2e API test CA")])
+    ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name).public_key(ca_key.public_key())
+          .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(hours=1))
+          .not_valid_after(now + datetime.timedelta(days=2))
+          .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+          .add_extension(x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=True, content_commitment=False,
+                                       key_encipherment=False, data_encipherment=False, key_agreement=False,
+                                       encipher_only=False, decipher_only=False), critical=True)
+          .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+          .sign(ca_key, hashes.SHA256()))
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    cert = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")]))
+            .issuer_name(ca_name).public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(hours=1)).not_valid_after(now + datetime.timedelta(days=2))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+            .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+            .sign(ca_key, hashes.SHA256()))
+    pem = serialization.Encoding.PEM
+    (API_TLS_DIR / "ca.pem").write_bytes(ca.public_bytes(pem))
+    (API_TLS_DIR / "server.pem").write_bytes(cert.public_bytes(pem) + ca.public_bytes(pem))
+    (API_TLS_DIR / "server.key").write_bytes(key.private_bytes(pem, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()))
+    ca_file = API_TLS_DIR / "ca.pem"
+    if MAC:
+        code, out = run(["sudo", "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", "/Library/Keychains/System.keychain", str(ca_file)], 60)
+    else:
+        code, out = sh(f"sudo cp '{ca_file}' /usr/local/share/ca-certificates/neodesk-e2e-api.crt && sudo update-ca-certificates", 120)
+    check("the system trusts the API port's test CA", code == 0, out.strip()[-200:])
+    TLS_CONTEXT = ssl.create_default_context(cafile=str(ca_file))
+    API = "https://localhost:21114"
+    return {"TLS_CERT": str(API_TLS_DIR / "server.pem"), "TLS_KEY": str(API_TLS_DIR / "server.key"), "TLS_API": "Y"}
+
+
+def mac_daemon_label():
+    """The Companion's root service: its own label since neodesk#812, the
+    one it shared with Desktop before."""
+    own = Path("/Library/LaunchDaemons/sk.neode.neodesk-companion_service.plist")
+    return "system/sk.neode.neodesk-companion_service" if own.exists() else MAC_DAEMON
+
+
+def mac_mount_line(point):
+    _, out = run(["mount"], 30)
+    return next((line for line in out.splitlines() if f" on {point} (" in line), "")
+
+
+def mac_image(name):
+    """A small disk image with the volume `name`, attached as a person's
+    would be (visible in Finder): its mount point."""
+    image = WORK / f"{name}.dmg"
+    run(["hdiutil", "create", "-size", "32m", "-fs", "HFS+", "-volname", name, "-ov", str(image)], 120)
+    code, out = run(["hdiutil", "attach", str(image)], 120)
+    info(f"m: hdiutil attach {name}", f"exit {code} {out.strip()[-200:]}")
+    return f"/Volumes/{name}"
+
+
+def mac_rules(c):
+    """m: the Companion of companion_run on macOS, joined to a server whose
+    API port speaks HTTPS, follows the disk rules (read-only disks and
+    hidden volumes, with disk images standing in for USB drives) and the
+    bandwidth limit, and puts everything back when the rules go
+    (neodeskapp/neodesk#826, #831)."""
+    import platform
+
+    prefix = "m"
+    arch = "arm64" if platform.machine() == "arm64" else "x64"
+    manifest = companion_manifest()
+    dmg = manifest_asset(manifest, "macos", arch, "dmg")
+    check(f"{prefix}: {COMPANION_TAG} has a macOS {arch} dmg", bool(dmg), [a.get("name") for a in manifest.get("assets", [])])
+    if not dmg or not mac_install_dmg(release_dir(COMPANION_TAG) / dmg["name"]):
+        return
+    code, out = run(["sudo", str(MAC_BIN), "--install-service"], 300)
+    info(f"{prefix}: --install-service as root", f"exit {code} {out.strip()[-300:]}")
+    label = mac_daemon_label()
+    info(f"{prefix}: the root service's label", label)
+    device_id = mac_wait_id()
+    check(f"{prefix}: the Companion's agent answers on its IPC", bool(device_id), f"{mac_app('--get-id')} {mac_processes()}")
+    if not device_id:
+        return
+    set_server_by_cli(lambda option, value: mac_app("--option", option, value))
+    check(f"{prefix}: the Companion's API address is HTTPS", mac_app("--option", "api-server") == API, mac_app("--option", "api-server"))
+    approve_if_waiting(c, prefix, device_id)
+    check(f"{prefix}: the server sees the Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+
+    def restart():
+        run(["sudo", "launchctl", "kickstart", "-k", mac_daemon_label()], 60)
+
+    with section("m: read-only disks and hidden volumes (Disk Arbitration)"):
+        run(["sudo", "touch", "/var/run/neodesk-test-disk-images"], 30)
+        ro, hide = mac_image("NDRO"), mac_image("NDHIDE")
+        check("m: the test volume takes files before any rule", can_write(f"{ro}/before.txt"))
+        check("m: the volume to hide is browsable before any rule", "nobrowse" not in mac_mount_line(hide), mac_mount_line(hide))
+        rc_rules(c, prefix, {"disks": {"readonly": True, "hidden_partitions": [hide, "/", "/mnt/x"]}}, restart)
+        report = rc_report(c, prefix, device_id, "disks", ("partial", "compliant"), contains="mounted read-only")
+        detail = report.get("detail", "")
+        check(f"m: the report says {hide} is hidden from Finder and / stays visible", f"{hide} hidden from Finder" in detail and "/ stays visible" in detail, detail)
+        ro_line = wait_for(lambda: "read-only" in mac_mount_line(ro) and mac_mount_line(ro), 120, 3)
+        check("m: the volume is mounted read-only now", bool(ro_line), mac_mount_line(ro))
+        check("m: it takes no files", not can_write(f"{ro}/during.txt"))
+        hidden_line = wait_for(lambda: "nobrowse" in mac_mount_line(hide) and mac_mount_line(hide), 120, 3)
+        check("m: the volume to hide is mounted with nobrowse (out of Finder)", bool(hidden_line), mac_mount_line(hide))
+        late = mac_image("NDLATE")
+        late_line = wait_for(lambda: "read-only" in mac_mount_line(late) and mac_mount_line(late), 60, 3)
+        check("m: a disk attached while the rule holds is read-only from the start", bool(late_line), mac_mount_line(late))
+        info("m: the root service's log about volumes", mac_root_log_lines(r"resource|volume|Disk Arbitration", 20))
+        rc_rules(c, prefix, {}, restart)
+        rc_report(c, prefix, device_id, "disks", ("compliant",))
+        back = wait_for(lambda: "read-only" not in mac_mount_line(ro) and mac_mount_line(ro), 120, 3)
+        check("m: without the rules the volume is writable again", bool(back), mac_mount_line(ro))
+        check("m: and takes files", can_write(f"{ro}/after.txt"))
+        shown = wait_for(lambda: "nobrowse" not in mac_mount_line(hide) and mac_mount_line(hide), 120, 3)
+        check("m: and the hidden volume is browsable again", bool(shown), mac_mount_line(hide))
+        for point in (ro, hide, late):
+            run(["hdiutil", "detach", point, "-force"], 60)
+        run(["sudo", "rm", "-f", "/var/run/neodesk-test-disk-images"], 30)
+
+    with section("m: bandwidth per user (pf and dummynet)"):
+        url = "https://speed.cloudflare.com/__down?bytes=60000000"
+
+        def speed(as_root=False):
+            command = (["sudo"] if as_root else []) + ["curl", "-s", "-o", "/dev/null", "-m", "15", "-w", "%{speed_download}", url]
+            _, out = run(command, 60)
+            try:
+                return float(out.strip().splitlines()[-1].replace(",", "."))
+            except (ValueError, IndexError):
+                return 0.0
+        _, pf_before = run(["sudo", "pfctl", "-s", "References"], 30)
+        free = speed()
+        info("m: a download of this user without a limit, bytes/s", f"{free:.0f}")
+        rc_rules(c, prefix, {"quotas": {"bandwidth_limit_bps": 8_000_000}}, restart)
+        report = rc_report(c, prefix, device_id, "quotas", ("compliant", "noncompliant", "unsupported"))
+        info("m: the usage limits report", report)
+        check("m: the report says 8 Mbit/s each way for each user", report.get("state") == "compliant" and "8 Mbit/s" in report.get("detail", ""), report)
+        _, rules = run(["sudo", "pfctl", "-a", "com.apple/neodesk", "-s", "dummynet"], 30)
+        info("m: NeoDesk's dummynet rules", rules.strip()[-400:])
+        _, pipes = run(["sudo", "dnctl", "list"], 30)
+        info("m: the dummynet pipes", pipes.strip()[-300:])
+        limited = speed()
+        info("m: the same download with 8 Mbit/s, bytes/s", f"{limited:.0f}")
+        check("m: this user's download stays near 1 MB/s", 0 < limited <= 1_000_000 * 1.35 and limited < free / 3, f"{limited:.0f} B/s, without the limit {free:.0f} B/s")
+        system = speed(as_root=True)
+        check("m: root's download is not limited", system > 3_000_000, f"{system:.0f} B/s")
+        rc_rules(c, prefix, {}, restart)
+        rc_report(c, prefix, device_id, "quotas", ("compliant",))
+        gone = wait_for(lambda: "pipe" not in run(["sudo", "pfctl", "-a", "com.apple/neodesk", "-s", "dummynet"], 30)[1], 120, 5)
+        check("m: without the rule NeoDesk's dummynet rules are gone", bool(gone))
+        _, pf_after = run(["sudo", "pfctl", "-s", "References"], 30)
+        info("m: pf's enable references before and after", f"{pf_before.strip()[-200:]} / {pf_after.strip()[-200:]}")
+        again = speed()
+        check("m: and the download is fast again", again > 3_000_000, f"{again:.0f} B/s")
+
+    with section("m: uninstalling lifts the rules"):
+        ro = mac_image("NDUN")
+        rc_rules(c, prefix, {"disks": {"readonly": True}}, restart)
+        on = wait_for(lambda: "read-only" in mac_mount_line(ro), 180, 5)
+        check("m: the rule holds before the uninstall", bool(on), mac_mount_line(ro))
+        code, out = run(["sudo", str(MAC_BIN), "--uninstall-service"], 300)
+        info("m: --uninstall-service", f"exit {code} {out.strip()[-200:]}")
+        off = wait_for(lambda: "read-only" not in mac_mount_line(ro) and mac_mount_line(ro), 120, 5)
+        check("m: after the uninstall the volume is writable", bool(off), mac_mount_line(ro))
+        run(["hdiutil", "detach", ro, "-force"], 60)
+
+
+def linux_companion_rules(c, portal):
+    """n: the Companion's Linux files, joined to a server whose API port
+    speaks HTTPS, read the rules and report them: the monitor rule against
+    Xvfb's one screen and a hidden partition on a loop disk. The rules
+    themselves are proven with NeoDesk Headless in linux-rules, which
+    reads them over plain HTTP (neodeskapp/neodesk#826)."""
+    prefix = "n"
+    linux_pair(c, portal)
+    # linux_pair ends the Companion's processes: --server again
+    sh(f"sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root DISPLAY=:77 nohup {LINUX_APP} --server >> '{OUT / 'linux-companion-server.log'}' 2>&1 &")
+    device_id = wait_for(lambda: re.fullmatch(r"\d{6,}", linux_app("--get-id")) and linux_app("--get-id"), 60, 2) or ""
+    check(f"{prefix}: the Companion's --server runs again", bool(device_id), device_id)
+    if not device_id:
+        return
+    check(f"{prefix}: the Companion's API address is HTTPS", linux_app("--option", "api-server") == API, linux_app("--option", "api-server"))
+
+    def restart():
+        sh(f"sudo pkill -f '^{LINUX_APP} --server'; true")
+        time.sleep(3)
+        sh(f"sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root DISPLAY=:77 nohup {LINUX_APP} --server >> '{OUT / 'linux-companion-server.log'}' 2>&1 &")
+
+    image, point = WORK / "nd-hidden.img", "/mnt/nd-hidden"
+    sh(f"truncate -s 64M '{image}' && mkfs.ext4 -q -F '{image}' && sudo mkdir -p {point} && sudo mount -o loop '{image}' {point}", 120)
+    rc_rules(c, prefix, {"monitors": {"max_count": 1}, "disks": {"hidden_partitions": [point]}}, restart)
+    rc_report(c, prefix, device_id, "monitors", ("compliant",), seconds=300)
+    rc_report(c, prefix, device_id, "disks", ("compliant", "partial"), contains=f"{point} hidden from file managers", seconds=300)
+    rc_rules(c, prefix, {}, restart)
+    rc_report(c, prefix, device_id, "disks", ("compliant",), seconds=300)
+    sh(f"sudo umount {point}; sudo pkill -f '^{LINUX_APP}'; true")
+
+
+
 def keep_app_logs():
     """The apps' own logs, next to the results."""
     target = OUT / "app-logs"
@@ -3736,6 +3959,8 @@ def main():
             "NEODESK_CLIENT_REPO": REPO,
             "NEODESK_CLIENT_RELEASE_PUBLIC_KEY": os.environ["DESKTOP_KEY"],
           })
+        if PART in TLS_PARTS:
+            extra.update(api_tls())
         server = Server(new_binary, "new", extra)
         server.start()
         c = sign_in("new")
@@ -3812,6 +4037,12 @@ def main():
         elif PART == "linux-pair":
             with section("b: a Companion on Linux waits for approval"):
                 linux_pair(c, portal)
+        elif PART == "linux-companion-rules":
+            with section("n: the Companion's rules over HTTPS on Linux (neodeskapp/neodesk#826)"):
+                linux_companion_rules(c, portal)
+        elif PART == "mac-rules":
+            with section("m: the Companion's rules over HTTPS on macOS (neodeskapp/neodesk#826, #831)"):
+                mac_rules(c)
         elif PART == "mac-pair":
             with section("b: a Companion on macOS waits for approval"):
                 mac_pair(c, portal)
