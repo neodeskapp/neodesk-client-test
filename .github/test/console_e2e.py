@@ -14,6 +14,10 @@ main (test repo only). One part per job:
     win-connect    the Companion's program .exe started without installing:
                    setup with an invite, the home under the note that it
                    isn't installed, then Install, which keeps its ID
+    win-notice     the silent install in an organization that allows
+                   unattended access, then a Viewer session without a
+                   click, in light and dark: the pictures of the
+                   notification for the docs (notice-*.png)
     linux-pair     the Companion's Linux files put in place by hand, joined
                    without a token, approved from the console
     mac            quick support from the link's disk image
@@ -2576,9 +2580,107 @@ def keep_app_logs():
 
 # --- the run -------------------------------------------------------------
 
+# --- i: the notification of an unattended session -------------------------
+
+# The docs' names (Fernhill IT, as in the other pictures): the staff member
+# and the company the branding names.
+NOTICE_FIRST, NOTICE_LAST, NOTICE_COMPANY = "Sam", "Keller", "Fernhill IT"
+
+CAPTURE_PS = r"""
+param([string]$Out, [string]$Prefix, [int]$Seconds)
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$w = [Math]::Min(560, $b.Width); $h = [Math]::Min(380, $b.Height)
+$end = (Get-Date).AddSeconds($Seconds); $i = 0
+while ((Get-Date) -lt $end) {
+  $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
+  $crop = $bmp.Clone((New-Object System.Drawing.Rectangle ($b.Width - $w), ($b.Height - $h), $w, $h), $bmp.PixelFormat)
+  $crop.Save((Join-Path $Out ('{0}-{1:d3}.png' -f $Prefix, $i)), [System.Drawing.Imaging.ImageFormat]::Png)
+  $crop.Dispose(); $g.Dispose(); $bmp.Dispose(); $i++
+  Start-Sleep -Milliseconds 400
+}
+"""
+
+THEME_PS = r"""
+param([int]$Light)
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+New-Item -Path $key -Force | Out-Null
+Set-ItemProperty -Path $key -Name SystemUsesLightTheme -Value $Light -Type DWord
+Set-ItemProperty -Path $key -Name AppsUseLightTheme -Value $Light -Type DWord
+Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr SendMessageTimeout(System.IntPtr h, uint m, System.UIntPtr w, string l, uint f, uint t, out System.UIntPtr r);'
+$r = [System.UIntPtr]::Zero
+[W.U]::SendMessageTimeout([System.IntPtr]0xffff, 0x1A, [System.UIntPtr]::Zero, 'ImmersiveColorSet', 2, 5000, [ref]$r) | Out-Null
+(Get-ItemProperty -Path $key).SystemUsesLightTheme
+"""
+
+
+def api_call(method, path, body=None):
+    status, answer = fetch_json(API + path, method=method, body=body, headers={"Authorization": f"Bearer {api_token()}"})
+    return status, answer
+
+
+def win_notice(c):
+    """i: an organization that lets its staff in without a click, the
+    Companion installed into it, and a Viewer session of the admin, named
+    as the docs name the staff member. The Companion's connection manager
+    shows the notification in the signed-in session; the job keeps the
+    bottom right of the screen every 0.4 seconds while the session starts,
+    once in light and once in dark."""
+    status, _ = api_call("POST", "/api/branding", {"company_name": NOTICE_COMPANY})
+    check(f"i: the branding names the company {NOTICE_COMPANY}", status in (200, 204), f"HTTP {status}")
+    status, answer = c.json("PUT", "/api/users/me/profile", {"first_name": NOTICE_FIRST, "last_name": NOTICE_LAST})
+    check(f"i: the admin is {NOTICE_FIRST} {NOTICE_LAST}", status == 200, f"HTTP {status} {str(answer)[:200]}")
+    status, org = api_call("POST", "/api/org", {"name": NOTICE_COMPANY, "slug": "fernhill-it"})
+    org_id = org.get("id", "")
+    check("i: an organization for the Companion", status == 201 and bool(org_id), f"HTTP {status} {str(org)[:200]}")
+    status, answer = api_call("PUT", f"/api/org/{org_id}/policy/connection", {"mode": "unattended"})
+    check("i: the organization's connection mode is unattended", status in (200, 204), f"HTTP {status} {str(answer)[:200]}")
+
+    device_id = win_silent_install(c)
+    if not device_id:
+        return
+    status, answer = api_call("POST", f"/api/org/{org_id}/devices", {"device_id": device_id})
+    check("i: the Companion is a device of the organization", status in (200, 201), f"HTTP {status} {str(answer)[:200]}")
+    status, answer = api_call("PUT", f"/api/peers/{device_id}/access-policy", {"unattended_enabled": True})
+    check("i: the device's access policy allows unattended access", status in (200, 204), f"HTTP {status} {str(answer)[:200]}")
+    _, effective = api_call("GET", f"/api/peers/{device_id}/policy")
+    info("i: the policy the Companion reads", json.dumps(effective)[:500])
+    # The app reads the policy when it starts and then every few minutes
+    rc_restart("NeoDesk Companion")
+    check("i: the Companion is online again", online(device_id))
+    time.sleep(30)
+
+    capture = WORK / "capture.ps1"
+    capture.write_text(CAPTURE_PS, encoding="utf-8")
+    theme = WORK / "theme.ps1"
+    theme.write_text(THEME_PS, encoding="utf-8")
+    for name, light in (("light", 1), ("dark", 0)):
+        _, now = run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(theme), "-Light", str(light)], 60)
+        info(f"i: Windows in {name} mode", now.strip())
+        time.sleep(5)
+        frames = OUT / f"notice-{name}"
+        frames.mkdir(exist_ok=True)
+        recorder = subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(capture),
+                                     "-Out", str(frames), "-Prefix", "notice", "-Seconds", "60"])
+        report = viewer_session(device_id, "not-the-password", f"notice-{name}")
+        check(f"i: {name}: the Viewer gets in without the password (unattended)",
+              bool(report.get("connected")) and not report.get("password_asked"),
+              {k: report.get(k) for k in ("loaded", "signed_in", "viewer_opened", "password_asked", "connected", "frame")})
+        try:
+            recorder.wait(90)
+        except subprocess.TimeoutExpired:
+            recorder.kill()
+        info(f"i: {name}: pictures of the bottom right", f"{len(list(frames.glob('*.png')))} in {frames.name}")
+        shot(f"notice-{name}-screen")
+        # One notification per staff member within 30 seconds
+        time.sleep(40)
+
+
 def main():
     new_binary, old_binary = os.environ["SERVER_NEW"], os.environ.get("SERVER_OLD", "")
-    wants_import = PART in ("linux", "win-companion") or PAIRING
+    wants_import = PART in ("linux", "win-companion", "win-notice") or PAIRING
     made = {}
     info("part and mode", f"{PART} {MODE}")
     if PART in UPDATE_PARTS:
@@ -2661,6 +2763,9 @@ def main():
                 if device_id:
                     with section("h: resource control rules (neodeskapp/neodesk#481)"):
                         win_resource_rules(c, PF / "NeoDesk Companion", device_id, "NeoDesk Companion")
+        elif PART == "win-notice":
+            with section("i: the notification of an unattended session"):
+                win_notice(c)
         elif PART == "mac":
             with section("d: quick support on macOS"):
                 mac_quick_support(c, support, label)
