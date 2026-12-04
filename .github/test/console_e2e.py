@@ -1903,7 +1903,7 @@ def linux_disk_and_usage_rules(c, device_id):
         report = rc_report(c, "k", device_id, "disks", ("compliant", "partial", "noncompliant", "unsupported"))
         info("k: the disk report", report)
         detail = report.get("detail", "")
-        check("k: the report says the removable disks are read-only", "Removable disks are read-only" in detail, detail)
+        check("k: the report says the removable disks are read-only", "removable disks are read-only" in detail.lower(), detail)
         check(f"k: the report says {stick} is hidden and / stays visible", f"{stick} hidden from file managers" in detail and "/ stays visible" in detail, detail)
         check("k: the report says how the disks' health is", "healthy" in detail or "no health" in detail or "failing" in detail, detail)
         check("k: the kernel holds the test disk read-only", sh(f"cat /sys/block/{disk}/ro")[1].strip() == "1")
