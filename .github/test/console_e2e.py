@@ -1320,6 +1320,7 @@ def kx_new_device(c, folder, device_id):
 # --- the server's oldest key exchange at version 1 --------------------------
 
 KX_TOO_OLD = r"needs a newer app|is too old for this server|below the minimum"
+KX_MINIMUM_NOTED = "Oldest key exchange version the server accepts: 1"
 
 
 def kx_minimum(c, folder, device_id):
@@ -1339,7 +1340,9 @@ def kx_minimum(c, folder, device_id):
           status == 200 and data(answer).get("min_version") == 1, f"HTTP {status} {json.dumps(answer)[:300]}")
     try:
         # The computer's app takes the minimum from its next sealed heartbeat
-        time.sleep(45)
+        # (seen after 83 s on a runner), which its log says
+        noted = wait_for(lambda: any(KX_MINIMUM_NOTED in line for line in log_lines_matching(KX_MINIMUM_NOTED)), 240, 5)
+        check("m: the computer's app took the minimum 1 from the server", bool(noted), log_lines_matching(r"Oldest key exchange version")[-3:])
         password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
         cli(folder, "--password", password)
         old = WORK / "kx-old-app" / "neodesk.exe"
@@ -1352,17 +1355,28 @@ def kx_minimum(c, folder, device_id):
             cm = [p for p in processes() if "--cm" in p]
             titles = windows()
             shot("kx-minimum-old-app")
-            server = [line for line in (log.read_bytes()[mark:].decode("utf-8", "replace").splitlines() if log.exists() else [])
-                      if "below the minimum" in line]
+            new_lines = log.read_bytes()[mark:].decode("utf-8", "replace").splitlines() if log.exists() else []
+            server = [line for line in new_lines if "below the minimum" in line]
+            # An old app without the server's key in its settings talks to the
+            # signal server without the secure channel at all; then only the
+            # computer can refuse it
+            secure = any("(key exchange version 0)" in line for line in new_lines)
             lines = [line for line in log_lines_matching(KX_TOO_OLD) if line not in before]
             info("m: old app at minimum 1: the server's lines", server[-4:])
             info("m: old app at minimum 1: the app's lines", lines[-6:])
             info("m: old app at minimum 1: windows", titles)
-            check("m: old app to new computer at minimum 1: the server refuses the old app's version 0 channel",
-                  any("key exchange version 0, below the minimum 1: refused" in line for line in server), server[-3:])
+            if secure:
+                check("m: old app to new computer at minimum 1: the server refuses the old app's version 0 channel",
+                      any("key exchange version 0, below the minimum 1: refused" in line for line in server), server[-3:])
+            else:
+                info("m: old app at minimum 1: no secure channel to the signal server (no server key in its settings), the computer decides",
+                     [line for line in new_lines if "Non-secure TCP" in line][-3:])
+                check("m: old app to new computer at minimum 1: the computer refuses the version 0 controller",
+                      any("Refused the controller" in line for line in lines), lines[-4:])
             check("m: old app to new computer at minimum 1: no session on the computer", not cm, cm[:3])
-            check("m: old app to new computer at minimum 1: the old app got the server's message",
-                  any("This server needs a newer app" in line for line in lines), lines[-4:])
+            check("m: old app to new computer at minimum 1: the old app was told why",
+                  any(("This server needs a newer app" in line or "too old for this server" in line)
+                      and "Refused the controller" not in line for line in lines), lines[-4:])
             kill_tree(viewer.pid)
             for line in processes():
                 if "--connect" in line or "--cm" in line:
