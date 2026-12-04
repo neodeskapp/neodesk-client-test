@@ -3823,6 +3823,10 @@ def mac_rules(c):
     if not device_id:
         return
     set_server_by_cli(lambda option, value: mac_app("--option", option, value))
+    # The root service reads the rules from the server in its own config and
+    # takes the agent's device token only for that address
+    set_server_by_cli(lambda option, value: run(["sudo", str(MAC_BIN), "--option", option, value], 60))
+    run(["sudo", "launchctl", "kickstart", "-k", mac_daemon_label()], 60)
     check(f"{prefix}: the Companion's API address is HTTPS", mac_app("--option", "api-server") == API, mac_app("--option", "api-server"))
     approve_if_waiting(c, prefix, device_id)
     check(f"{prefix}: the server sees the Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
@@ -3930,10 +3934,15 @@ def linux_companion_rules(c, portal):
     image, point = WORK / "nd-hidden.img", "/mnt/nd-hidden"
     sh(f"truncate -s 64M '{image}' && mkfs.ext4 -q -F '{image}' && sudo mkdir -p {point} && sudo mount -o loop '{image}' {point}", 120)
     rc_rules(c, prefix, {"monitors": {"max_count": 1}, "disks": {"hidden_partitions": [point]}}, restart)
-    rc_report(c, prefix, device_id, "monitors", ("compliant",), seconds=300)
+    # The Companion's --server runs as root under Xvfb here, outside any
+    # desktop session, so the monitor rule can only be reported as such
+    rc_report(c, prefix, device_id, "monitors", ("compliant", "unsupported"), seconds=300)
     rc_report(c, prefix, device_id, "disks", ("compliant", "partial"), contains=f"{point} hidden from file managers", seconds=300)
+    _, props = sh(f"udevadm info --query=property --name=$(findmnt -no SOURCE {point})")
+    check(f"{prefix}: UDisks is told to ignore the hidden file system", "UDISKS_IGNORE=1" in props, props[-200:])
     rc_rules(c, prefix, {}, restart)
-    rc_report(c, prefix, device_id, "disks", ("compliant",), seconds=300)
+    gone = wait_for(lambda: "UDISKS_IGNORE=1" not in sh(f"udevadm info --query=property --name=$(findmnt -no SOURCE {point})")[1], 300, 5)
+    check(f"{prefix}: without the rules UDisks no longer ignores it", bool(gone))
     sh(f"sudo umount {point}; sudo pkill -f '^{LINUX_APP}'; true")
 
 
