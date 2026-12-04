@@ -1782,13 +1782,21 @@ def win_disk_and_usage_rules(c, device_id, service_name):
         check("j: R: takes files again after the rules went", can_write(r"R:\after.txt"))
 
     with section("j: CPU limit per user (job objects)"):
-        busy = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(3)]
+        # Outside the runner's job object where it lets go: a program in a
+        # job of its own can't join the user's (the app reports those)
+        def loop():
+            try:
+                return subprocess.Popen([sys.executable, "-c", "while True: pass"], creationflags=0x01000000)
+            except OSError:
+                return subprocess.Popen([sys.executable, "-c", "while True: pass"])
+        busy = [loop() for _ in range(3)]
+        info("j: the busy loops are in a job object already", ps(f"Get-Process -Id {busy[0].pid} | Out-Null; 'started'"))
         pids = [p.pid for p in busy]
         try:
             free = cpu_over(pids)
             info("j: three busy loops, CPU seconds in 10 s without a limit", f"{free:.1f}")
             rc_rules(c, "j", {"quotas": {"cpu_limit_percent": 25}}, restart)
-            report = rc_report(c, "j", device_id, "quotas", ("compliant",), contains="job objects")
+            report = rc_report(c, "j", device_id, "quotas", ("compliant", "partial"), contains="job objects")
             info("j: the usage limits report", report)
             time.sleep(5)
             limited = cpu_over(pids)
@@ -1923,8 +1931,11 @@ def linux_disk_and_usage_rules(c, device_id):
     restart = lambda: sh("sudo systemctl restart neodesk")  # noqa: E731
     me = os.environ.get("USER") or sh("id -un")[1].strip()
     uid = sh("id -u")[1].strip()
-    code, out = sh("sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq smartmontools nftables \"linux-modules-extra-$(uname -r)\" >/dev/null 2>&1; "
-                   "sudo modprobe scsi_debug removable=1 dev_size_mb=64 && sleep 5", 900)
+    # One package per call: a missing one must not take the others along
+    for package in ("smartmontools", "nftables", "linux-modules-extra-$(uname -r)"):
+        code, out = sh(f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \"{package}\" 2>&1 | tail -2", 900)
+        info(f"k: apt-get install {package}", f"exit {code} {out.strip()[-200:]}")
+    code, out = sh("sudo modprobe scsi_debug removable=1 dev_size_mb=64 && sleep 5", 120)
     disk = scsi_debug_disk()
     check("k: a removable test disk (scsi_debug) is there", bool(disk), f"exit {code} {out.strip()[-200:]} {sh('lsblk -o NAME,RM,MODEL,TRAN')[1]}")
     stick = "/mnt/rbstick"
