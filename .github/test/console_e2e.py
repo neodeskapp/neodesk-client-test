@@ -4205,6 +4205,97 @@ def mac_rules(c):
         mac_crash_reports()
 
 
+# --- neodesk:// links with Desktop and the Companion on one Mac (neodesk#812) ---
+
+LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+MAC_DESKTOP = Path("/Applications/NeoDesk Desktop.app")
+
+
+def mac_link_handler(link):
+    """The app macOS opens `link` with, as Launch Services answers."""
+    script = f'ObjC.import("AppKit"); var u = $.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL($.NSURL.URLWithString("{link}")); u.isNil() ? "" : u.path.js'
+    _, out = run(["osascript", "-l", "JavaScript", "-e", script], 60)
+    return out.strip().splitlines()[-1] if out.strip() else ""
+
+
+def mac_started_with(link):
+    """The processes whose command line ends with `link`."""
+    _, out = run(["ps", "-axo", "pid,command"], 30)
+    return [line.strip() for line in out.splitlines() if line.rstrip().endswith(" " + link)]
+
+
+def mac_links(c):
+    """l: NeoDesk Desktop of desktop_run and the Companion of companion_run
+    on one Mac. macOS opens neodesk:// links with Desktop; Desktop hands the
+    Companion's (support, join, its pages) on by starting the installed
+    Companion with that one link, and keeps its own (settings)."""
+    import platform
+
+    prefix = "l"
+    arch = "arm64" if platform.machine() == "arm64" else "x64"
+    manifest = companion_manifest()
+    dmg = manifest_asset(manifest, "macos", arch, "dmg")
+    check(f"{prefix}: {COMPANION_TAG} has a macOS {arch} dmg", bool(dmg), [a.get("name") for a in manifest.get("assets", [])])
+    if not dmg or not mac_install_dmg(release_dir(COMPANION_TAG) / dmg["name"]):
+        return
+    desktop_dmg = next(iter(sorted(Path("run-desktop-mac").rglob("*.dmg"))), None)
+    check(f"{prefix}: desktop_run has a macOS dmg", bool(desktop_dmg), [str(p) for p in Path("run-desktop-mac").rglob("*")][:10])
+    if not desktop_dmg:
+        return
+    mnt = WORK / "dmg-desktop"
+    mnt.mkdir(exist_ok=True)
+    run(["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mnt), str(desktop_dmg)], 300)
+    try:
+        app = next(iter(sorted(mnt.glob("*.app"))), None)
+        code, out = run(["sudo", "ditto", str(app), str(MAC_DESKTOP)], 300) if app else (1, "no app in the dmg")
+    finally:
+        run(["hdiutil", "detach", str(mnt), "-force"], 120)
+    run(["sudo", "xattr", "-cr", str(MAC_DESKTOP)], 60)
+    check(f"{prefix}: Desktop is in /Applications next to the Companion", code == 0 and MAC_DESKTOP.is_dir() and MAC_APP.is_dir(), out.strip()[-200:])
+    for bundle in (MAC_APP, MAC_DESKTOP):
+        run([LSREGISTER, "-f", str(bundle)], 120)
+    # Both apps carry one bundle ID, so macOS may pick either for a link;
+    # each hands the other's links on
+    handler = mac_link_handler("neodesk://settings")
+    info(f"{prefix}: the app macOS picks for neodesk:// links", handler)
+    desktop_program = MAC_DESKTOP / "Contents" / "MacOS" / MAC_DESKTOP.stem
+
+    def in_app(link, bundle):
+        return [p for p in mac_started_with(link) if str(bundle) in p]
+
+    def running(bundle):
+        return [p for p in mac_processes() if str(bundle) in p]
+
+    def quit_apps():
+        run(["pkill", "-f", "/Applications/NeoDesk"], 30)
+        time.sleep(3)
+
+    # Desktop started with one of the Companion's links hands it on
+    quit_apps()
+    subprocess.Popen([str(desktop_program), "neodesk://help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    started = wait_for(lambda: in_app("neodesk://help", MAC_APP), 90, 3)
+    check(f"{prefix}: Desktop hands neodesk://help to the Companion, started with that one link", bool(started), mac_started_with("neodesk://help") or mac_processes())
+    # The Companion started with one of Desktop's links hands it on
+    quit_apps()
+    subprocess.Popen([str(MAC_BIN), "neodesk://settings"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    started = wait_for(lambda: in_app("neodesk://settings", MAC_DESKTOP), 90, 3)
+    check(f"{prefix}: the Companion hands neodesk://settings to Desktop, started with that one link", bool(started), mac_started_with("neodesk://settings") or mac_processes())
+    # Opened through macOS: each link ends up in its app
+    quit_apps()
+    run(["open", "neodesk://settings"], 60)
+    landed = wait_for(lambda: running(MAC_DESKTOP), 90, 3)
+    check(f"{prefix}: neodesk://settings opened through macOS ends up in Desktop", bool(landed), mac_processes())
+    quit_apps()
+    run(["open", "neodesk://tickets/24"], 60)
+    landed = wait_for(lambda: running(MAC_APP), 90, 3)
+    check(f"{prefix}: neodesk://tickets/24 opened through macOS ends up in the Companion", bool(landed), mac_processes())
+    time.sleep(10)
+    check(f"{prefix}: and Desktop doesn't keep it", not in_app("neodesk://tickets/24", MAC_DESKTOP), mac_started_with("neodesk://tickets/24"))
+    _, logs = run(["sh", "-c", "grep -rh 'Handed a neodesk:// link' ~/Library/Logs/NeoDesk* 2>/dev/null | tail -8"], 30)
+    info(f"{prefix}: the apps' log about the hand-overs", logs.strip().splitlines())
+    run(["pkill", "-f", "NeoDesk"], 30)
+
+
 def linux_companion_rules(c, portal):
     """n: the Companion's Linux files, joined to a server whose API port
     speaks HTTPS, read the rules and report them: the monitor rule against
@@ -4402,6 +4493,9 @@ def main():
         elif PART == "mac-rules-https":
             with section("m: the Companion's rules over HTTPS on macOS (neodeskapp/neodesk#826, #831)"):
                 mac_rules(c)
+        elif PART == "mac-links":
+            with section("l: neodesk:// links with Desktop and the Companion on one Mac (neodeskapp/neodesk#812)"):
+                mac_links(c)
         elif PART == "mac-pair":
             with section("b: a Companion on macOS waits for approval"):
                 mac_pair(c, portal)

@@ -706,6 +706,14 @@ jobs:
           gh release download companion-v0.0.13 -R "$REL" -D "$root/companion-v0.0.13"
           gh release download desktop-v1.6.0-rc.1 -R "$REL" -D "$root/desktop-v1.6.0-rc.1"             -p SHA256SUMS -p SHA256SUMS.sig -p "neodesk-*-windows-x86_64.exe" -p "neodesk-*-linux-x86_64.deb"
           find releases -type f | sort
+      - name: The Desktop of desktop_run on macOS, for the links check
+        if: matrix.part == 'mac-links'
+        run: |
+          set -euo pipefail
+          arch=aarch64
+          if [ "$(uname -m)" = x86_64 ]; then arch=x86_64; fi
+          gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n "neodesk-unsigned-macos-$arch" -D run-desktop-mac
+          find run-desktop-mac -type f
       - name: The Desktop of desktop_run, for the pause check
         if: matrix.part == 'win-desktop'
         shell: bash
