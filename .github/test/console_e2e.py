@@ -3969,13 +3969,16 @@ def mac_screens():
     session: [{"id", "primary", "size": [w, h], "sizes": [[w, h], ...]}]."""
     # The bundle's service binary, which the root service starts as the
     # person too: the app's own program starts AppKit first
-    _, out = run([str(MAC_APP / "Contents" / "MacOS" / "service"), "--resource-screens", "list"], 60)
+    code, out = run([str(MAC_APP / "Contents" / "MacOS" / "service"), "--resource-screens", "list"], 60)
     for line in reversed(out.splitlines()):
         if line.strip().startswith("["):
             try:
                 return json.loads(line)
             except ValueError:
                 break
+    info("m: the screen helper's list", f"exit {code} {out.strip()[-300:]}")
+    _, profiler = run(["system_profiler", "SPDisplaysDataType"], 60)
+    info("m: the displays as system_profiler shows them", [l.strip() for l in profiler.splitlines() if re.search(r"Resolution|Display Type|Online|Main", l)][:8])
     return []
 
 
