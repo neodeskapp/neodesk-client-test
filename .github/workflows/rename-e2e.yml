@@ -31,7 +31,7 @@ on:
         description: "Jobs to run: macos windows linux tests updater installer lock lock-mac"
         default: "macos windows linux tests"
       client_ref:
-        description: "tests: a branch of the source repository to test instead of this repository's code"
+        description: "tests, shots, service, lock-mac, updater: the branch, tag or commit of the source repository whose code to use (empty: main)"
         default: ""
       flutter_tests:
         description: "tests: the Flutter tests to run (default all); shots: the tests whose pictures to render (default the Companion's quick support and offer)"
@@ -239,8 +239,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          repository: ${{ inputs.client_ref != '' && inputs.source_repo || github.repository }}
-          ref: ${{ inputs.client_ref }}
+          # The source repository's code: this repository's own copy is
+          # old and doesn't match the bridge of a current desktop_run
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.client_ref || 'main' }}
           submodules: recursive
       # hbb_common's tests build webrtc-util, which needs a newer Rust than
       # the app's builds use.
@@ -292,8 +294,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          repository: ${{ inputs.client_ref != '' && inputs.source_repo || github.repository }}
-          ref: ${{ inputs.client_ref }}
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.client_ref || 'main' }}
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
