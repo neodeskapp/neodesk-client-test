@@ -3967,7 +3967,9 @@ def mac_crash_reports():
 def mac_screens():
     """The screens as the Companion's own helper lists them in this
     session: [{"id", "primary", "size": [w, h], "sizes": [[w, h], ...]}]."""
-    _, out = run([str(MAC_BIN), "--resource-screens", "list"], 60)
+    # The bundle's service binary, which the root service starts as the
+    # person too: the app's own program starts AppKit first
+    _, out = run([str(MAC_APP / "Contents" / "MacOS" / "service"), "--resource-screens", "list"], 60)
     for line in reversed(out.splitlines()):
         if line.strip().startswith("["):
             try:
@@ -4125,7 +4127,7 @@ def mac_rules(c):
             over = sorted(((z, k) for z in sizes for k in caps if (z[0] > k[0] or z[1] > k[1]) and any(y[0] <= k[0] and y[1] <= k[1] for y in sizes)), key=lambda t: (t[1], t[0]))
             if over:
                 start, cap = over[0]
-                code, out = run([str(MAC_BIN), "--resource-screens", "set", primary["id"], str(start[0]), str(start[1])], 60)
+                code, out = run([str(MAC_APP / "Contents" / "MacOS" / "service"), "--resource-screens", "set", primary["id"], str(start[0]), str(start[1])], 60)
                 info(f"m: the screen set to {start[0]}x{start[1]} first", f"exit {code} {out.strip()[-200:]}")
                 primary = next((s_ for s_ in mac_screens() if s_["id"] == primary["id"]), primary)
         info("m: the cap the screen is over", cap)
