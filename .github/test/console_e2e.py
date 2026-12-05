@@ -3935,7 +3935,9 @@ def mac_pf_main():
     """pf's status and main ruleset (rules, nat, dummynet), without ALTQ's
     noise."""
     _, out = run(["sudo", "sh", "-c", "pfctl -s info 2>/dev/null | head -1; for w in rules nat dummynet; do pfctl -s $w 2>/dev/null; done"], 60)
-    return "\n".join(line for line in out.splitlines() if line.strip() and "ALTQ" not in line)
+    lines = [line for line in out.splitlines() if line.strip() and "ALTQ" not in line]
+    # "Status: Disabled for 0 days 00:01:03": the time since doesn't count
+    return "\n".join(re.sub(r"^(Status: \w+).*?(Debug:)", r"\1 \2", line) for line in lines)
 
 
 def mac_late_image(name):
@@ -4072,7 +4074,7 @@ def mac_rules(c):
             run(["hdiutil", "detach", point, "-force"], 60)
         run(["sudo", "rm", "-f", "/var/run/neodesk-test-disk-images"], 30)
 
-    with section("m: bandwidth per user (pf and dummynet)"):
+    with section("m: bandwidth per user (not supported on macOS)"):
         url = "https://speed.cloudflare.com/__down?bytes=60000000"
 
         def speed(as_root=False):
@@ -4088,18 +4090,15 @@ def mac_rules(c):
         free = speed()
         info("m: a download of this user without a limit, bytes/s", f"{free:.0f}")
         rc_rules(c, prefix, {"quotas": {"bandwidth_limit_bps": 8_000_000}}, restart)
-        report = rc_report(c, prefix, device_id, "quotas", ("compliant", "noncompliant", "unsupported"))
+        report = rc_report(c, prefix, device_id, "quotas", ("unsupported",), contains="can't limit bandwidth per user")
         info("m: the usage limits report", report)
-        check("m: the report says 8 Mbit/s each way for each user", report.get("state") == "compliant" and "8 Mbit/s" in report.get("detail", ""), report)
+        # pf can't hold a limit per user on macOS (dummynet rules don't
+        # match the user): nothing is loaded and the download stays as it is
         _, rules = run(["sudo", "pfctl", "-a", "com.apple/neodesk", "-s", "dummynet"], 30)
-        info("m: NeoDesk's dummynet rules", rules.strip()[-400:])
-        _, pipes = run(["sudo", "dnctl", "list"], 30)
-        info("m: the dummynet pipes", pipes.strip()[-300:])
+        check("m: NeoDesk loads no dummynet rules", "pipe" not in rules, rules.strip()[-300:])
+        check("m: pf's status and main rules stay as they were under the rule", mac_pf_main() == main_before, mac_pf_main().splitlines()[:8])
         limited = speed()
-        info("m: the same download with 8 Mbit/s, bytes/s", f"{limited:.0f}")
-        check("m: this user's download stays near 1 MB/s", 0 < limited <= 1_000_000 * 1.35 and limited < free / 3, f"{limited:.0f} B/s, without the limit {free:.0f} B/s")
-        system = speed(as_root=True)
-        check("m: root's download is not limited", system > 3_000_000, f"{system:.0f} B/s")
+        info("m: the same download under the rule, bytes/s", f"{limited:.0f}")
         rc_rules(c, prefix, {}, restart)
         rc_cleared(c, prefix, device_id, "quotas")
         gone = wait_for(lambda: "pipe" not in run(["sudo", "pfctl", "-a", "com.apple/neodesk", "-s", "dummynet"], 30)[1], 120, 5)
