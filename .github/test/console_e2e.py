@@ -4051,7 +4051,9 @@ def mac_rules(c):
         check("m: the test volume takes files before any rule", can_write(f"{ro}/before.txt"))
         check("m: the volume to hide is browsable before any rule", "nobrowse" not in mac_mount_line(hide), mac_mount_line(hide))
         rc_rules(c, prefix, {"disks": {"readonly": True, "hidden_partitions": [hide, "/", "/mnt/x"]}}, restart)
-        report = rc_report(c, prefix, device_id, "disks", ("partial", "compliant"), contains="mounted read-only")
+        # partial: /mnt/x is no volume's mount point; the report names the
+        # parts that aren't done, the mounts below show the rest
+        report = rc_report(c, prefix, device_id, "disks", ("partial",), contains=f"{hide} hidden from Finder")
         detail = report.get("detail", "")
         check(f"m: the report says {hide} is hidden from Finder and / stays visible", f"{hide} hidden from Finder" in detail and "/ stays visible" in detail, detail)
         ro_line = wait_for(lambda: "read-only" in mac_mount_line(ro) and mac_mount_line(ro), 120, 3)
