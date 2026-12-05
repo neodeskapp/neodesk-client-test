@@ -4254,19 +4254,45 @@ def mac_links(c):
     check(f"{prefix}: Desktop is in /Applications next to the Companion", code == 0 and MAC_DESKTOP.is_dir() and MAC_APP.is_dir(), out.strip()[-200:])
     for bundle in (MAC_APP, MAC_DESKTOP):
         run([LSREGISTER, "-f", str(bundle)], 120)
+    # Both apps carry one bundle ID, so macOS may pick either for a link;
+    # each hands the other's links on
     handler = mac_link_handler("neodesk://settings")
-    check(f"{prefix}: macOS opens neodesk:// links with Desktop", handler == str(MAC_DESKTOP), handler)
+    info(f"{prefix}: the app macOS picks for neodesk:// links", handler)
+    desktop_program = MAC_DESKTOP / "Contents" / "MacOS" / MAC_DESKTOP.stem
 
-    for link in ("neodesk://help", "neodesk://tickets/24"):
-        run(["open", link], 60)
-        started = wait_for(lambda: [p for p in mac_started_with(link) if str(MAC_APP) in p], 90, 3)
-        check(f"{prefix}: Desktop hands {link} to the Companion, started with that one link", bool(started), mac_started_with(link) or mac_processes())
+    def in_app(link, bundle):
+        return [p for p in mac_started_with(link) if str(bundle) in p]
+
+    def running(bundle):
+        return [p for p in mac_processes() if str(bundle) in p]
+
+    def quit_apps():
+        run(["pkill", "-f", "/Applications/NeoDesk"], 30)
+        time.sleep(3)
+
+    # Desktop started with one of the Companion's links hands it on
+    quit_apps()
+    subprocess.Popen([str(desktop_program), "neodesk://help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    started = wait_for(lambda: in_app("neodesk://help", MAC_APP), 90, 3)
+    check(f"{prefix}: Desktop hands neodesk://help to the Companion, started with that one link", bool(started), mac_started_with("neodesk://help") or mac_processes())
+    # The Companion started with one of Desktop's links hands it on
+    quit_apps()
+    subprocess.Popen([str(MAC_BIN), "neodesk://settings"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    started = wait_for(lambda: in_app("neodesk://settings", MAC_DESKTOP), 90, 3)
+    check(f"{prefix}: the Companion hands neodesk://settings to Desktop, started with that one link", bool(started), mac_started_with("neodesk://settings") or mac_processes())
+    # Opened through macOS: each link ends up in its app
+    quit_apps()
     run(["open", "neodesk://settings"], 60)
-    time.sleep(20)
-    companion_settings = [p for p in mac_started_with("neodesk://settings") if str(MAC_APP) in p]
-    check(f"{prefix}: Desktop keeps its own links (settings)", not companion_settings, companion_settings)
-    _, logs = run(["sh", "-c", "grep -rh 'Handed a Companion link' ~/Library/Logs/NeoDesk* 2>/dev/null | tail -5"], 30)
-    info(f"{prefix}: Desktop's log about the hand-over", logs.strip().splitlines())
+    landed = wait_for(lambda: running(MAC_DESKTOP), 90, 3)
+    check(f"{prefix}: neodesk://settings opened through macOS ends up in Desktop", bool(landed), mac_processes())
+    quit_apps()
+    run(["open", "neodesk://tickets/24"], 60)
+    landed = wait_for(lambda: running(MAC_APP), 90, 3)
+    check(f"{prefix}: neodesk://tickets/24 opened through macOS ends up in the Companion", bool(landed), mac_processes())
+    time.sleep(10)
+    check(f"{prefix}: and Desktop doesn't keep it", not in_app("neodesk://tickets/24", MAC_DESKTOP), mac_started_with("neodesk://tickets/24"))
+    _, logs = run(["sh", "-c", "grep -rh 'Handed a neodesk:// link' ~/Library/Logs/NeoDesk* 2>/dev/null | tail -8"], 30)
+    info(f"{prefix}: the apps' log about the hand-overs", logs.strip().splitlines())
     run(["pkill", "-f", "NeoDesk"], 30)
 
 
