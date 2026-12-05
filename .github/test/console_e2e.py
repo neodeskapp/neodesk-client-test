@@ -4134,23 +4134,27 @@ def mac_rules(c):
                 info(f"m: the screen set to {start[0]}x{start[1]} first", f"exit {code} {out.strip()[-200:]}")
                 primary = next((s_ for s_ in mac_screens() if s_["id"] == primary["id"]), primary)
         info("m: the cap the screen is over", cap)
-        rule = {"power_schedule": "off:00:00-23:59"}
+        # The resolution first, on its own: a screen asleep under the power
+        # schedule is no active display, and the helper lists none then
         if cap:
-            rule["resolution"] = f"{cap[0]}x{cap[1]}"
-        sleeps = mac_display_sleeps()
-        rc_rules(c, prefix, {"monitors": rule}, restart)
-        report = rc_report(c, prefix, device_id, "monitors", ("compliant", "partial"))
-        info("m: the monitors report", report)
-        if cap:
+            rc_rules(c, prefix, {"monitors": {"resolution": f"{cap[0]}x{cap[1]}"}}, restart)
+            report = rc_report(c, prefix, device_id, "monitors", ("compliant", "partial"), contains=f"{cap[0]}x{cap[1]} or less")
+            info("m: the monitors report", report)
             capped = wait_for(lambda: next((s_["size"] for s_ in mac_screens() if s_["id"] == primary["id"] and s_["size"][0] <= cap[0] and s_["size"][1] <= cap[1]), None), 120, 5)
             check(f"m: the screen runs at most {cap[0]}x{cap[1]} now", bool(capped), mac_screens())
+            rc_rules(c, prefix, {}, restart)
+            rc_cleared(c, prefix, device_id, "monitors")
+            back = wait_for(lambda: next((s_ for s_ in mac_screens() if s_["id"] == primary["id"] and s_["size"] == primary["size"]), None), 120, 5)
+            check(f"m: without the rule the screen is back at {primary['size'][0]}x{primary['size'][1]}", bool(back), mac_screens())
+        sleeps = mac_display_sleeps()
+        rc_rules(c, prefix, {"monitors": {"power_schedule": "off:00:00-23:59"}}, restart)
+        report = rc_report(c, prefix, device_id, "monitors", ("compliant", "partial"))
+        info("m: the monitors report", report)
         slept = wait_for(lambda: mac_display_sleeps() > sleeps, 240, 10)
         check("m: the screens went to sleep inside the schedule while nobody used the Mac", bool(slept), f"before {sleeps}, now {mac_display_sleeps()}")
         rc_rules(c, prefix, {}, restart)
         rc_cleared(c, prefix, device_id, "monitors")
-        if cap:
-            back = wait_for(lambda: next((s_ for s_ in mac_screens() if s_["id"] == primary["id"] and s_["size"] == primary["size"]), None), 120, 5)
-            check(f"m: without the rule the screen is back at {primary['size'][0]}x{primary['size'][1]}", bool(back), mac_screens())
+        run(["caffeinate", "-u", "-t", "2"], 30)
 
     with section("m: disk health"):
         rc_rules(c, prefix, {"disks": {"smart_monitoring": True}}, restart)
