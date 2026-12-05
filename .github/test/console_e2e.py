@@ -3873,6 +3873,146 @@ def mac_image(name):
     return f"/Volumes/{name}"
 
 
+
+MAC_DIAG_SCRIPT = r"""
+import glob, os, re, sys
+def fields(path):
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError as err:
+        return f"{path}: {err.__class__.__name__}"
+    keep = []
+    for line in text.splitlines():
+        m = re.match(r"\s*'?([A-Za-z0-9_-]+)'?\s*=\s*(.*)", line)
+        if not m:
+            continue
+        key, value = m.groups()
+        if key in ("neodesk-device-token", "password", "key_pair", "salt", "enc_id", "unlock_pin") or "secret" in key:
+            value = f"<{len(value.strip())} chars>"
+        if key in ("id", "api-server", "custom-rendezvous-server", "key", "neodesk-device-token", "neodesk-device-token-id",
+                   "neodesk-device-token-api", "companion", "receiver", "conn-type") or key.startswith("neodesk-"):
+            keep.append(f"{key}={value.strip()[:120]}")
+    return f"{path}: " + "; ".join(keep)
+for home in sys.argv[1:]:
+    for root, _dirs, files in os.walk(os.path.join(home, "Library")):
+        for name in sorted(files):
+            if name.endswith(".toml") and "NeoDesk" in root + name:
+                print(fields(os.path.join(root, name)))
+"""
+
+
+def mac_rules_diag(prefix):
+    """What the root service and the agent hold: the server, the ID and the
+    device token's ID and API (not the token), and the root service's log."""
+    import shlex
+
+    script = WORK / "mac-diag.py"
+    script.write_text(MAC_DIAG_SCRIPT, encoding="utf-8")
+    _, out = run(["sudo", "/usr/bin/python3", "-I", str(script), "/var/root", str(Path.home())], 60)
+    for line in out.splitlines():
+        info(f"{prefix}: config", line[:600])
+    _, out = run(["sudo", "sh", "-c", "find /var/root/Library/Logs /Library/Logs " + shlex.quote(str(Path.home() / "Library/Logs")) + " -path '*NeoDesk*' -type f 2>/dev/null"], 60)
+    info(f"{prefix}: NeoDesk log files", out.strip().splitlines()[-30:])
+    _, out = run(["sudo", "sh", "-c", "for f in /var/root/Library/Logs/NeoDesk*/*/*.log /var/root/Library/Logs/NeoDesk*/*.log; do [ -f \"$f\" ] && echo \"== $f\" && tail -n 120 \"$f\"; done"], 60)
+    (OUT / f"{prefix}-root-service.log").write_text(out, encoding="utf-8")
+    info(f"{prefix}: root service log lines", [l.strip()[:300] for l in out.splitlines() if re.search(r"resource|token|policy|TLS|enroll|sync", l, re.I)][-30:])
+    _, out = run(["sh", "-c", "ps -axo user,pid,command | grep -i '[N]eoDesk'"], 30)
+    info(f"{prefix}: processes", out.strip().splitlines())
+
+
+
+def rc_cleared(c, prefix, device_id, kind, seconds=240):
+    """After the rules went: the device reports nothing on `kind` any more,
+    or reports it as compliant."""
+    def cleared():
+        report = rc_reports(c, device_id).get(kind)
+        return "cleared" if not report or report.get("state") == "compliant" else None
+    done = wait_for(cleared, seconds, 5)
+    check(f"{prefix}: without the rule the device reports nothing to do on {kind}", bool(done), json.dumps(rc_reports(c, device_id).get(kind)))
+
+
+def mac_pf_main():
+    """pf's status and main ruleset (rules, nat, dummynet), without ALTQ's
+    noise."""
+    _, out = run(["sudo", "sh", "-c", "pfctl -s info 2>/dev/null | head -1; for w in rules nat dummynet; do pfctl -s $w 2>/dev/null; done"], 60)
+    lines = [line for line in out.splitlines() if line.strip() and "ALTQ" not in line]
+    # "Status: Disabled for 0 days 00:01:03": the time since doesn't count
+    return "\n".join(re.sub(r"^(Status: \w+).*?(Debug:)", r"\1 \2", line) for line in lines)
+
+
+def mac_late_image(name):
+    """A disk image attached without mounting and then mounted, as Disk
+    Arbitration mounts a USB drive plugged in: hdiutil gives an image up
+    when its own mount is refused, a drive stays."""
+    image = WORK / f"{name}.dmg"
+    run(["hdiutil", "create", "-size", "32m", "-fs", "HFS+", "-volname", name, "-ov", str(image)], 120)
+    code, out = run(["hdiutil", "attach", "-nomount", str(image)], 120)
+    info(f"m: hdiutil attach -nomount {name}", f"exit {code} {out.strip()[-200:]}")
+    part = next((line.split()[0] for line in out.splitlines() if "Apple_HFS" in line), "")
+    code, out = run(["diskutil", "mount", part], 120) if part else (1, "no HFS partition")
+    info(f"m: diskutil mount {part}", f"exit {code} {out.strip()[-200:]}")
+    return f"/Volumes/{name}"
+
+
+def mac_crash_reports():
+    """The root service's crash reports, kept next to the results."""
+    _, out = run(["sudo", "sh", "-c", "ls -1 /Library/Logs/DiagnosticReports/ 2>/dev/null | grep -i -e service -e neodesk"], 60)
+    names = [n for n in out.splitlines() if n.strip()]
+    info("m: crash reports", names[-10:])
+    if names:
+        target = OUT / "crash-reports"
+        sh(f"mkdir -p '{target}'; sudo sh -c 'for f in /Library/Logs/DiagnosticReports/*; do case \"$f\" in *[Ss]ervice*|*NeoDesk*) cp \"$f\" \"$1\"/;; esac; done' _ '{target}'; sudo chown -R $(id -u) '{target}'; true")
+
+
+def mac_screens():
+    """The screens as the Companion's own helper lists them in this
+    session: [{"id", "primary", "size": [w, h], "sizes": [[w, h], ...]}]."""
+    # The bundle's service binary, which the root service starts as the
+    # person too: the app's own program starts AppKit first
+    code, out = run([str(MAC_APP / "Contents" / "MacOS" / "service"), "--resource-screens", "list"], 60)
+    for line in reversed(out.splitlines()):
+        if line.strip().startswith("["):
+            try:
+                return json.loads(line)
+            except ValueError:
+                break
+    info("m: the screen helper's list", f"exit {code} {out.strip()[-300:]}")
+    _, profiler = run(["system_profiler", "SPDisplaysDataType"], 60)
+    info("m: the displays as system_profiler shows them", [l.strip() for l in profiler.splitlines() if re.search(r"Resolution|Display Type|Online|Main", l)][:8])
+    return []
+
+
+def mac_fake_app(name):
+    """/Applications/<name>.app whose program is a copy of /bin/sleep: an
+    app of the person's as the allowed-programs rule sees it."""
+    bundle = Path("/Applications") / f"{name}.app"
+    program = bundle / "Contents" / "MacOS" / name
+    run(["sudo", "mkdir", "-p", str(program.parent)], 30)
+    run(["sudo", "cp", "/bin/sleep", str(program)], 30)
+    run(["sudo", "chmod", "755", str(program)], 30)
+    return program
+
+
+def mac_start(program):
+    """Starts `program 600` as this user: its Popen."""
+    return subprocess.Popen([str(program), "600"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def still_running(proc, seconds):
+    """Whether `proc` still runs after `seconds`."""
+    try:
+        proc.wait(timeout=seconds)
+        return False
+    except subprocess.TimeoutExpired:
+        return True
+
+
+def mac_display_sleeps():
+    """How many times pmset's log says the display went to sleep."""
+    _, out = run(["pmset", "-g", "log"], 60)
+    return len(re.findall(r"Display is turned off", out))
+
+
 def mac_rules(c):
     """m: the Companion of companion_run on macOS, joined to a server whose
     API port speaks HTTPS, follows the disk rules (read-only disks and
@@ -3904,6 +4044,8 @@ def mac_rules(c):
     check(f"{prefix}: the Companion's API address is HTTPS", mac_app("--option", "api-server") == API, mac_app("--option", "api-server"))
     approve_if_waiting(c, prefix, device_id)
     check(f"{prefix}: the server sees the Companion online", online(device_id), short(peer(device_id), ("id", "last_online", "hostname")))
+    time.sleep(45)
+    mac_rules_diag(prefix)
 
     def restart():
         run(["sudo", "launchctl", "kickstart", "-k", mac_daemon_label()], 60)
@@ -3914,7 +4056,9 @@ def mac_rules(c):
         check("m: the test volume takes files before any rule", can_write(f"{ro}/before.txt"))
         check("m: the volume to hide is browsable before any rule", "nobrowse" not in mac_mount_line(hide), mac_mount_line(hide))
         rc_rules(c, prefix, {"disks": {"readonly": True, "hidden_partitions": [hide, "/", "/mnt/x"]}}, restart)
-        report = rc_report(c, prefix, device_id, "disks", ("partial", "compliant"), contains="mounted read-only")
+        # partial: /mnt/x is no volume's mount point; the report names the
+        # parts that aren't done, the mounts below show the rest
+        report = rc_report(c, prefix, device_id, "disks", ("partial",), contains=f"{hide} hidden from Finder")
         detail = report.get("detail", "")
         check(f"m: the report says {hide} is hidden from Finder and / stays visible", f"{hide} hidden from Finder" in detail and "/ stays visible" in detail, detail)
         ro_line = wait_for(lambda: "read-only" in mac_mount_line(ro) and mac_mount_line(ro), 120, 3)
@@ -3922,12 +4066,12 @@ def mac_rules(c):
         check("m: it takes no files", not can_write(f"{ro}/during.txt"))
         hidden_line = wait_for(lambda: "nobrowse" in mac_mount_line(hide) and mac_mount_line(hide), 120, 3)
         check("m: the volume to hide is mounted with nobrowse (out of Finder)", bool(hidden_line), mac_mount_line(hide))
-        late = mac_image("NDLATE")
+        late = mac_late_image("NDLATE")
         late_line = wait_for(lambda: "read-only" in mac_mount_line(late) and mac_mount_line(late), 60, 3)
         check("m: a disk attached while the rule holds is read-only from the start", bool(late_line), mac_mount_line(late))
         info("m: the root service's log about volumes", mac_root_log_lines(r"resource|volume|Disk Arbitration", 20))
         rc_rules(c, prefix, {}, restart)
-        rc_report(c, prefix, device_id, "disks", ("compliant",))
+        rc_cleared(c, prefix, device_id, "disks")
         back = wait_for(lambda: "read-only" not in mac_mount_line(ro) and mac_mount_line(ro), 120, 3)
         check("m: without the rules the volume is writable again", bool(back), mac_mount_line(ro))
         check("m: and takes files", can_write(f"{ro}/after.txt"))
@@ -3937,7 +4081,7 @@ def mac_rules(c):
             run(["hdiutil", "detach", point, "-force"], 60)
         run(["sudo", "rm", "-f", "/var/run/neodesk-test-disk-images"], 30)
 
-    with section("m: bandwidth per user (pf and dummynet)"):
+    with section("m: bandwidth per user (not supported on macOS)"):
         url = "https://speed.cloudflare.com/__down?bytes=60000000"
 
         def speed(as_root=False):
@@ -3948,31 +4092,103 @@ def mac_rules(c):
             except (ValueError, IndexError):
                 return 0.0
         _, pf_before = run(["sudo", "pfctl", "-s", "References"], 30)
+        main_before = mac_pf_main()
+        info("m: pf's status and main rules before", main_before.splitlines()[:8])
         free = speed()
         info("m: a download of this user without a limit, bytes/s", f"{free:.0f}")
         rc_rules(c, prefix, {"quotas": {"bandwidth_limit_bps": 8_000_000}}, restart)
-        report = rc_report(c, prefix, device_id, "quotas", ("compliant", "noncompliant", "unsupported"))
+        report = rc_report(c, prefix, device_id, "quotas", ("unsupported",), contains="can't limit bandwidth per user")
         info("m: the usage limits report", report)
-        check("m: the report says 8 Mbit/s each way for each user", report.get("state") == "compliant" and "8 Mbit/s" in report.get("detail", ""), report)
+        # pf can't hold a limit per user on macOS (dummynet rules don't
+        # match the user): nothing is loaded and the download stays as it is
         _, rules = run(["sudo", "pfctl", "-a", "com.apple/neodesk", "-s", "dummynet"], 30)
-        info("m: NeoDesk's dummynet rules", rules.strip()[-400:])
-        _, pipes = run(["sudo", "dnctl", "list"], 30)
-        info("m: the dummynet pipes", pipes.strip()[-300:])
+        check("m: NeoDesk loads no dummynet rules", "pipe" not in rules, rules.strip()[-300:])
+        check("m: pf's status and main rules stay as they were under the rule", mac_pf_main() == main_before, mac_pf_main().splitlines()[:8])
         limited = speed()
-        info("m: the same download with 8 Mbit/s, bytes/s", f"{limited:.0f}")
-        check("m: this user's download stays near 1 MB/s", 0 < limited <= 1_000_000 * 1.35 and limited < free / 3, f"{limited:.0f} B/s, without the limit {free:.0f} B/s")
-        system = speed(as_root=True)
-        check("m: root's download is not limited", system > 3_000_000, f"{system:.0f} B/s")
+        info("m: the same download under the rule, bytes/s", f"{limited:.0f}")
         rc_rules(c, prefix, {}, restart)
-        rc_report(c, prefix, device_id, "quotas", ("compliant",))
+        rc_cleared(c, prefix, device_id, "quotas")
         gone = wait_for(lambda: "pipe" not in run(["sudo", "pfctl", "-a", "com.apple/neodesk", "-s", "dummynet"], 30)[1], 120, 5)
         check("m: without the rule NeoDesk's dummynet rules are gone", bool(gone))
         _, pf_after = run(["sudo", "pfctl", "-s", "References"], 30)
         info("m: pf's enable references before and after", f"{pf_before.strip()[-200:]} / {pf_after.strip()[-200:]}")
+        main_after = wait_for(lambda: mac_pf_main() == main_before and main_before, 60, 5)
+        check("m: pf's status and main rules are as they were", bool(main_after), mac_pf_main().splitlines()[:8])
         again = speed()
         check("m: and the download is fast again", again > 3_000_000, f"{again:.0f} B/s")
 
+    with section("m: monitors (highest resolution, screen power schedule)"):
+        screens = mac_screens()
+        info("m: the screens", screens)
+        primary = next((s_ for s_ in screens if s_.get("primary")), screens[0] if screens else None)
+        # The console's caps are 1920x1080, 2560x1440 and 3840x2160: the
+        # screen first gets a size that one of them has to shrink
+        cap = None
+        if primary:
+            caps = [(1920, 1080), (2560, 1440), (3840, 2160)]
+            sizes = [tuple(z) for z in primary.get("sizes", [])]
+            over = sorted(((z, k) for z in sizes for k in caps if (z[0] > k[0] or z[1] > k[1]) and any(y[0] <= k[0] and y[1] <= k[1] for y in sizes)), key=lambda t: (t[1], t[0]))
+            if over:
+                start, cap = over[0]
+                code, out = run([str(MAC_APP / "Contents" / "MacOS" / "service"), "--resource-screens", "set", primary["id"], str(start[0]), str(start[1])], 60)
+                info(f"m: the screen set to {start[0]}x{start[1]} first", f"exit {code} {out.strip()[-200:]}")
+                primary = next((s_ for s_ in mac_screens() if s_["id"] == primary["id"]), primary)
+        info("m: the cap the screen is over", cap)
+        # The resolution first, on its own: a screen asleep under the power
+        # schedule is no active display, and the helper lists none then
+        if cap:
+            rc_rules(c, prefix, {"monitors": {"resolution": f"{cap[0]}x{cap[1]}"}}, restart)
+            report = rc_report(c, prefix, device_id, "monitors", ("compliant", "partial"), contains=f"{cap[0]}x{cap[1]} or less")
+            info("m: the monitors report", report)
+            capped = wait_for(lambda: next((s_["size"] for s_ in mac_screens() if s_["id"] == primary["id"] and s_["size"][0] <= cap[0] and s_["size"][1] <= cap[1]), None), 120, 5)
+            check(f"m: the screen runs at most {cap[0]}x{cap[1]} now", bool(capped), mac_screens())
+            rc_rules(c, prefix, {}, restart)
+            rc_cleared(c, prefix, device_id, "monitors")
+            back = wait_for(lambda: next((s_ for s_ in mac_screens() if s_["id"] == primary["id"] and s_["size"] == primary["size"]), None), 120, 5)
+            check(f"m: without the rule the screen is back at {primary['size'][0]}x{primary['size'][1]}", bool(back), mac_screens())
+        sleeps = mac_display_sleeps()
+        rc_rules(c, prefix, {"monitors": {"power_schedule": "off:00:00-23:59"}}, restart)
+        report = rc_report(c, prefix, device_id, "monitors", ("compliant", "partial"))
+        info("m: the monitors report", report)
+        slept = wait_for(lambda: mac_display_sleeps() > sleeps, 240, 10)
+        check("m: the screens went to sleep inside the schedule while nobody used the Mac", bool(slept), f"before {sleeps}, now {mac_display_sleeps()}")
+        rc_rules(c, prefix, {}, restart)
+        rc_cleared(c, prefix, device_id, "monitors")
+        run(["caffeinate", "-u", "-t", "2"], 30)
+
+    with section("m: disk health"):
+        rc_rules(c, prefix, {"disks": {"smart_monitoring": True}}, restart)
+        report = rc_report(c, prefix, device_id, "disks", ("compliant", "noncompliant", "unsupported"))
+        info("m: the disk health report", report)
+        # The runners' disks are virtual and report no S.M.A.R.T. status
+        check("m: the report reads the disks' health, or says the disk reports none", (report.get("state") in ("compliant", "noncompliant") and bool(report.get("detail")))
+              or (report.get("state") == "unsupported" and "reports no health" in report.get("detail", "")), report)
+        rc_rules(c, prefix, {}, restart)
+        rc_cleared(c, prefix, device_id, "disks")
+
+    with section("m: allowed programs"):
+        allowed, blocked = mac_fake_app("NDAllowed"), mac_fake_app("NDBlocked")
+        before = mac_start(blocked)
+        time.sleep(2)
+        rc_rules(c, prefix, {"quotas": {"process_whitelist": ["NDAllowed", "Terminal"]}}, restart)
+        report = rc_report(c, prefix, device_id, "quotas", ("partial", "compliant"), contains="unlisted apps are ended")
+        info("m: the usage limits report", report)
+        ok = mac_start(allowed)
+        bad = mac_start(blocked)
+        check("m: an app not on the list ends within seconds of its start", not still_running(bad, 20))
+        check("m: an app on the list keeps running", ok.poll() is None)
+        check("m: an app that ran before the rule keeps running", before.poll() is None)
+        rc_rules(c, prefix, {}, restart)
+        rc_cleared(c, prefix, device_id, "quotas")
+        time.sleep(5)
+        again = mac_start(blocked)
+        check("m: without the rule that app runs again", still_running(again, 15))
+        for proc in (before, ok, again):
+            proc.kill()
+        run(["sudo", "rm", "-rf", "/Applications/NDAllowed.app", "/Applications/NDBlocked.app"], 30)
+
     with section("m: uninstalling lifts the rules"):
+        run(["sudo", "touch", "/var/run/neodesk-test-disk-images"], 30)
         ro = mac_image("NDUN")
         rc_rules(c, prefix, {"disks": {"readonly": True}}, restart)
         on = wait_for(lambda: "read-only" in mac_mount_line(ro), 180, 5)
@@ -3981,7 +4197,12 @@ def mac_rules(c):
         info("m: --uninstall-service", f"exit {code} {out.strip()[-200:]}")
         off = wait_for(lambda: "read-only" not in mac_mount_line(ro) and mac_mount_line(ro), 120, 5)
         check("m: after the uninstall the volume is writable", bool(off), mac_mount_line(ro))
+        check("m: and takes files", can_write(f"{ro}/after-uninstall.txt"))
         run(["hdiutil", "detach", ro, "-force"], 60)
+        run(["sudo", "rm", "-f", "/var/run/neodesk-test-disk-images"], 30)
+        _, left = run(["sudo", "sh", "-c", "ls /var/run/neodesk-* /var/root/Library/Preferences/*/resource-control.json 2>/dev/null; grep -l 'NeoDesk Companion.app' /Library/LaunchDaemons/*.plist /Library/LaunchAgents/*.plist 2>/dev/null; pfctl -a com.apple/neodesk -s dummynet 2>/dev/null | grep -v ALTQ; dnctl list 2>/dev/null | grep -E '^4100'"], 60)
+        check("m: the uninstall leaves no NeoDesk state, launchd jobs, pf rules or pipes behind", not left.strip(), left.strip()[-300:])
+        mac_crash_reports()
 
 
 def linux_companion_rules(c, portal):
@@ -4035,7 +4256,7 @@ def keep_app_logs():
             for folder in Path.home().glob("Library/Logs/NeoDesk*"):
                 shutil.copytree(folder, target / folder.name, dirs_exist_ok=True)
             # The root service's
-            sh(f"mkdir -p '{target}/root'; sudo cp -R /var/root/Library/Logs/NeoDesk* '{target}/root/' 2>/dev/null; "
+            sh(f"mkdir -p '{target}/root'; sudo sh -c 'cp -R /var/root/Library/Logs/NeoDesk* \"$1\"/' _ '{target}/root' 2>/dev/null; "
                f"sudo cp /var/log/*service.err /var/log/*service.out '{target}/root/' 2>/dev/null; sudo chown -R $(id -u) '{target}'; true")
         else:
             sh(f"mkdir -p '{target}/user' '{target}/root'; cp -r ~/.local/share/logs/. '{target}/user/' 2>/dev/null; "
