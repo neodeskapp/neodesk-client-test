@@ -940,23 +940,53 @@ def audit_text():
         return ""
 
 
+def acl_of(path):
+    """Owner, whether the list is protected, and its entries as identity|rights|type|inherited."""
+    out = ps(f"$a = Get-Acl -LiteralPath '{path}'; $a.Owner; $a.AreAccessRulesProtected; "
+             "$a.Access | ForEach-Object { \"$($_.IdentityReference.Value)|$($_.FileSystemRights)|$($_.AccessControlType)|$($_.IsInherited)\" }")
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    return (lines[0] if lines else ""), (len(lines) > 1 and lines[1] == "True"), sorted(lines[2:])
+
+
+def audit_type(l):
+    return (l or {}).get("neodesk", {}).get("event", {}).get("type")
+
+
 def device_audit_windows(folder, device_id):
-    """w: the device audit file of the build under test (neodeskapp/neodesk-client#270):
-    switched on, a password change and a Desktop session to this computer, read back."""
+    """w: the device audit file of the build under test (neodeskapp/neodesk-client#270)."""
+    audit_dir = AUDIT_FILE.parent
+    # A folder a user made before the feature was on, with a grant for
+    # Users and a forged line: it must end up moved aside, untouched
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    run(["icacls", str(audit_dir), "/grant", "*S-1-5-32-545:(OI)(CI)F"], 30)
+    forged = b'{"integration":"neodesk","neodesk":{"forged":true}}\n'
+    AUDIT_FILE.write_bytes(forged)
     info("w: neodesk.exe --option nd-audit-file Y", cli(folder, "--option", "nd-audit-file", "Y"))
-    switched = wait_for(lambda: audit_of(audit_lines(), "client.audit_changed"), 30, 2)
-    folder_rights = run(["icacls", str(AUDIT_FILE.parent)], 30)[1]
-    info("w: the folder's rights", folder_rights.strip()[-600:])
-    check("w: switching the device audit file on is its first line", bool(switched), str(AUDIT_FILE))
-    check("w: only SYSTEM and Administrators have rights on the folder",
-          "Users" not in folder_rights and "Everyone" not in folder_rights and ("SYSTEM" in folder_rights or "S-1-5-18" in folder_rights),
-          folder_rights.strip()[-400:])
+    first = wait_for(lambda: [l for l in audit_lines() if audit_type(l) == "client.audit_changed"], 30, 2)
+    aside = [p for p in audit_dir.parent.glob("NeoDesk Audit.untrusted-*") if p.is_dir()]
+    check("w: the folder found at the path is moved aside unopened, its forged file untouched",
+          len(aside) == 1 and (aside[0] / "device-audit.json").read_bytes() == forged, [p.name for p in aside])
+    owner, protected, entries = acl_of(audit_dir)
+    info("w: the folder's owner and rights", f"{owner} protected={protected} {entries}")
+    check("w: the folder belongs to Administrators, its list is protected and grants SYSTEM and Administrators only",
+          owner == "BUILTIN\\Administrators" and protected and entries == [
+              "BUILTIN\\Administrators|FullControl|Allow|False",
+              "NT AUTHORITY\\SYSTEM|FullControl|Allow|False",
+          ], f"{owner} {protected} {entries}")
+    lines = audit_lines()
+    check("w: the trail starts with switching on, in a fresh file",
+          bool(first) and lines and audit_type(lines[0]) == "client.audit_changed"
+          and lines[0]["neodesk"]["change"]["new"] == "on" and forged.decode().strip() not in AUDIT_FILE.read_text("utf-8"),
+          json.dumps(lines[:2])[:400])
+    baseline = len(lines)
+
     password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
     cli(folder, "--password", password)
-    changed = wait_for(lambda: [l for l in audit_of(audit_lines(), "client.unattended_changed")
-                                if l["neodesk"].get("change", {}).get("setting") == "permanent_password"], 30, 2)
-    check("w: the device audit file says the permanent password changed, without it",
+    changed = wait_for(lambda: [l for l in audit_lines()[baseline:] if audit_type(l) == "client.unattended_changed"
+                                and l["neodesk"].get("change", {}).get("setting") == "permanent_password"], 30, 2)
+    check("w: the permanent password's change is written, without it",
           bool(changed) and password not in audit_text(), json.dumps(changed)[:400])
+
     viewer = subprocess.Popen([str(folder / "neodesk.exe"), "--connect", device_id, "--password", password])
     cm = wait_for(lambda: [p for p in processes() if "--cm" in p], 60, 3)
     time.sleep(12)
@@ -965,31 +995,52 @@ def device_audit_windows(folder, device_id):
     for line in processes():
         if "--connect" in line or "--cm" in line:
             kill_tree(line.split("/", 1)[0])
-    ended = wait_for(lambda: audit_of(audit_lines(), "client.session.ended"), 60, 3)
-    lines = audit_lines()
-    info("w: the device audit file", json.dumps(lines)[-4000:])
-    check("w: every line of the device audit file is whole JSON from the device",
-          bool(lines) and all(l and l.get("integration") == "neodesk" and l["neodesk"]["event"].get("origin") == "device" for l in lines))
-    started = audit_of(lines, "client.session.started")
+    ended = wait_for(lambda: [l for l in audit_lines()[baseline:] if audit_type(l) == "client.session.ended"], 60, 3)
+    new = audit_lines()[baseline:]
+    info("w: the lines after the baseline", json.dumps(new)[-4000:])
+    check("w: every line is whole JSON from the device", all(l and l.get("integration") == "neodesk"
+          and l["neodesk"]["event"].get("origin") == "device" for l in audit_lines()))
+    started = [l for l in new if audit_type(l) == "client.session.started"]
     s = (started[-1]["neodesk"].get("session") if started else None) or {}
-    check("w: the session's start is in the file: remote, by the permanent password, through the server",
+    ev = (started[-1]["neodesk"].get("event") if started else None) or {}
+    check("w: the start: remote, permanent password, unattended, through the server, seen by the service",
           s.get("kind") == "remote" and s.get("auth") == "permanent_password" and s.get("unattended") == "yes"
-          and s.get("route") in ("relay", "p2p") and str(s.get("rendezvous_server", "")).startswith("127.0.0.1"), json.dumps(s))
+          and s.get("route") in ("relay", "p2p") and str(s.get("rendezvous_server", "")).startswith("127.0.0.1")
+          and ev.get("observed_by") == "service", json.dumps(started[-1:])[:600])
+    check("w: the start names the peer as it claimed itself and the address it came from",
+          s.get("from_id") == device_id and bool(s.get("from_ip")), json.dumps(s))
     e = ended[-1]["neodesk"] if ended else {}
-    check("w: the session's end is in the file with its duration",
-          bool(ended) and e.get("session", {}).get("id") == s.get("id") and isinstance(e.get("session", {}).get("duration_s"), int),
-          json.dumps(e)[:600])
-    check("w: no line of the device audit file holds the password", bool(lines) and password not in audit_text())
+    check("w: the end has the same session and a duration above zero",
+          bool(ended) and e.get("session", {}).get("id") == s.get("id") and isinstance(e.get("session", {}).get("duration_s"), int)
+          and e["session"]["duration_s"] > 0, json.dumps(e)[:600])
+    check("w: no line holds the password", password not in audit_text())
+
+    # The service restarts with the file on: its stop and start lines
+    mark = len(audit_lines())
+    info("w: Restart-Service", ps("Restart-Service -Name 'NeoDesk Desktop' -Force; (Get-Service -Name 'NeoDesk Desktop').Status", 180))
+    restarted = wait_for(lambda: [l for l in audit_lines()[mark:] if audit_type(l) == "client.service.started"], 90, 3)
+    kinds = [audit_type(l) for l in audit_lines()[mark:]]
+    check("w: a service restart writes its stop and then its start",
+          bool(restarted) and "client.service.stopped" in kinds
+          and kinds.index("client.service.stopped") < kinds.index("client.service.started"), kinds)
+
     info("w: neodesk.exe --option nd-audit-file N", cli(folder, "--option", "nd-audit-file", "N"))
     def switched_off():
         lines = audit_lines()
         last = (lines[-1] if lines else None) or {}
         return last if last.get("neodesk", {}).get("change", {}).get("new") == "off" else None
-
-    wait_for(switched_off, 30, 2)
-    last = ((audit_lines() or [None])[-1] or {}).get("neodesk", {})
-    check("w: switching it off is the file's last line",
-          last.get("event", {}).get("type") == "client.audit_changed" and last.get("change", {}).get("new") == "off", json.dumps(last)[:400])
+    off = wait_for(switched_off, 30, 2)
+    count = len(audit_lines())
+    # Nothing follows "off": not the service, not a session
+    viewer = subprocess.Popen([str(folder / "neodesk.exe"), "--connect", device_id, "--password", password])
+    time.sleep(10)
+    kill_tree(viewer.pid)
+    for line in processes():
+        if "--connect" in line or "--cm" in line:
+            kill_tree(line.split("/", 1)[0])
+    time.sleep(8)
+    check("w: switching off is the last line and nothing follows it",
+          bool(off) and len(audit_lines()) == count, json.dumps(audit_lines()[count - 1:])[:600])
     return password
 
 
@@ -1190,14 +1241,14 @@ def win_desktop(c, invite, label):
         check("g: Accept connections, online again and not paused", bool(back) and not back.get("paused"),
               short(peer(device_id), ("id", "live_online", "paused", "status_text", "last_online")))
 
-    # Builds from before neodeskapp/neodesk-client#270 don't know the device audit file
-    knows_audit = setups and any(b"nd-audit-file" in f.read_bytes() for f in folder.glob("*.dll")) or \
-        (setups and b"nd-audit-file" in (folder / "neodesk.exe").read_bytes())
-    if knows_audit:
+    # The build under test has the device audit file (neodeskapp/neodesk-client#270):
+    # one without it fails here, it isn't skipped
+    if setups:
         with section("w: the device audit file of the build under test"):
-            device_audit_windows(folder, device_id)
-    elif setups:
-        info("w: the build under test has no device audit file; skipped")
+            knows_audit = any(b"nd-audit-file" in f.read_bytes() for f in [folder / "neodesk.exe", *folder.glob("*.dll")])
+            check("w: the build under test has the device audit file", knows_audit)
+            if knows_audit:
+                device_audit_windows(folder, device_id)
 
     if KX:
         with section("k: key exchange versions with the new build on the computer"):
@@ -2100,7 +2151,41 @@ def linux_headless(c):
     device_id = wait_for(headless_id, 60, 3) or ""
     listed = wait_for(lambda: device_listed(c, device_id), 150, 5) if device_id else None
     check("k: Headless is in the console's device list, enrolled by its token", bool(listed), f"ID {device_id} {short(listed)}")
+    device_audit_headless()
     return device_id if listed else None
+
+
+LINUX_AUDIT = "/var/lib/neodesk-audit/device-audit.json"
+
+
+def linux_audit_types():
+    out = sh(f"sudo cat {LINUX_AUDIT} 2>/dev/null")[1]
+    kinds = []
+    for line in out.splitlines():
+        try:
+            kinds.append(json.loads(line)["neodesk"]["event"]["type"])
+        except (ValueError, KeyError, TypeError):
+            kinds.append(None)
+    return kinds
+
+
+def device_audit_headless():
+    """k: the device audit file of NeoDesk Headless (neodeskapp/neodesk-client#270): the
+    switch, the folder's rights, and the service's stop and start lines."""
+    info("k: neodesk --option nd-audit-file Y", sh("sudo neodesk --option nd-audit-file Y")[1].strip()[-200:])
+    on = wait_for(lambda: "client.audit_changed" in linux_audit_types(), 30, 2)
+    check("k: switching the device audit file on is its first line",
+          bool(on) and linux_audit_types()[:1] == ["client.audit_changed"], linux_audit_types())
+    rights = sh("sudo stat -c '%U %G %a' /var/lib/neodesk-audit " + LINUX_AUDIT)[1].split()
+    check("k: the folder is root's with 0750, the file root's with 0640",
+          rights == ["root", "root", "750", "root", "root", "640"], rights)
+    mark = len(linux_audit_types())
+    sh("sudo systemctl stop neodesk", 120)
+    stopped = linux_audit_types()[mark:]
+    check("k: systemctl stop writes the stop line", "client.service.stopped" in stopped, stopped)
+    sh("sudo systemctl start neodesk", 120)
+    started = wait_for(lambda: "client.service.started" in linux_audit_types()[mark:], 60, 3)
+    check("k: the service's start after it is written", bool(started), linux_audit_types()[mark:])
 
 
 def scsi_debug_disk():
