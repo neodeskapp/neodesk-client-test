@@ -4677,7 +4677,7 @@ def wazuh_install(c, device_id, conn, manager, label):
 
 
 def fleet_output(c, task_id):
-    status, answer = c.json("GET", f"/api/fleet/tasks/{task_id}/output")
+    status, answer = c.json("GET", f"/api/panel/fleet/tasks/{task_id}/output")
     return json.dumps(answer)
 
 
@@ -4754,8 +4754,9 @@ def linux_wazuh(c, device_id):
         final, again = wazuh_install(c, device_id, conn, manager, "w: a second install")
         after = sh("sudo sha256sum /var/ossec/etc/ossec.conf /var/ossec/etc/client.keys; sudo stat -c %Y /var/ossec/etc/ossec.conf /var/ossec/etc/client.keys; pidof wazuh-agentd")[1]
         output = fleet_output(c, again.get("task_id"))
-        check("w: a second install changes nothing", final.get("state") in ("connected", "disconnected") and before == after and "nothing changed" in output,
-              f"{final.get('state')} {output[:300]}")
+        check("w: a second install changes nothing", final.get("state") == "connected" and before == after and "nothing changed" in (final.get("message") or ""),
+              f"{final.get('state')} {final.get('message')} same files and agent process: {before == after}")
+        check("w: the task's output says so too", "nothing changed" in output, output[:300])
         check("w: the second install took the same agent", again.get("agent_id") == agent_id, again.get("agent_id"))
         listed = wz.agents(f"name={name}&select=id")
         check("w: Wazuh has one agent for the device", len(listed) == 1, listed)
@@ -4763,13 +4764,20 @@ def linux_wazuh(c, device_id):
         # The key: in client.keys and Wazuh only
         key_line = base64.b64decode(wz.call("GET", f"/agents/{agent_id}/key")["data"]["affected_items"][0]["key"]).decode()
         key = key_line.split()[3]
+        # The key goes to grep in a root-only file: on a command line sudo
+        # would write it into the system's own logs
+        pattern = WORK / "wazuh-key.pattern"
+        pattern.write_text(key + "\n")
+        pattern.chmod(0o600)
+        grep = f"sudo grep -rlF -f '{pattern}'"
         places = {
-            "the server's folder": sh(f"sudo grep -rl '{key}' '{SRV}' 2>/dev/null")[1].strip(),
-            "the apps' logs": sh(f"sudo grep -rl '{key}' /root/.local/share /var/log /var/lib/neodesk-audit /var/lib/neodesk-wazuh 2>/dev/null")[1].strip(),
+            "the server's folder": sh(f"{grep} '{SRV}' 2>/dev/null")[1].strip(),
+            "the apps' logs": sh(f"{grep} /root/.local/share /var/log /var/lib/neodesk-audit /var/lib/neodesk-wazuh 2>/dev/null")[1].strip(),
             "the service's journal": "found" if key in sh("sudo journalctl -u neodesk --no-pager 2>/dev/null")[1] else "",
             "the console's answers": "found" if key in json.dumps(wazuh_states(c, device_id)) + output + fleet_output(c, started.get("task_id"))
                                      + json.dumps(c.json("GET", f"/api/peers/{device_id}/telemetry")[1]) else "",
         }
+        pattern.unlink()
         check("w: the agent's key is in no log, answer, result or snapshot", not any(places.values()), {k: v for k, v in places.items() if v})
         status, _ = c.json("GET", f"/api/devices/{device_id}/wazuh")
         info("w: the agent", f"{agent_id} {name} {listed}")
