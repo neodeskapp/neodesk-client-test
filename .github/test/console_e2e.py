@@ -4698,7 +4698,8 @@ def linux_wazuh(c, device_id):
         check("w: a connection to the Wazuh in the run", status in (200, 201) and conn, f"HTTP {status} {short(made)}")
         status, setup = c.json("POST", f"/api/integrations/wazuh/connections/{conn}/setup",
                                {"api_user": env["WAZUH_API_ADMIN_USER"], "api_password": env["WAZUH_API_ADMIN_PASSWORD"]}, timeout=300)
-        check("w: NeoDesk's setup makes its own API user and role", status == 200 and (setup.get("data") or {}).get("ok"), f"HTTP {status}")
+        if not check("w: NeoDesk's setup makes its own API user and role", status == 200 and (setup.get("data") or {}).get("ok"), f"HTTP {status} {short(setup)}"):
+            return
         wz = WazuhAdmin(env)
         host = sh("hostname")[1].strip()
         name = re.sub(r"[^A-Za-z0-9_.-]+", "-", host).strip("-.") + "-" + device_id
@@ -4721,6 +4722,8 @@ def linux_wazuh(c, device_id):
         # The real package
         final, started = wazuh_install(c, device_id, conn, manager, "w: the package Wazuh publishes")
         agent_id = started.get("agent_id", "")
+        if not agent_id:
+            return
         connected = wait_for(lambda: wazuh_state(c, device_id, conn).get("state") == "connected", 300, 10)
         state = wazuh_state(c, device_id, conn)
         check("w: the agent is installed and connected", bool(connected), f"{state.get('state')} {state.get('code')} {state.get('message')}")
@@ -4828,6 +4831,10 @@ def main():
           })
         if PART in TLS_PARTS:
             extra.update(api_tls())
+        if PART == "linux-wazuh":
+            # The integrations' key file, which seals the Wazuh passwords and
+            # the agent's enrolment key, is made in the keys folder
+            extra["KEYS_PATH"] = str(SRV)
         server = Server(new_binary, "new", extra)
         server.start()
         c = sign_in("new")
