@@ -909,6 +909,28 @@ def companion_file(portal, system, arch, ext, what):
 # --- Windows -------------------------------------------------------------
 
 PF = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+# The device audit file the Wazuh agent reads (hbb_common audit/file.rs)
+AUDIT_FILE = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "NeoDesk Audit" / "device-audit.json"
+
+
+def audit_lines():
+    """The device audit file's lines as JSON objects; a line that isn't JSON comes back as None."""
+    try:
+        text = AUDIT_FILE.read_text("utf-8")
+    except OSError:
+        return []
+    out = []
+    for line in text.splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            out.append(None)
+    return out
+
+
+def audit_of(lines, kind):
+    """The audit lines of one event type."""
+    return [l for l in lines if l and l.get("neodesk", {}).get("event", {}).get("type") == kind]
 
 
 def ps(script, timeout=120):
@@ -1035,6 +1057,10 @@ def win_desktop(c, invite, label):
     with section("f: a session from NeoDesk Desktop"):
         password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
         info("f: neodesk.exe --password", cli(folder, "--password", password))
+        # The device audit file (neodeskapp/neodesk-client#270): on from here
+        info("f: neodesk.exe --option nd-audit-file Y", cli(folder, "--option", "nd-audit-file", "Y"))
+        switched = wait_for(lambda: audit_of(audit_lines(), "client.audit_changed"), 30, 2)
+        check("f: switching the device audit file on is its first line", bool(switched), str(AUDIT_FILE))
         _, before = c.json("GET", f"/api/devices/{device_id}/connection-sessions")
         mark = (OUT / "server-new.log").stat().st_size if (OUT / "server-new.log").exists() else 0
         viewer = subprocess.Popen([str(folder / "neodesk.exe"), "--connect", device_id, "--password", password])
@@ -1063,10 +1089,29 @@ def win_desktop(c, invite, label):
             if "--connect" in line or "--cm" in line:
                 kill_tree(line.split("/", 1)[0])
         time.sleep(5)
+        ended = wait_for(lambda: audit_of(audit_lines(), "client.session.ended"), 60, 3)
+        lines = audit_lines()
+        info("f: the device audit file", json.dumps(lines)[-3000:])
+        check("f: every line of the device audit file is whole JSON from the device",
+              bool(lines) and all(l and l.get("integration") == "neodesk" and l["neodesk"]["event"].get("origin") == "device" for l in lines))
+        started = audit_of(lines, "client.session.started")
+        s = (started[-1]["neodesk"].get("session") if started else None) or {}
+        check("f: the session's start is in the device audit file: remote, by the permanent password, through the server",
+              s.get("kind") == "remote" and s.get("auth") == "permanent_password" and s.get("unattended") == "yes"
+              and s.get("route") in ("relay", "p2p") and str(s.get("rendezvous_server", "")).startswith("127.0.0.1"), json.dumps(s))
+        e = (ended[-1]["neodesk"] if ended else {})
+        check("f: the session's end is in the device audit file with its duration",
+              bool(ended) and e.get("session", {}).get("id") == s.get("id") and isinstance(e.get("session", {}).get("duration_s"), int),
+              json.dumps(e)[:600])
+        check("f: no line of the device audit file holds the password", password not in AUDIT_FILE.read_text("utf-8", "replace"))
 
     with section("f: a session from the Viewer"):
         password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
         cli(folder, "--password", password)
+        changed = wait_for(lambda: [l for l in audit_of(audit_lines(), "client.unattended_changed")
+                                    if l["neodesk"].get("change", {}).get("action") == "changed"], 30, 2)
+        check("f: the device audit file says the permanent password changed, without it",
+              bool(changed) and password not in AUDIT_FILE.read_text("utf-8", "replace"), json.dumps(changed)[:400])
         _, before = c.json("GET", f"/api/devices/{device_id}/connection-sessions")
         report = viewer_session(device_id, password, "viewer-desktop")
         _, after = c.json("GET", f"/api/devices/{device_id}/connection-sessions")
