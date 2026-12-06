@@ -1190,9 +1190,14 @@ def win_desktop(c, invite, label):
         check("g: Accept connections, online again and not paused", bool(back) and not back.get("paused"),
               short(peer(device_id), ("id", "live_online", "paused", "status_text", "last_online")))
 
-    if setups:
+    # Builds from before neodeskapp/neodesk-client#270 don't know the device audit file
+    knows_audit = setups and any(b"nd-audit-file" in f.read_bytes() for f in folder.glob("*.dll")) or \
+        (setups and b"nd-audit-file" in (folder / "neodesk.exe").read_bytes())
+    if knows_audit:
         with section("w: the device audit file of the build under test"):
             device_audit_windows(folder, device_id)
+    elif setups:
+        info("w: the build under test has no device audit file; skipped")
 
     if KX:
         with section("k: key exchange versions with the new build on the computer"):
