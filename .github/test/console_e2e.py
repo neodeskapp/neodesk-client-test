@@ -981,8 +981,13 @@ def device_audit_windows(folder, device_id):
           json.dumps(e)[:600])
     check("w: no line of the device audit file holds the password", bool(lines) and password not in audit_text())
     info("w: neodesk.exe --option nd-audit-file N", cli(folder, "--option", "nd-audit-file", "N"))
-    off = wait_for(lambda: (audit_lines() or [None])[-1], 30, 2)
-    last = (off or {}).get("neodesk", {})
+    def switched_off():
+        lines = audit_lines()
+        last = (lines[-1] if lines else None) or {}
+        return last if last.get("neodesk", {}).get("change", {}).get("new") == "off" else None
+
+    wait_for(switched_off, 30, 2)
+    last = ((audit_lines() or [None])[-1] or {}).get("neodesk", {})
     check("w: switching it off is the file's last line",
           last.get("event", {}).get("type") == "client.audit_changed" and last.get("change", {}).get("new") == "off", json.dumps(last)[:400])
     return password
