@@ -57,6 +57,10 @@ on:
       kx_old_desktop:
         description: "console, win-desktop: a released Desktop (e.g. desktop-v1.6.0-rc.3) for sessions between it and desktop_run in both directions, with the key exchange version each ran (empty: skipped)"
         default: ""
+      require_device_audit:
+        description: "console, win-desktop and linux-rules: fail when the build under test has no device audit file (neodeskapp/neodesk-client#270); its checks run whenever the build has it"
+        type: boolean
+        default: false
       console_matrix:
         description: "console: the parts to run, as a JSON list"
         default: >-
@@ -754,6 +758,7 @@ jobs:
         env:
           E2E_PART: ${{ matrix.part }}
           E2E_MODE: ${{ matrix.mode }}
+          E2E_REQUIRE_DEVICE_AUDIT: ${{ inputs.require_device_audit && '1' || '' }}
           E2E_REPO: ${{ env.BUILDS == 'runs' && inputs.source_repo || github.repository }}
           E2E_REAL: ${{ inputs.release_repo != '' && '1' || '' }}
           E2E_BUILDS: ${{ env.BUILDS }}
