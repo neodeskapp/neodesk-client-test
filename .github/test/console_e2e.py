@@ -933,6 +933,61 @@ def audit_of(lines, kind):
     return [l for l in lines if l and l.get("neodesk", {}).get("event", {}).get("type") == kind]
 
 
+def audit_text():
+    try:
+        return AUDIT_FILE.read_text("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def device_audit_windows(folder, device_id):
+    """w: the device audit file of the build under test (neodeskapp/neodesk-client#270):
+    switched on, a password change and a Desktop session to this computer, read back."""
+    info("w: neodesk.exe --option nd-audit-file Y", cli(folder, "--option", "nd-audit-file", "Y"))
+    switched = wait_for(lambda: audit_of(audit_lines(), "client.audit_changed"), 30, 2)
+    folder_rights = run(["icacls", str(AUDIT_FILE.parent)], 30)[1]
+    info("w: the folder's rights", folder_rights.strip()[-600:])
+    check("w: switching the device audit file on is its first line", bool(switched), str(AUDIT_FILE))
+    check("w: only SYSTEM and Administrators have rights on the folder",
+          "Users" not in folder_rights and "Everyone" not in folder_rights and ("SYSTEM" in folder_rights or "S-1-5-18" in folder_rights),
+          folder_rights.strip()[-400:])
+    password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
+    cli(folder, "--password", password)
+    changed = wait_for(lambda: [l for l in audit_of(audit_lines(), "client.unattended_changed")
+                                if l["neodesk"].get("change", {}).get("setting") == "permanent_password"], 30, 2)
+    check("w: the device audit file says the permanent password changed, without it",
+          bool(changed) and password not in audit_text(), json.dumps(changed)[:400])
+    viewer = subprocess.Popen([str(folder / "neodesk.exe"), "--connect", device_id, "--password", password])
+    cm = wait_for(lambda: [p for p in processes() if "--cm" in p], 60, 3)
+    time.sleep(12)
+    check("w: NeoDesk Desktop --connect opens a session", bool(cm), cm)
+    kill_tree(viewer.pid)
+    for line in processes():
+        if "--connect" in line or "--cm" in line:
+            kill_tree(line.split("/", 1)[0])
+    ended = wait_for(lambda: audit_of(audit_lines(), "client.session.ended"), 60, 3)
+    lines = audit_lines()
+    info("w: the device audit file", json.dumps(lines)[-4000:])
+    check("w: every line of the device audit file is whole JSON from the device",
+          bool(lines) and all(l and l.get("integration") == "neodesk" and l["neodesk"]["event"].get("origin") == "device" for l in lines))
+    started = audit_of(lines, "client.session.started")
+    s = (started[-1]["neodesk"].get("session") if started else None) or {}
+    check("w: the session's start is in the file: remote, by the permanent password, through the server",
+          s.get("kind") == "remote" and s.get("auth") == "permanent_password" and s.get("unattended") == "yes"
+          and s.get("route") in ("relay", "p2p") and str(s.get("rendezvous_server", "")).startswith("127.0.0.1"), json.dumps(s))
+    e = ended[-1]["neodesk"] if ended else {}
+    check("w: the session's end is in the file with its duration",
+          bool(ended) and e.get("session", {}).get("id") == s.get("id") and isinstance(e.get("session", {}).get("duration_s"), int),
+          json.dumps(e)[:600])
+    check("w: no line of the device audit file holds the password", bool(lines) and password not in audit_text())
+    info("w: neodesk.exe --option nd-audit-file N", cli(folder, "--option", "nd-audit-file", "N"))
+    off = wait_for(lambda: (audit_lines() or [None])[-1], 30, 2)
+    last = (off or {}).get("neodesk", {})
+    check("w: switching it off is the file's last line",
+          last.get("event", {}).get("type") == "client.audit_changed" and last.get("change", {}).get("new") == "off", json.dumps(last)[:400])
+    return password
+
+
 def ps(script, timeout=120):
     return run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout)[1].strip()
 
@@ -1057,10 +1112,6 @@ def win_desktop(c, invite, label):
     with section("f: a session from NeoDesk Desktop"):
         password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
         info("f: neodesk.exe --password", cli(folder, "--password", password))
-        # The device audit file (neodeskapp/neodesk-client#270): on from here
-        info("f: neodesk.exe --option nd-audit-file Y", cli(folder, "--option", "nd-audit-file", "Y"))
-        switched = wait_for(lambda: audit_of(audit_lines(), "client.audit_changed"), 30, 2)
-        check("f: switching the device audit file on is its first line", bool(switched), str(AUDIT_FILE))
         _, before = c.json("GET", f"/api/devices/{device_id}/connection-sessions")
         mark = (OUT / "server-new.log").stat().st_size if (OUT / "server-new.log").exists() else 0
         viewer = subprocess.Popen([str(folder / "neodesk.exe"), "--connect", device_id, "--password", password])
@@ -1089,29 +1140,10 @@ def win_desktop(c, invite, label):
             if "--connect" in line or "--cm" in line:
                 kill_tree(line.split("/", 1)[0])
         time.sleep(5)
-        ended = wait_for(lambda: audit_of(audit_lines(), "client.session.ended"), 60, 3)
-        lines = audit_lines()
-        info("f: the device audit file", json.dumps(lines)[-3000:])
-        check("f: every line of the device audit file is whole JSON from the device",
-              bool(lines) and all(l and l.get("integration") == "neodesk" and l["neodesk"]["event"].get("origin") == "device" for l in lines))
-        started = audit_of(lines, "client.session.started")
-        s = (started[-1]["neodesk"].get("session") if started else None) or {}
-        check("f: the session's start is in the device audit file: remote, by the permanent password, through the server",
-              s.get("kind") == "remote" and s.get("auth") == "permanent_password" and s.get("unattended") == "yes"
-              and s.get("route") in ("relay", "p2p") and str(s.get("rendezvous_server", "")).startswith("127.0.0.1"), json.dumps(s))
-        e = (ended[-1]["neodesk"] if ended else {})
-        check("f: the session's end is in the device audit file with its duration",
-              bool(ended) and e.get("session", {}).get("id") == s.get("id") and isinstance(e.get("session", {}).get("duration_s"), int),
-              json.dumps(e)[:600])
-        check("f: no line of the device audit file holds the password", password not in AUDIT_FILE.read_text("utf-8", "replace"))
 
     with section("f: a session from the Viewer"):
         password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
         cli(folder, "--password", password)
-        changed = wait_for(lambda: [l for l in audit_of(audit_lines(), "client.unattended_changed")
-                                    if l["neodesk"].get("change", {}).get("action") == "changed"], 30, 2)
-        check("f: the device audit file says the permanent password changed, without it",
-              bool(changed) and password not in AUDIT_FILE.read_text("utf-8", "replace"), json.dumps(changed)[:400])
         _, before = c.json("GET", f"/api/devices/{device_id}/connection-sessions")
         report = viewer_session(device_id, password, "viewer-desktop")
         _, after = c.json("GET", f"/api/devices/{device_id}/connection-sessions")
@@ -1152,6 +1184,10 @@ def win_desktop(c, invite, label):
         back = wait_for(lambda: (peer(device_id) or {}).get("live_online") is True and peer(device_id), 120, 3)
         check("g: Accept connections, online again and not paused", bool(back) and not back.get("paused"),
               short(peer(device_id), ("id", "live_online", "paused", "status_text", "last_online")))
+
+    if setups:
+        with section("w: the device audit file of the build under test"):
+            device_audit_windows(folder, device_id)
 
     if KX:
         with section("k: key exchange versions with the new build on the computer"):
