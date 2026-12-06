@@ -984,7 +984,12 @@ def device_audit_windows(folder, device_id):
     # rights, not the app's): the app writes nothing, changes nothing and says why
     audit_dir.mkdir(parents=True, exist_ok=True)
     AUDIT_FILE.write_bytes(forged)
+    # An elevated runner account owns what it makes; the folder must be
+    # owned by Administrators so only its rights are wrong
+    code, out = run(["icacls", str(audit_dir), "/setowner", "*S-1-5-32-544"], 60)
+    info("w: icacls /setowner Administrators on the planted folder", f"exit {code} {out.strip()[-200:]}")
     planted_acl = acl_of(audit_dir)
+    check("w: the planted folder is owned by Administrators", planted_acl[0] == "BUILTIN\\Administrators", planted_acl[0])
     planted_before = tree_of(audit_dir)
     info("w: neodesk.exe --option nd-audit-file Y", cli(folder, "--option", "nd-audit-file", "Y"))
     said = wait_for(lambda: "audit file unavailable: wrong_rights" in server_log_text(), 60, 3)
@@ -2186,7 +2191,10 @@ def linux_headless(c):
     device_id = wait_for(headless_id, 60, 3) or ""
     listed = wait_for(lambda: device_listed(c, device_id), 150, 5) if device_id else None
     check("k: Headless is in the console's device list, enrolled by its token", bool(listed), f"ID {device_id} {short(listed)}")
-    knows_audit = sh("dpkg -L neodesk 2>/dev/null | xargs -r grep -l -a nd-audit-file 2>/dev/null | head -1")[1].strip() != ""
+    package = sh(f"dpkg-deb -f '{deb}' Package")[1].strip()
+    files = [Path(f) for f in sh(f"dpkg -L '{package}'")[1].splitlines() if f.strip()]
+    knows_audit = any(f.is_file() and not f.is_symlink() and os.access(f, os.R_OK) and b"nd-audit-file" in f.read_bytes() for f in files)
+    info("k: the Headless package", f"{package}, {len(files)} paths")
     if knows_audit:
         device_audit_headless()
     elif REQUIRE_DEVICE_AUDIT:
