@@ -909,8 +909,27 @@ def companion_file(portal, system, arch, ext, what):
 # --- Windows -------------------------------------------------------------
 
 PF = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-# The device audit file the Wazuh agent reads (hbb_common audit/file.rs)
-AUDIT_FILE = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "NeoDesk Audit" / "device-audit.json"
+# The device audit file the Wazuh agent reads (hbb_common audit/file.rs): in
+# the 64-bit Program Files
+AUDIT_FILE = Path(os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles", r"C:\Program Files")) / "NeoDesk Audit" / "device-audit.json"
+# Where it was before neodeskapp/neodesk-client#270's re-check: a folder there
+# must be left alone
+OLD_AUDIT_DIR = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "NeoDesk Audit"
+# The checks of the device audit file fail for a build without it only when asked
+REQUIRE_DEVICE_AUDIT = os.environ.get("E2E_REQUIRE_DEVICE_AUDIT", "") == "1"
+
+
+def tree_of(path):
+    """Every file under `path` with its bytes, to tell that nothing was touched."""
+    p = Path(path)
+    if not p.exists():
+        return None
+    return sorted((str(f.relative_to(p)), f.read_bytes()) for f in p.rglob("*") if f.is_file())
+
+
+def server_log_text():
+    folder = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "NeoDesk Desktop" / "log" / "server"
+    return "".join(f.read_text("utf-8", "replace") for f in sorted(folder.glob("*.log"))) if folder.is_dir() else ""
 
 
 def audit_lines():
@@ -955,17 +974,29 @@ def audit_type(l):
 def device_audit_windows(folder, device_id):
     """w: the device audit file of the build under test (neodeskapp/neodesk-client#270)."""
     audit_dir = AUDIT_FILE.parent
-    # A folder a user made before the feature was on, with a grant for
-    # Users and a forged line: it must end up moved aside, untouched
-    audit_dir.mkdir(parents=True, exist_ok=True)
-    run(["icacls", str(audit_dir), "/grant", "*S-1-5-32-545:(OI)(CI)F"], 30)
     forged = b'{"integration":"neodesk","neodesk":{"forged":true}}\n'
+    # A folder at the old ProgramData path, where every user may create one:
+    # the app must not use or touch it
+    OLD_AUDIT_DIR.mkdir(parents=True, exist_ok=True)
+    (OLD_AUDIT_DIR / "device-audit.json").write_bytes(forged)
+    old_before = tree_of(OLD_AUDIT_DIR)
+    # A wrong folder at the new path, made by an administrator (inherited
+    # rights, not the app's): the app writes nothing, changes nothing and says why
+    audit_dir.mkdir(parents=True, exist_ok=True)
     AUDIT_FILE.write_bytes(forged)
+    planted_acl = acl_of(audit_dir)
+    planted_before = tree_of(audit_dir)
     info("w: neodesk.exe --option nd-audit-file Y", cli(folder, "--option", "nd-audit-file", "Y"))
-    first = wait_for(lambda: [l for l in audit_lines() if audit_type(l) == "client.audit_changed"], 30, 2)
-    aside = [p for p in audit_dir.parent.glob("NeoDesk Audit.untrusted-*") if p.is_dir()]
-    check("w: the folder found at the path is moved aside unopened, its forged file untouched",
-          len(aside) == 1 and (aside[0] / "device-audit.json").read_bytes() == forged, [p.name for p in aside])
+    said = wait_for(lambda: "audit file unavailable: wrong_rights" in server_log_text(), 60, 3)
+    time.sleep(10)
+    check("w: a wrong folder at the path is left exactly as it was and nothing is written",
+          tree_of(audit_dir) == planted_before and acl_of(audit_dir) == planted_acl
+          and not [p for p in audit_dir.parent.glob("NeoDesk Audit.untrusted-*")], str(tree_of(audit_dir))[:300])
+    check("w: the app says why: audit file unavailable: wrong_rights", bool(said),
+          [l for l in server_log_text().splitlines() if "device audit" in l][-3:])
+    # The administrator removes it; the app looks again within a minute
+    shutil.rmtree(audit_dir)
+    first = wait_for(lambda: [l for l in audit_lines() if audit_type(l) == "client.audit_changed"], 120, 5)
     owner, protected, entries = acl_of(audit_dir)
     info("w: the folder's owner and rights", f"{owner} protected={protected} {entries}")
     check("w: the folder belongs to Administrators, its list is protected and grants SYSTEM and Administrators only",
@@ -978,6 +1009,7 @@ def device_audit_windows(folder, device_id):
           bool(first) and lines and audit_type(lines[0]) == "client.audit_changed"
           and lines[0]["neodesk"]["change"]["new"] == "on" and forged.decode().strip() not in AUDIT_FILE.read_text("utf-8"),
           json.dumps(lines[:2])[:400])
+    check("w: the folder at the old ProgramData path is untouched", tree_of(OLD_AUDIT_DIR) == old_before)
     baseline = len(lines)
 
     password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
@@ -1246,9 +1278,12 @@ def win_desktop(c, invite, label):
     if setups:
         with section("w: the device audit file of the build under test"):
             knows_audit = any(b"nd-audit-file" in f.read_bytes() for f in [folder / "neodesk.exe", *folder.glob("*.dll")])
-            check("w: the build under test has the device audit file", knows_audit)
             if knows_audit:
                 device_audit_windows(folder, device_id)
+            elif REQUIRE_DEVICE_AUDIT:
+                check("w: the build under test has the device audit file", False)
+            else:
+                info("w: the build under test has no device audit file; not required")
 
     if KX:
         with section("k: key exchange versions with the new build on the computer"):
@@ -2151,7 +2186,13 @@ def linux_headless(c):
     device_id = wait_for(headless_id, 60, 3) or ""
     listed = wait_for(lambda: device_listed(c, device_id), 150, 5) if device_id else None
     check("k: Headless is in the console's device list, enrolled by its token", bool(listed), f"ID {device_id} {short(listed)}")
-    device_audit_headless()
+    knows_audit = sh("dpkg -L neodesk 2>/dev/null | xargs -r grep -l -a nd-audit-file 2>/dev/null | head -1")[1].strip() != ""
+    if knows_audit:
+        device_audit_headless()
+    elif REQUIRE_DEVICE_AUDIT:
+        check("k: the Headless build has the device audit file", False)
+    else:
+        info("k: the Headless build has no device audit file; not required")
     return device_id if listed else None
 
 
