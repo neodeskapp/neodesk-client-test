@@ -4656,17 +4656,19 @@ def wazuh_state(c, device_id, conn):
 def wazuh_install(c, device_id, conn, manager, label):
     """Asks for the agent and waits until the task ended: its final state."""
     body = {"connection_id": conn, "manager_address": manager}
-    status, answer = c.json("POST", f"/api/devices/{device_id}/wazuh/agent", body)
+    status, answer = 0, {}
+
     # The device's client lists wazuh_agent_v1 in its first verified
-    # heartbeat; until then the server refuses it as too old
-    if status == 409 and answer.get("code") == "client_too_old":
-        def asked():
-            nonlocal status, answer
-            status, answer = c.json("POST", f"/api/devices/{device_id}/wazuh/agent", body)
-            return status != 409 or answer.get("code") != "client_too_old"
-        wait_for(asked, 240, 10)
+    # heartbeat, until then the server refuses it as too old; right after
+    # the setup Wazuh can answer with the old permissions for a moment
+    def asked():
+        nonlocal status, answer
+        status, answer = c.json("POST", f"/api/devices/{device_id}/wazuh/agent", body)
+        return not ((status == 409 and answer.get("code") == "client_too_old") or status == 502)
+    wait_for(asked, 240, 10)
     started = (answer.get("data") or {}).get("agent_state") or {}
-    check(f"{label}: the console takes the install", status == 200 and started.get("state") == "installing", f"HTTP {status} {short(answer)}")
+    check(f"{label}: the console takes the install", status == 200 and started.get("state") == "installing",
+          f"HTTP {status} {answer.get('code')} {answer.get('error')}")
     if status != 200:
         return {}, started
     final = wait_for(lambda: (lambda s: s if s.get("state") not in ("installing", None) else None)(wazuh_state(c, device_id, conn)), 900, 10) or {}
