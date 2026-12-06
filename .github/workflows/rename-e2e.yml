@@ -732,8 +732,8 @@ jobs:
             gh release download "${{ inputs.kx_old_desktop }}" -R "$SRC" -D kx-old -p "neodesk-*-windows-x86_64.exe"
             ls kx-new | head -20; ls kx-old
           fi
-      - name: NeoDesk Headless of desktop_run, for the rules parts
-        if: endsWith(matrix.part, '-rules')
+      - name: NeoDesk Headless of desktop_run, for the rules parts and the Wazuh part
+        if: endsWith(matrix.part, '-rules') || matrix.part == 'linux-wazuh'
         shell: bash
         run: |
           set -euo pipefail
