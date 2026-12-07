@@ -5049,15 +5049,32 @@ OUTSIDE_ADDR = "1.1.1.1"
 OUTSIDE_NAME = "example.com"
 
 
+RESPONSE_TOKEN = {"token": ""}
+
+
+def api_json(method, path, body=None):
+    """A call of the server's own API (port 21114) as the admin, where the
+    response routes are."""
+    for _ in range(2):
+        if not RESPONSE_TOKEN["token"]:
+            RESPONSE_TOKEN["token"] = api_token()
+        status, answer = fetch_json(API + path, method=method, body=body,
+                                    headers={"Authorization": f"Bearer {RESPONSE_TOKEN['token']}"})
+        if status != 401:
+            return status, answer
+        RESPONSE_TOKEN["token"] = ""
+    return status, answer
+
+
 def response_state(c, device_id):
-    status, answer = c.json("GET", f"/api/peers/{device_id}/response")
+    status, answer = api_json("GET", f"/api/peers/{device_id}/response")
     return answer if status == 200 else {}
 
 
 def response_post(c, device_id, body):
     """POST an action; (HTTP status, answer, time of the call)."""
     t0 = time.time()
-    status, answer = c.json("POST", f"/api/peers/{device_id}/response", body)
+    status, answer = api_json("POST", f"/api/peers/{device_id}/response", body)
     return status, answer, t0
 
 
