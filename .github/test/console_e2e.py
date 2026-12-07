@@ -5218,6 +5218,12 @@ def ns_reaches(target, timeout=6):
     return code == 0
 
 
+def ns_has_connection(target):
+    """Whether a process in the namespace talks to target (host:port) now
+    or did a moment ago."""
+    return target in linux_ns("ss -tan")[1]
+
+
 def ns_resolves(name):
     code, out = linux_ns(f"getent ahostsv4 {name} | head -1", 20)
     return code == 0 and out.strip() != ""
@@ -5259,21 +5265,25 @@ def linux_response(c, device_id):
     check(f"{prefix}: the device reports the block lifted", bool(report_wait(c, device_id, lambda r: r.get("blocked") is False, 60)))
 
     # Isolation, in the namespace
-    sh("sudo systemctl stop neodesk", 60)
     if not linux_ns_up():
         return
     try:
         check(f"{prefix}: before isolating, the namespace reaches the internet", ns_reaches(f"{OUTSIDE_ADDR}:443"))
         check(f"{prefix}: before isolating, the namespace resolves names", ns_resolves(OUTSIDE_NAME))
         check(f"{prefix}: the namespace reaches the NeoDesk server's API", ns_reaches(f"{ND_NS_HOST}:21114"))
-        # The device's servers as the namespace reaches them; no state is in
-        # force, so the options change
+        # The device's servers as the namespace reaches them, set through
+        # the running service (the runner reaches that address as well); no
+        # state is in force, so the options change
         for key, value in (("custom-rendezvous-server", ND_NS_HOST), ("relay-server", ND_NS_HOST),
                            ("api-server", f"http://{ND_NS_HOST}:21114")):
             sh(f"sudo neodesk --option {key} '{value}'", 60)
+        info(f"{prefix}: the device's servers now", [sh(f"sudo neodesk --option {k}")[1].strip()[-80:]
+                                                     for k in ("custom-rendezvous-server", "api-server", "relay-server")])
+        sh("sudo systemctl stop neodesk", 60)
         linux_ns_device_start()
-        seen = wait_for(lambda: report_of(c, device_id).get("v") == 1 and online(device_id, 5), 120, 3)
-        check(f"{prefix}: the device runs in its namespace and reports", bool(seen))
+        seen = wait_for(lambda: "nd-dev" in linux_ns("ip -o link")[1] and online(device_id, 5) and
+                        ns_has_connection(f"{ND_NS_HOST}:21114"), 120, 3)
+        check(f"{prefix}: the device runs in its namespace and reports from there", bool(seen))
 
         # Isolate: confirmed, outside blocked, server and names reachable
         iso = response_run(c, device_id, f"{prefix}: isolate", {"action": "isolate", "override_protected": True},
