@@ -5670,13 +5670,13 @@ def win_response(c, device_id):
             applied = wait_for(lambda: len(win_firewall_rules()) >= 5, 15, 0.5)
             check(f"{prefix}: {label}: Windows Firewall has NeoDesk's block rules in under {RESPONSE_TARGET} s",
                   bool(applied) and time.time() - t0 < RESPONSE_TARGET, f"{time.time() - t0:.1f} s")
-            inside()
+            inside(action_id)
         finally:
             dog.cancel()
         done, _ = response_wait(c, device_id, action_id, ("done", "refused", "failed"), 30)
         info(f"{prefix}: {label}: the server's view of the isolation", done)
 
-    def first():
+    def first(_action_id):
         # Connections opened before the isolation (wire format 5.2: every
         # connection in and out except the allow list)
         for label, sock in early:
@@ -5702,9 +5702,13 @@ def win_response(c, device_id):
         check(f"{prefix}: neodesk --release-response elevated releases", "Released" in out, f"exit {code} {out.strip()[-200:]}")
         check(f"{prefix}: released locally: no rule of NeoDesk's is left", bool(wait_for(lambda: not win_firewall_rules(), 10, 0.5)), win_firewall_rules())
 
-    def restart():
+    def restart(action_id):
         # Windows keeps the rules over a restart of the service (and a
-        # reboot); the service finds its state and keeps them
+        # reboot); the service finds its state and keeps them. The restart
+        # waits until the device has saved the isolation (its result is
+        # in): a process stopped in the middle of one saves nothing
+        done, _ = response_wait(c, device_id, action_id, ("done", "refused", "failed"), 15)
+        check(f"{prefix}: before the restart the device has taken the isolation", bool(done) and done.get("status") == "done", done)
         ps("Restart-Service -Name 'NeoDesk Headless' -Force", 60)
         check(f"{prefix}: after a restart of the service the rules are in force", len(win_firewall_rules()) >= 5, win_firewall_rules()[:3])
         check(f"{prefix}: after the restart {OUTSIDE_ADDR}:443 still can't be reached", not win_reaches(OUTSIDE_ADDR, 443, 4))
