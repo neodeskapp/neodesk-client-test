@@ -5046,6 +5046,17 @@ def linux_wazuh(c, device_id):
 # --- device response actions (neodeskapp/neodesk-client#273) ------------
 
 RESPONSE_TARGET = 10  # seconds from the API call to the device's result
+
+
+def runner_address():
+    """This runner's own IPv4 address on its network (not loopback)."""
+    import socket
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 9))  # no packet goes out
+        return probe.getsockname()[0]
+    finally:
+        probe.close()
 ND_NS = "ndiso"
 ND_NS_HOST = "10.231.0.1"
 ND_NS_DEVICE = "10.231.0.2"
@@ -5566,6 +5577,11 @@ def main():
           })
         if PART in TLS_PARTS:
             extra.update(api_tls())
+        if PART.endswith("-response"):
+            # An isolation needs the server's public address (wire format
+            # 5.3): the namespace's side of the runner on Linux, the
+            # runner's own address on Windows
+            extra["PANEL_PUBLIC_HOST"] = ND_NS_HOST if not WINDOWS else runner_address()
         if PART == "linux-wazuh":
             # The integrations' key file, which seals the Wazuh passwords and
             # the agent's enrolment key, is made in the keys folder
