@@ -5320,12 +5320,21 @@ def linux_response(c, device_id):
             check(f"{prefix}: release is done", released.get("status") == "done", released)
 
         # Isolated, then the server is cut off before the confirmation: it
-        # rolls back after 10 minutes and says so
+        # rolls back after 10 minutes and says so. A watcher in the
+        # namespace cuts within milliseconds of NeoDesk's table appearing,
+        # before the device's next sealed heartbeat can confirm it.
+        watcher = subprocess.Popen(["sudo", "ip", "netns", "exec", ND_NS, "bash", "-c",
+                                    "until nft list table inet neodesk_isolation >/dev/null 2>&1; do sleep 0.02; done; "
+                                    f"printf 'table inet e2e_cut {{\\n chain out {{\\n  type filter hook output priority filter - 20; policy accept;\\n  ip daddr {ND_NS_HOST} drop\\n }}\\n}}\\n' | nft -f -"])
         status, answer, _ = response_post(c, device_id, {"action": "isolate", "override_protected": True})
         action_id = (answer.get("action") or {}).get("action_id")
-        applied = wait_for(lambda: "policy drop" in ns_table(), 30, 0.3)
-        ns_cut(True)
-        check(f"{prefix}: isolated again and cut off right after", status == 202 and bool(applied), f"HTTP {status}")
+        try:
+            watcher.wait(60)
+        except subprocess.TimeoutExpired:
+            watcher.kill()
+        applied = "policy drop" in ns_table()
+        cut = "e2e_cut" in linux_ns("nft list tables")[1]
+        check(f"{prefix}: isolated again and cut off right after", status == 202 and applied and cut, f"HTTP {status} applied={applied} cut={cut}")
         info(f"{prefix}: the report before the cut", report_of(c, device_id))
         time.sleep(570)
         check(f"{prefix}: within the 10 minutes it is still isolated", "policy drop" in ns_table())
@@ -5412,46 +5421,65 @@ def win_response(c, device_id):
     if blocked:
         check(f"{prefix}: block: the device's report in under {RESPONSE_TARGET} s", blocked["took"] < RESPONSE_TARGET, f"{blocked['took']:.1f} s")
     response_run(c, device_id, f"{prefix}: allow new sessions", {"action": "allow_sessions"}, ("done", "refused", "failed"))
-    try:
-        check(f"{prefix}: before isolating, the runner reaches {OUTSIDE_ADDR}:443", win_reaches(OUTSIDE_ADDR, 443))
-        iso = response_run(c, device_id, f"{prefix}: isolate", {"action": "isolate", "override_protected": True},
-                           ("done", "refused", "failed"))
-        if iso:
-            check(f"{prefix}: isolate is done", iso.get("status") == "done", iso)
-            check(f"{prefix}: isolate: from the API call to the device's report in under {RESPONSE_TARGET} s",
-                  iso["took"] < RESPONSE_TARGET, f"{iso['took']:.1f} s")
-        rules = win_firewall_rules()
+    # Each isolation of the runner lasts seconds: GitHub's runner can't
+    # renew its job while new connections are blocked (the step was
+    # cancelled 45 s into one). A watchdog removes the rules after 30 s
+    # whatever the test does; the long windows run on Linux in a namespace.
+    def window(label, inside):
+        dog = threading.Timer(30, lambda: ps("Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'NeoDesk-isolation-*' } | Remove-NetFirewallRule"))
+        t0 = time.time()
+        status, answer, _ = response_post(c, device_id, {"action": "isolate", "override_protected": True})
+        action_id = (answer.get("action") or {}).get("action_id")
+        if not check(f"{prefix}: {label}: the API takes the isolation", status == 202 and action_id, f"HTTP {status} {answer}"):
+            return
+        dog.start()
+        try:
+            applied = wait_for(lambda: len(win_firewall_rules()) >= 5, 15, 0.5)
+            check(f"{prefix}: {label}: Windows Firewall has NeoDesk's block rules in under {RESPONSE_TARGET} s",
+                  bool(applied) and time.time() - t0 < RESPONSE_TARGET, f"{time.time() - t0:.1f} s")
+            inside()
+        finally:
+            dog.cancel()
+        done, _ = response_wait(c, device_id, action_id, ("done", "refused", "failed"), 30)
+        info(f"{prefix}: {label}: the server's view of the isolation", done)
+
+    def first():
+        check(f"{prefix}: isolated: {OUTSIDE_ADDR}:443 can't be reached", not win_reaches(OUTSIDE_ADDR, 443, 4))
+        check(f"{prefix}: isolated: the NeoDesk server stays reachable", fetch(API + "/api/health", timeout=5)[0] == 200)
+        check(f"{prefix}: isolated: names resolve", win_resolves(OUTSIDE_NAME))
         (OUT / "isolation-windows-rules.txt").write_text(
             ps("Get-NetFirewallRule -DisplayName 'NeoDesk-isolation-*' -ErrorAction SilentlyContinue | "
                "ForEach-Object { $r = $_; $a = $r | Get-NetFirewallAddressFilter; $p = $r | Get-NetFirewallPortFilter; "
-               "\"$($r.DisplayName) $($r.Direction) $($r.Action) $($p.Protocol) remote=$($a.RemoteAddress -join ',') rport=$($p.RemotePort -join ',') lport=$($p.LocalPort -join ',')\" }", 120),
+               "\"$($r.DisplayName) $($r.Direction) $($r.Action) $($p.Protocol) remote=$($a.RemoteAddress -join ',') rport=$($p.RemotePort -join ',') lport=$($p.LocalPort -join ',')\" }", 60),
             encoding="utf-8")
-        check(f"{prefix}: Windows Firewall has NeoDesk's block rules", len(rules) >= 5, rules[:20])
-        check(f"{prefix}: isolated: {OUTSIDE_ADDR}:443 can't be reached", not win_reaches(OUTSIDE_ADDR, 443))
-        check(f"{prefix}: isolated: the NeoDesk server stays reachable", fetch(API + "/api/health", timeout=10)[0] == 200)
-        check(f"{prefix}: isolated: names resolve", win_resolves(OUTSIDE_NAME))
-        check(f"{prefix}: the device confirms the isolation",
-              bool(report_wait(c, device_id, lambda r: r.get("isolated") and r.get("confirmed"), 150, 3)), report_of(c, device_id))
-        # A restart of the service: Windows keeps the rules, the device
-        # finds them in force and keeps reporting the isolation
-        ps("Restart-Service -Name 'NeoDesk Headless' -Force", 120)
-        check(f"{prefix}: after a restart of the service the rules are in force", len(win_firewall_rules()) >= 5, win_firewall_rules()[:5])
-        check(f"{prefix}: after the restart {OUTSIDE_ADDR}:443 still can't be reached", not win_reaches(OUTSIDE_ADDR, 443))
-        check(f"{prefix}: after the restart the device reports it isolated and confirmed",
-              bool(report_wait(c, device_id, lambda r: r.get("isolated") and r.get("confirmed"), 150, 3)))
-        released = response_run(c, device_id, f"{prefix}: release", {"action": "release"}, ("done", "refused", "failed"), 120)
-        check(f"{prefix}: released: no rule of NeoDesk's is left", bool(wait_for(lambda: not win_firewall_rules(), 60, 2)), win_firewall_rules())
-        check(f"{prefix}: released: {OUTSIDE_ADDR}:443 is reachable again", win_reaches(OUTSIDE_ADDR, 443))
-        if released:
-            check(f"{prefix}: release is done", released.get("status") == "done", released)
-        # The administrator's way out
-        response_run(c, device_id, f"{prefix}: isolate for the local release", {"action": "isolate", "override_protected": True},
-                     ("done", "refused", "failed"))
-        code, out = run([str(HEADLESS_WIN / "neodesk.exe"), "--release-response"], 60)
+        t0 = time.time()
+        status, _, _ = response_post(c, device_id, {"action": "release"})
+        gone = wait_for(lambda: not win_firewall_rules(), 15, 0.5)
+        check(f"{prefix}: released through the console in under {RESPONSE_TARGET} s: no rule of NeoDesk's is left",
+              status == 202 and bool(gone) and time.time() - t0 < RESPONSE_TARGET, f"HTTP {status} {time.time() - t0:.1f} s")
+
+    def restart():
+        # Windows keeps the rules over a restart of the service (and a
+        # reboot); the service finds its state and keeps them
+        ps("Restart-Service -Name 'NeoDesk Headless' -Force", 60)
+        check(f"{prefix}: after a restart of the service the rules are in force", len(win_firewall_rules()) >= 5, win_firewall_rules()[:3])
+        check(f"{prefix}: after the restart {OUTSIDE_ADDR}:443 still can't be reached", not win_reaches(OUTSIDE_ADDR, 443, 4))
+        status, _, _ = response_post(c, device_id, {"action": "release"})
+        check(f"{prefix}: released after the restart", status == 202 and bool(wait_for(lambda: not win_firewall_rules(), 15, 0.5)))
+
+    def local():
+        code, out = run([str(HEADLESS_WIN / "neodesk.exe"), "--release-response"], 30)
         check(f"{prefix}: neodesk --release-response elevated releases", "Released" in out, f"exit {code} {out.strip()[-200:]}")
-        check(f"{prefix}: released locally: no rule of NeoDesk's is left", bool(wait_for(lambda: not win_firewall_rules(), 30, 2)), win_firewall_rules())
+        check(f"{prefix}: released locally: no rule of NeoDesk's is left", bool(wait_for(lambda: not win_firewall_rules(), 10, 0.5)), win_firewall_rules())
+
+    try:
+        check(f"{prefix}: before isolating, the runner reaches {OUTSIDE_ADDR}:443", win_reaches(OUTSIDE_ADDR, 443))
+        window("isolate", first)
+        check(f"{prefix}: released: {OUTSIDE_ADDR}:443 is reachable again", win_reaches(OUTSIDE_ADDR, 443))
+        window("isolate and restart the service", restart)
+        window("isolate for the local release", local)
         check(f"{prefix}: the device reports released_by local_admin",
-              bool(report_wait(c, device_id, lambda r: r.get("released_by") == "local_admin", 120, 3)), report_of(c, device_id))
+              bool(report_wait(c, device_id, lambda r: r.get("released_by") == "local_admin", 60, 3)), report_of(c, device_id))
     finally:
         win_cleanup()
     # Lock last: the runner's session stays locked
