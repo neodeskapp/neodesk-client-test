@@ -732,8 +732,8 @@ jobs:
             gh release download "${{ inputs.kx_old_desktop }}" -R "$SRC" -D kx-old -p "neodesk-*-windows-x86_64.exe"
             ls kx-new | head -20; ls kx-old
           fi
-      - name: NeoDesk Headless of desktop_run, for the rules parts
-        if: endsWith(matrix.part, '-rules')
+      - name: NeoDesk Headless of desktop_run, for the rules parts and the Wazuh part
+        if: endsWith(matrix.part, '-rules') || matrix.part == 'linux-wazuh'
         shell: bash
         run: |
           set -euo pipefail
@@ -797,6 +797,16 @@ jobs:
             sudo sed -i '' '/neodesk-fake-github/d' /etc/hosts || true
           else
             sudo sed -i '/neodesk-fake-github/d' /etc/hosts || true
+          fi
+      # The Wazuh part scans out for the agents' keys before it ends; out
+      # of a run that ended before the scan is not published
+      - name: Hold back the results of an unscanned Wazuh run
+        if: always() && matrix.part == 'linux-wazuh'
+        shell: bash
+        run: |
+          if [ ! -f out/secret-scan-done ]; then
+            find out -mindepth 1 -delete
+            echo "The run ended before its key scan; its results are not published." > out/secret-scan.txt
           fi
       - uses: actions/upload-artifact@v4
         if: always()
