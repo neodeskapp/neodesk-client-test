@@ -5440,10 +5440,10 @@ def win_response(c, device_id):
     response_run(c, device_id, f"{prefix}: allow new sessions", {"action": "allow_sessions"}, ("done", "refused", "failed"))
     # Each isolation of the runner lasts seconds: GitHub's runner can't
     # renew its job while new connections are blocked (the step was
-    # cancelled 45 s into one). A watchdog removes the rules after 30 s
+    # cancelled 45 s into one). A watchdog removes the rules after 35 s
     # whatever the test does; the long windows run on Linux in a namespace.
     def window(label, inside):
-        dog = threading.Timer(30, lambda: ps("Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'NeoDesk-isolation-*' } | Remove-NetFirewallRule"))
+        dog = threading.Timer(35, lambda: ps("Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'NeoDesk-isolation-*' } | Remove-NetFirewallRule"))
         t0 = time.time()
         status, answer, _ = response_post(c, device_id, {"action": "isolate", "override_protected": True})
         action_id = (answer.get("action") or {}).get("action_id")
@@ -5481,8 +5481,11 @@ def win_response(c, device_id):
         ps("Restart-Service -Name 'NeoDesk Headless' -Force", 60)
         check(f"{prefix}: after a restart of the service the rules are in force", len(win_firewall_rules()) >= 5, win_firewall_rules()[:3])
         check(f"{prefix}: after the restart {OUTSIDE_ADDR}:443 still can't be reached", not win_reaches(OUTSIDE_ADDR, 443, 4))
+        # The restarted service reconnects to the signal server first
+        t0 = time.time()
         status, _, _ = response_post(c, device_id, {"action": "release"})
-        check(f"{prefix}: released after the restart", status == 202 and bool(wait_for(lambda: not win_firewall_rules(), 15, 0.5)))
+        gone = wait_for(lambda: not win_firewall_rules(), 20, 0.5)
+        check(f"{prefix}: released after the restart", status == 202 and bool(gone), f"{time.time() - t0:.1f} s")
 
     def local():
         code, out = run([str(HEADLESS_WIN / "neodesk.exe"), "--release-response"], 30)
