@@ -4688,6 +4688,31 @@ def fleet_output(c, task_id):
 # a command line or in a line the harness writes. record() masks them, and
 # publication_scan() looks for them in everything the job uploads.
 SECRETS = []
+# Agents whose key couldn't be read into memory: the scan can't look for
+# them, so the run fails and publishes nothing.
+KEYS_MISSED = []
+# The part's console output, held until the scan passed (hold_output).
+HELD = None
+
+
+def hold_output():
+    """Holds everything the part prints, tracebacks included, until the
+    key scan passed: only then does it reach the job's log."""
+    global HELD
+    HELD = io.StringIO()
+    sys.stdout = sys.stderr = HELD
+
+
+def release_output(passed):
+    global HELD
+    if HELD is None:
+        return
+    sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
+    if passed:
+        sys.stdout.write(HELD.getvalue())
+    else:
+        print("The Wazuh part's output and artifacts are withheld: its key scan failed.", flush=True)
+    HELD = None
 
 
 def secret_forms(key):
@@ -4718,8 +4743,9 @@ def remember_key(wz, agent_id):
     try:
         line = base64.b64decode(wz.call("GET", f"/agents/{agent_id}/key")["data"]["affected_items"][0]["key"]).decode()
         key = line.split()[3]
-    except Exception as err:  # noqa: BLE001
-        info("w: an agent's key can't be read from Wazuh", type(err).__name__)
+    except Exception:  # noqa: BLE001
+        # A key the run created and can't scan for: nothing is published
+        KEYS_MISSED.append(agent_id)
         return ""
     if key not in SECRETS:
         SECRETS.append(key)
@@ -4756,53 +4782,73 @@ def server_rows(query, *args):
 
 def publication_scan():
     """Everything the job publishes, and where the key could have leaked
-    on the runner, scanned in memory for the keys of the run. A find
-    deletes the job's artifacts but the results, and fails."""
-    if not SECRETS:
+    on the runner, scanned in memory for the keys of the run. The part's
+    output is held until it passed. A key the run couldn't collect, an
+    input the scan couldn't read or a find fails the run: the artifacts
+    are deleted, the output withheld, and the diagnostic is a fixed
+    sentence. The publication stamp is written only when all held."""
+    if PART != "linux-wazuh":
         return
-    found = []
+    problems = 0
 
-    def scan_tree(root, label):
+    def scan(data):
+        nonlocal problems
+        if holds_secret(data):
+            problems += 1
+
+    def scan_tree(root):
+        nonlocal problems
         for path in Path(root).rglob("*"):
             try:
-                if path.is_file() and not path.is_symlink() and holds_secret(path.read_bytes()):
-                    found.append(f"{label}/{path.relative_to(root)}")
+                if path.is_symlink() or not path.is_file():
+                    continue
+                scan(path.read_bytes())
             except OSError:
-                pass
-    scan_tree(OUT, "out")
-    scan_tree(SRV, "server")
+                problems += 1
+    scan_tree(OUT)
+    scan_tree(SRV)
+    if HELD is not None:
+        scan(HELD.getvalue().encode("utf-8", "replace"))
     roots = ["/root/.local/share", "/var/log", "/var/lib/neodesk-audit", "/var/lib/neodesk-wazuh", "/var/ossec/logs", "/var/ossec/queue/diff"]
-    tar = subprocess.run(["sudo", "tar", "-cf", "-", "--ignore-failed-read", "--exclude=/var/log/journal", *roots],
-                         capture_output=True, timeout=600)
+    present = [r for r in roots if sh(f"sudo test -e '{r}'")[0] == 0]
     import tarfile
     try:
+        tar = subprocess.run(["sudo", "tar", "-cf", "-", "--exclude=/var/log/journal", *present], capture_output=True, timeout=600)
+        # 1: a log grew while it was read, its content is in the archive
+        if tar.returncode not in (0, 1):
+            problems += 1
         with tarfile.open(fileobj=io.BytesIO(tar.stdout)) as archive:
             for member in archive:
                 if member.isfile():
                     handle = archive.extractfile(member)
-                    if handle and holds_secret(handle.read()):
-                        found.append("/" + member.name)
-    except tarfile.TarError as err:
-        found.append(f"the root-only logs couldn't be read ({type(err).__name__})")
-    journal = subprocess.run(["sudo", "journalctl", "--no-pager", "-o", "cat"], capture_output=True, timeout=600).stdout
-    if holds_secret(journal):
-        found.append("the system journal")
-    docker = subprocess.run(["sh", "-c", "for c in $(docker ps -aq); do docker logs \"$c\" 2>&1; done"], capture_output=True, timeout=600).stdout
-    if holds_secret(docker):
-        found.append("the containers' logs")
-    if found:
-        results = RESULTS.read_bytes()
+                    if handle is None:
+                        problems += 1
+                    else:
+                        scan(handle.read())
+    except (tarfile.TarError, OSError, subprocess.SubprocessError):
+        problems += 1
+    for cmd in (["sudo", "journalctl", "--no-pager", "-o", "cat"],
+                ["sh", "-c", "set -e; for c in $(docker ps -aq); do docker logs \"$c\" 2>&1; done"]):
+        try:
+            p = subprocess.run(cmd, capture_output=True, timeout=600)
+            if p.returncode != 0:
+                problems += 1
+            scan(p.stdout)
+        except (OSError, subprocess.SubprocessError):
+            problems += 1
+    passed = problems == 0 and not KEYS_MISSED and bool(SECRETS)
+    if not passed:
         for child in OUT.iterdir():
-            if child == RESULTS:
-                continue
             shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()
-        if holds_secret(results):
-            RESULTS.write_text("", encoding="utf-8")
-        (OUT / "secret-scan.txt").write_text("The artifacts were deleted: a Wazuh agent key was found in\n" + "\n".join(found) + "\n", encoding="utf-8")
-    check("w: no Wazuh agent key in what the job publishes, the server's folder, the logs, the journal or the containers' logs", not found, found)
-    # The workflow uploads out only with this mark: a job killed before
-    # the scan publishes nothing of it
-    (OUT / "secret-scan-done").write_text("scanned\n", encoding="utf-8")
+        RESULTS.write_text("", encoding="utf-8")
+        (OUT / "secret-scan.txt").write_text("The artifacts were deleted: the key scan failed.\n", encoding="utf-8")
+    check("w: every Wazuh agent key of the run was collected and found in nothing the job publishes, the server's folder, the logs, the journal "
+          "or the containers' logs", passed)
+    release_output(passed)
+    if passed:
+        # The workflow uploads out only with this mark: a job killed
+        # before the scan, or one that failed it, publishes nothing
+        (OUT / "secret-scan-done").write_text("scanned\n", encoding="utf-8")
 
 
 def hand_agent(c, wz, device_id, conn, manager, name):
@@ -4994,6 +5040,8 @@ def main():
     new_binary, old_binary = os.environ["SERVER_NEW"], os.environ.get("SERVER_OLD", "")
     wants_import = PART in ("linux", "win-companion") or PAIRING
     made = {}
+    if PART == "linux-wazuh":
+        hold_output()
     info("part and mode", f"{PART} {MODE}")
     if PART == "mac-move":
         try:
