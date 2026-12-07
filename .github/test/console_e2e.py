@@ -4274,11 +4274,6 @@ def mac_rules(c):
     time.sleep(45)
     mac_rules_diag(prefix)
 
-    def local():
-        code, out = run([str(HEADLESS_WIN / "neodesk.exe"), "--release-response"], 30)
-        check(f"{prefix}: neodesk --release-response elevated releases", "Released" in out, f"exit {code} {out.strip()[-200:]}")
-        check(f"{prefix}: released locally: no rule of NeoDesk's is left", bool(wait_for(lambda: not win_firewall_rules(), 10, 0.5)), win_firewall_rules())
-
     def restart():
         run(["sudo", "launchctl", "kickstart", "-k", mac_daemon_label()], 60)
 
@@ -5493,6 +5488,11 @@ def win_response(c, device_id):
         gone = wait_for(lambda: not win_firewall_rules(), 15, 0.5)
         check(f"{prefix}: released through the console in under {RESPONSE_TARGET} s: no rule of NeoDesk's is left",
               status == 202 and bool(gone) and time.time() - t0 < RESPONSE_TARGET, f"HTTP {status} {time.time() - t0:.1f} s")
+
+    def local():
+        code, out = run([str(HEADLESS_WIN / "neodesk.exe"), "--release-response"], 30)
+        check(f"{prefix}: neodesk --release-response elevated releases", "Released" in out, f"exit {code} {out.strip()[-200:]}")
+        check(f"{prefix}: released locally: no rule of NeoDesk's is left", bool(wait_for(lambda: not win_firewall_rules(), 10, 0.5)), win_firewall_rules())
 
     def restart():
         # Windows keeps the rules over a restart of the service (and a
