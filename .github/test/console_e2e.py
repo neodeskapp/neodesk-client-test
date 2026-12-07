@@ -5280,6 +5280,13 @@ def linux_response(c, device_id):
         info(f"{prefix}: the device's servers now", [sh(f"sudo neodesk --option {k}")[1].strip()[-80:]
                                                      for k in ("custom-rendezvous-server", "api-server", "relay-server")])
         sh("sudo systemctl stop neodesk", 60)
+        # The install-time file brings the enrolled server back at the
+        # service's start: the namespace's address goes there and into the
+        # config as well, with the service stopped
+        sh("sudo find /etc/neodesk /root/.config -type f \\( -name 'neodesk-install.txt' -o -name '*.toml' \\) -print0 "
+           "| sudo xargs -0 -r sed -i 's/127\\.0\\.0\\.1/" + ND_NS_HOST + "/g'", 60)
+        info(f"{prefix}: the device's servers for the namespace",
+             sh(f"sudo grep -rh '{ND_NS_HOST}' /etc/neodesk /root/.config 2>/dev/null | head -8")[1].strip())
         linux_ns_device_start()
         seen = wait_for(lambda: "nd-dev" in linux_ns("ip -o link")[1] and online(device_id, 5) and
                         ns_has_connection(f"{ND_NS_HOST}:21114"), 120, 3)
