@@ -4835,11 +4835,13 @@ def publication_scan():
     if PART.endswith("-response"):
         remember_device_key()
     problems = 0
+    hits = []
 
-    def scan(data):
+    def scan(data, where=""):
         nonlocal problems
         if holds_secret(data):
             problems += 1
+            hits.append(where)
 
     def scan_tree(root):
         nonlocal problems
@@ -4847,13 +4849,13 @@ def publication_scan():
             try:
                 if path.is_symlink() or not path.is_file():
                     continue
-                scan(path.read_bytes())
+                scan(path.read_bytes(), str(path))
             except OSError:
                 problems += 1
     scan_tree(OUT)
     scan_tree(SRV)
     if HELD is not None:
-        scan(HELD.getvalue().encode("utf-8", "replace"))
+        scan(HELD.getvalue().encode("utf-8", "replace"), "the part's output")
     if WINDOWS:
         # The service's logs and folders on Windows
         for root in (r"C:\ProgramData\NeoDesk Headless", r"C:\Windows\ServiceProfiles", str(WORK)):
@@ -4861,7 +4863,7 @@ def publication_scan():
                 for path in Path(root).rglob("*"):
                     try:
                         if path.is_file() and not path.is_symlink() and path.suffix != ".toml":
-                            scan(path.read_bytes())
+                            scan(path.read_bytes(), str(path))
                     except OSError:
                         pass
         roots = []
@@ -4883,7 +4885,7 @@ def publication_scan():
                     if handle is None:
                         problems += 1
                     else:
-                        scan(handle.read())
+                        scan(handle.read(), member.name)
     except StopIteration:
         pass
     except (tarfile.TarError, OSError, subprocess.SubprocessError):
@@ -4894,10 +4896,13 @@ def publication_scan():
             p = subprocess.run(cmd, capture_output=True, timeout=600)
             if p.returncode != 0:
                 problems += 1
-            scan(p.stdout)
+            scan(p.stdout, cmd[1] if cmd[0] == "sudo" else "docker logs")
         except (OSError, subprocess.SubprocessError):
             problems += 1
     passed = problems == 0 and not KEYS_MISSED and bool(SECRETS)
+    if hits:
+        # Where, never what
+        sys.__stdout__.write("A secret of the run was found in: " + ", ".join(sorted(set(hits)))[:2000] + "\n")
     if not passed:
         for child in OUT.iterdir():
             shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()
@@ -5395,7 +5400,12 @@ def linux_headless_ns(c):
     token = made.get("token") or (made.get("data") or {}).get("token") or ""
     remember_secret(token)
     api = f"http://{ND_NS_HOST}:21114"
-    code, out = linux_ns(f"neodesk --enroll --server {ND_NS_HOST} --key '{server_key()}' --token '{token}' --api '{api}'", 120)
+    # The token through a root-only file: no secret on a sudo command line
+    tfile = WORK / "ns-token"
+    tfile.write_text(token, encoding="utf-8")
+    sh(f"sudo install -m 0600 -o root '{tfile}' /root/.nd-e2e-token && rm -f '{tfile}'", 30)
+    code, out = linux_ns(f"neodesk --enroll --server {ND_NS_HOST} --key '{server_key()}' --token \"$(cat /root/.nd-e2e-token)\" --api '{api}'; "
+                         "rc=$?; rm -f /root/.nd-e2e-token; exit $rc", 120)
     info("k: neodesk --enroll in the namespace", f"exit {code} {out.replace(token, '<token>').strip()[-300:]}")
 
     def headless_id():
