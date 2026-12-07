@@ -5101,13 +5101,14 @@ def report_wait(c, device_id, test, seconds=90, every=1):
     return wait_for(lambda: (lambda r: r if r and test(r) else None)(report_of(c, device_id)), seconds, every)
 
 
-def response_capabilities(c, device_id, want, absent, prefix):
-    caps = wait_for(lambda: (lambda s: s.get("capabilities") if s.get("capabilities") else None)(response_state(c, device_id)), 120, 3) or []
-    info(f"{prefix}: capabilities the server read from the device", caps)
-    for cap in want:
-        check(f"{prefix}: the device lists {cap}", cap in json.dumps(caps), caps)
-    for cap in absent:
-        check(f"{prefix}: the device doesn't list {cap}", cap not in json.dumps(caps), caps)
+def response_capabilities(c, device_id, want, prefix):
+    """The server's view of what the device listed: `want` maps each
+    member of the answer's capabilities to the value it must have."""
+    caps = wait_for(lambda: (lambda s: s.get("capabilities") if (s.get("capabilities") or {}).get("nudge") else None)(
+        response_state(c, device_id)), 150, 3) or {}
+    info(f"{prefix}: what the server says the device can do", caps)
+    for key, value in want.items():
+        check(f"{prefix}: capabilities: {key} is {value}", caps.get(key) == value, caps)
 
 
 def response_one_shots(c, device_id, prefix, message):
@@ -5222,10 +5223,8 @@ def linux_response(c, device_id):
     the console's API: the one-shot commands on the runner, then block and
     isolation with the device in a network namespace of its own."""
     prefix = "r"
-    response_capabilities(c, device_id,
-                          ["heartbeat_nudge_v1", "response_end_sessions_v1", "response_block_sessions_v1",
-                           "response_lock_screen_v1", "response_isolate_v1"],
-                          ["response_message_v1"], prefix)
+    response_capabilities(c, device_id, {"nudge": True, "end_sessions": "typed", "block_sessions": "device",
+                                         "lock_screen": True, "isolate": True, "message": False}, prefix)
     response_one_shots(c, device_id, prefix, None)
     locked = response_run(c, device_id, f"{prefix}: lock the screen", {"action": "lock_screen"})
     if locked:
@@ -5388,9 +5387,8 @@ def win_response(c, device_id):
     the runner itself is isolated, so the 10-minute roll-back is tested on
     Linux only."""
     prefix = "r"
-    response_capabilities(c, device_id,
-                          ["heartbeat_nudge_v1", "response_end_sessions_v1", "response_block_sessions_v1",
-                           "response_lock_screen_v1", "response_message_v1", "response_isolate_v1"], [], prefix)
+    response_capabilities(c, device_id, {"nudge": True, "end_sessions": "typed", "block_sessions": "device",
+                                         "lock_screen": True, "isolate": True, "message": True}, prefix)
     response_one_shots(c, device_id, prefix, lambda: win_message(c, device_id, prefix))
     blocked = response_run(c, device_id, f"{prefix}: block new sessions", {"action": "block_sessions"}, ("done", "refused", "failed"))
     check(f"{prefix}: the device reports the block", bool(report_wait(c, device_id, lambda r: r.get("blocked") is True, 60)))
