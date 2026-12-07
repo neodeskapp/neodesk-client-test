@@ -5041,6 +5041,35 @@ def linux_wazuh(c, device_id):
 # --- device response actions (neodeskapp/neodesk-client#273) ------------
 
 RESPONSE_TARGET = 10  # seconds from the API call to the device's result
+OUTSIDE_ADDR6 = "2606:4700:4700::1111"
+
+
+def open_outside(addr, port=80):
+    """A TCP connection to a host outside every allow list, opened now;
+    None when it doesn't open (no IPv6 on the runner)."""
+    import socket
+    family = socket.AF_INET6 if ":" in addr else socket.AF_INET
+    s = socket.socket(family, socket.SOCK_STREAM)
+    s.settimeout(6)
+    try:
+        s.connect((addr, port))
+        return s
+    except OSError:
+        s.close()
+        return None
+
+
+def still_talks(sock):
+    """Whether a connection opened before still carries a request and its
+    answer."""
+    try:
+        sock.settimeout(6)
+        sock.sendall(b"HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: keep-alive\r\n\r\n")
+        return len(sock.recv(64)) > 0
+    except OSError:
+        return False
+    finally:
+        sock.close()
 
 
 def runner_address():
@@ -5475,6 +5504,13 @@ def win_response(c, device_id):
         info(f"{prefix}: {label}: the server's view of the isolation", done)
 
     def first():
+        # Connections opened before the isolation (wire format 5.2: every
+        # connection in and out except the allow list)
+        for label, sock in early:
+            if sock is None:
+                info(f"{prefix}: no {label} connection to the outside before isolating (no route)")
+                continue
+            check(f"{prefix}: isolated: a {label} connection opened before the isolation is cut", not still_talks(sock))
         check(f"{prefix}: isolated: {OUTSIDE_ADDR}:443 can't be reached", not win_reaches(OUTSIDE_ADDR, 443, 4))
         check(f"{prefix}: isolated: the NeoDesk server stays reachable", fetch(API + "/api/health", timeout=5)[0] == 200)
         check(f"{prefix}: isolated: names resolve", win_resolves(OUTSIDE_NAME))
@@ -5506,6 +5542,11 @@ def win_response(c, device_id):
 
     try:
         check(f"{prefix}: before isolating, the runner reaches {OUTSIDE_ADDR}:443", win_reaches(OUTSIDE_ADDR, 443))
+        early = [("IPv4", open_outside(OUTSIDE_ADDR)), ("IPv6", open_outside(OUTSIDE_ADDR6))]
+        for label, sock in early:
+            if sock is not None:
+                probe = open_outside(OUTSIDE_ADDR if label == "IPv4" else OUTSIDE_ADDR6)
+                check(f"{prefix}: before isolating, a {label} connection to the outside carries a request", bool(probe) and still_talks(probe))
         window("isolate", first)
         check(f"{prefix}: released: {OUTSIDE_ADDR}:443 is reachable again", win_reaches(OUTSIDE_ADDR, 443))
         window("isolate, restart the service and release on the device", restart)
