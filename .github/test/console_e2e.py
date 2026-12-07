@@ -137,6 +137,11 @@ def record(kind, name, detail=""):
     with RESULTS.open("a", encoding="utf-8") as f:
         f.write(line + "\n")
     print(line, flush=True)
+    # While the output is held for the secret scan, the log still shows how
+    # far the run got: the kind and the name, never the detail
+    if HELD is not None:
+        sys.__stdout__.write(mask(f"{kind}\t{name}") + "\n")
+        sys.__stdout__.flush()
 
 
 def check(name, ok, detail=""):
@@ -5119,7 +5124,7 @@ def still_talks(sock):
     """Whether a connection opened before still carries a request and its
     answer."""
     try:
-        sock.settimeout(6)
+        sock.settimeout(3)
         sock.sendall(b"HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: keep-alive\r\n\r\n")
         return len(sock.recv(64)) > 0
     except OSError:
@@ -5665,14 +5670,13 @@ def win_response(c, device_id):
                 info(f"{prefix}: no {label} connection to the outside before isolating (no route)")
                 continue
             check(f"{prefix}: isolated: a {label} connection opened before the isolation is cut", not still_talks(sock))
-        check(f"{prefix}: isolated: {OUTSIDE_ADDR}:443 can't be reached", not win_reaches(OUTSIDE_ADDR, 443, 4))
+        check(f"{prefix}: isolated: {OUTSIDE_ADDR}:443 can't be reached", not win_reaches(OUTSIDE_ADDR, 443, 3))
         check(f"{prefix}: isolated: the NeoDesk server stays reachable", fetch(API + "/api/health", timeout=5)[0] == 200)
         check(f"{prefix}: isolated: names resolve", win_resolves(OUTSIDE_NAME))
-        (OUT / "isolation-windows-rules.txt").write_text(
-            ps("Get-NetFirewallRule -DisplayName 'NeoDesk-isolation-*' -ErrorAction SilentlyContinue | "
-               "ForEach-Object { $r = $_; $a = $r | Get-NetFirewallAddressFilter; $p = $r | Get-NetFirewallPortFilter; "
-               "\"$($r.DisplayName) $($r.Direction) $($r.Action) $($p.Protocol) remote=$($a.RemoteAddress -join ',') rport=$($p.RemotePort -join ',') lport=$($p.LocalPort -join ',')\" }", 60),
-            encoding="utf-8")
+        # One listing (fast): the window has seconds
+        listing = run(["netsh", "advfirewall", "firewall", "show", "rule", "name=all", "verbose"], 30)[1]
+        blocks = [b for b in re.split(r"\r?\n\s*\r?\n", listing) if "NeoDesk-isolation-" in b]
+        (OUT / "isolation-windows-rules.txt").write_text("\n\n".join(blocks), encoding="utf-8")
         t0 = time.time()
         status, _, _ = response_post(c, device_id, {"action": "release"})
         gone = wait_for(lambda: not win_firewall_rules(), 15, 0.5)
