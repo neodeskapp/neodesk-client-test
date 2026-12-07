@@ -798,6 +798,16 @@ jobs:
           else
             sudo sed -i '/neodesk-fake-github/d' /etc/hosts || true
           fi
+      # The Wazuh part scans out for the agents' keys before it ends; out
+      # of a run that ended before the scan is not published
+      - name: Hold back the results of an unscanned Wazuh run
+        if: always() && matrix.part == 'linux-wazuh'
+        shell: bash
+        run: |
+          if [ ! -f out/secret-scan-done ]; then
+            find out -mindepth 1 -delete
+            echo "The run ended before its key scan; its results are not published." > out/secret-scan.txt
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
