@@ -4620,6 +4620,10 @@ def wazuh_up():
 
 def wazuh_down():
     script = WORK / "wazuh-up.sh"
+    # The manager's whole ossec.log (scanned for keys like the rest)
+    code, log = wazuh_manager_sh("cat /var/ossec/logs/ossec.log", 120)
+    if log:
+        (OUT / "wazuh-manager-ossec.log").write_text(log, encoding="utf-8")
     if script.exists():
         code, out = sh(f"bash '{script}' logs > '{OUT}/wazuh-containers.log' 2>&1; bash '{script}' stop '{WAZUH_DIR}'", 300)
         info("w: Wazuh removed", f"exit {code}")
@@ -5288,6 +5292,7 @@ def agent_gone_from_device():
 def remove_through_neodesk(c, wz, device_id, conn, agent_id, label):
     """w: the remove job uninstalls the agent NeoDesk manages, then NeoDesk
     deletes it in Wazuh."""
+    keep_agent_log(label)
     started, final = agent_action(c, device_id, conn, "remove", label, busy=("removing",))
     if not final:
         return
@@ -5378,11 +5383,23 @@ def install_agent_by_hand(url, manager, name):
         code, out = run(["msiexec.exe", "/i", str(msi), "/qn", "/norestart", f"WAZUH_MANAGER={manager}", f"WAZUH_AGENT_NAME={name}",
                          "WAZUH_PROTOCOL=udp"], 900)
         msi.unlink(missing_ok=True)
+        # This harness's own agent logs its connection and SCA in debug:
+        # "Sending summary event for file", "Connection is down, discarding
+        # message"
+        try:
+            with open(AGENT_WIN / "local_internal_options.conf", "a", encoding="ascii", newline="\r\n") as f:
+                f.write("\nwazuh_modules.debug=1\nwindows.debug=1\n")
+        except OSError as err:
+            info("w: debug logging for the agent installed by hand", repr(err))
         out2 = ps("Start-Service -Name WazuhSvc; (Get-Service -Name WazuhSvc).Status", 120)
         return (0 if code in (0, 3010) and "Running" in out2 else code or 1), out + out2
     deb = WORK / "wazuh-agent-adopt.deb"
+    # This harness's own agent logs its connection and SCA in debug before
+    # it starts: "Sending summary event for file", "Connection is down,
+    # discarding message"
     code, out = sh(f"curl -fsSL '{url}' -o '{deb}' && sudo env WAZUH_MANAGER='{manager}' WAZUH_AGENT_NAME='{name}' apt-get install -y -qq '{deb}' "
-                   "&& sudo systemctl daemon-reload && sudo systemctl enable --now wazuh-agent", 900)
+                   "&& printf '\\nwazuh_modules.debug=1\\nagent.debug=1\\n' | sudo tee -a /var/ossec/etc/local_internal_options.conf >/dev/null "
+                   "&& sudo systemctl daemon-reload && sudo systemctl enable --now wazuh-agent && sudo systemctl restart wazuh-agent", 900)
     deb.unlink(missing_ok=True)
     return code, out
 
@@ -5432,6 +5449,7 @@ def manage_hand_agent(c, wz, env, device_id, conn, manager):
           f"HTTP {status} {linked.get('code')}")
     keys_before = keys_sha()
     conf_before, _ = block_of()
+    mark = len(agent_log())
     started, final = agent_action(c, device_id, conn, "manage", "w: NeoDesk manages the agent installed by hand")
     if not final:
         return
@@ -5454,23 +5472,12 @@ def manage_hand_agent(c, wz, env, device_id, conn, manager):
     check("w: the device's report names them too", stored.get("servers") == own, stored.get("servers"))
     if WINDOWS:
         for name in ("client.keys", "ossec.conf"):
-            check(f"w: after manage {name} is for SYSTEM and Administrators only", win_only_admins(AGENT_WIN / name), win_acl(AGENT_WIN / name))
+            check(f"w: after manage {name} is for SYSTEM and Administrators only, nothing inherited", win_private(AGENT_WIN / name), win_acl(AGENT_WIN / name))
     policy = managed.get("policy") or ""
     if policy:
         # The server sends a configuration-check policy: in place and scanned
-        if WINDOWS:
-            check("w: the policy file is in the agent's folder for SYSTEM and Administrators only", win_private(AGENT_WIN / policy), win_acl(AGENT_WIN / policy))
-            check("w: NeoDesk's block names the policy", f"{AGENT_WIN / policy}</policy>" in block)
-        else:
-            rights = sh(f"sudo stat -c '%U %G %a' '/var/ossec/etc/{policy}'")[1].split()
-            check("w: the policy file is in the agent's folder with root:wazuh 0640", rights == ["root", "wazuh", "640"], rights)
-            check("w: NeoDesk's block names the policy", f"/var/ossec/etc/{policy}</policy>" in block)
-
-        summary, _ = sca_policy_listed(wz, hand_id)
-        found = [summary] if summary else []
-        check("w: the agent's configuration check lists NeoDesk's policy", bool(found), [i.get("policy_id") for i in found])
-        if not found:
-            sca_diagnostics(policy, "manage")
+        neodesk_policy_part(policy, mark, "w: the managed agent's policy")
+        wazuh_lists_policy(wz, hand_id, policy, "w: the managed agent's policy")
     elif POLICY_LIVE:
         check("w: manage placed NeoDesk's policy", False, managed.get("policy"))
     else:
@@ -5490,7 +5497,7 @@ def manage_hand_agent(c, wz, env, device_id, conn, manager):
     remove_through_neodesk(c, wz, device_id, conn, hand_id, "w: the managed agent removed")
 
 
-def rollout_manage_with_new_policy(c, conn, hand_id):
+def rollout_manage_with_new_policy(c, wz, conn, hand_id):
     """w: the rollout sends an adopted agent manage when its policy
     differs: the device's next report names the old policy, the rollout
     sends manage with the new one, which replaces the file and the
@@ -5498,6 +5505,7 @@ def rollout_manage_with_new_policy(c, conn, hand_id):
     there only)."""
     old = managed_state().get("policy") or ""
     check("w: the policy's minimum version changes again", policy_switch(c, conn, True, "1.6.2") == 200)
+    mark = len(agent_log())
     # A report newer than the device's last job
     restart_neodesk()
 
@@ -5518,6 +5526,9 @@ def rollout_manage_with_new_policy(c, conn, hand_id):
           bool(new) and policy_file(new)[0] and not policy_file(old)[0] and policy_path_in_block(new) in block and old not in block,
           f"{old} -> {new} {jobs}")
     check("w: it was a manage job", any(j[0] == "manage" for j in jobs), jobs)
+    if new:
+        neodesk_policy_part(new, mark, "w: the rollout's policy")
+        wazuh_lists_policy(wz, hand_id, new, "w: the rollout's policy")
 
 
 def upgrade_job(c, wz, env, device_id, conn, hand_id, key, version):
@@ -5575,9 +5586,9 @@ def upgrade_job(c, wz, env, device_id, conn, hand_id, key, version):
         check("w: Wazuh lists the same agent active on the new version", len(active) == 1, wz.agents(f"agents_list={hand_id}&select=id,status,version"))
         if WINDOWS:
             for name in ("client.keys", "ossec.conf"):
-                check(f"w: after the upgrade {name} is for SYSTEM and Administrators only", win_only_admins(AGENT_WIN / name), win_acl(AGENT_WIN / name))
+                check(f"w: after the upgrade {name} is for SYSTEM and Administrators only, nothing inherited", win_private(AGENT_WIN / name), win_acl(AGENT_WIN / name))
         if POLICY_LIVE and not WINDOWS:
-            rollout_manage_with_new_policy(c, conn, hand_id)
+            rollout_manage_with_new_policy(c, wz, conn, hand_id)
     finally:
         c.json("PATCH", f"/api/integrations/wazuh/connections/{conn}/rollout", {"enabled": False})
 
@@ -5624,6 +5635,8 @@ openssl x509 -req -in /tmp/s.csr -CA /tmp/ca.pem -CAkey /tmp/ca.key -CAcreateser
 rm -f /tmp/ca.key
 chown wazuh:wazuh "$d/server.key" "$d/server.crt"; chmod 0400 "$d/server.key"
 cp /tmp/ca.pem '{out_dir}/ca.pem'
+# The analysis daemon in debug: "Got summary event", "Requesting dump for policy"
+echo 'analysisd.debug=1' >> /var/ossec/etc/local_internal_options.conf
 # Agents may connect over UDP too (win-wazuh's agent installed by hand does)
 perl -0pi -e 's|(<remote>.*?<protocol>)tcp(</protocol>)|${{1}}tcp,udp${{2}}|s' /var/ossec/etc/ossec.conf
 # What the test doesn't need stays off: the vulnerability scanner fetches
@@ -5643,7 +5656,7 @@ grep -A1 -E '<vulnerability-detection>|<indexer>' /var/ossec/etc/ossec.conf | he
 
 
 def wsl_wazuh_down():
-    code, out = wsl("tail -300 /var/ossec/logs/ossec.log 2>/dev/null || true", 120)
+    code, out = wsl("cat /var/ossec/logs/ossec.log 2>/dev/null || true", 300)
     (OUT / "wazuh-manager-ossec.log").write_text(out, encoding="utf-8")
     # The manager is left running: wazuh-control stop and wsl --shutdown
     # hang under WSL1 on GitHub's runners, and the runner is lost about ten
@@ -5653,17 +5666,6 @@ def wsl_wazuh_down():
 def win_acl(path):
     return ps(f"$a = Get-Acl -LiteralPath '{path}'; \"$($a.Owner) protected=$($a.AreAccessRulesProtected) \" + "
               "(($a.Access | ForEach-Object { \"$($_.IdentityReference.Value):$($_.FileSystemRights)\" }) -join ',')")
-
-
-def win_only_admins(path):
-    """Whether only SYSTEM and Administrators have rights on the file,
-    inherited or not."""
-    acl = win_acl(path)
-    if " protected=" not in acl:
-        return False
-    rest = acl.split(" protected=", 1)[1].split(" ", 1)
-    who = {e.split(":", 1)[0] for e in (rest[1] if len(rest) > 1 else "").split(",") if ":" in e}
-    return bool(who) and who <= {"NT AUTHORITY\\SYSTEM", "BUILTIN\\Administrators"}
 
 
 def agent_files_now():
@@ -5844,42 +5846,83 @@ def policy_path_in_block(name):
     return (f"{AGENT_WIN / name}</policy>" if WINDOWS else f"/var/ossec/etc/{name}</policy>")
 
 
-def sca_policy_listed(wz, agent_id, name_hint=""):
-    """The agent's configuration-check results for NeoDesk's policy once
-    Wazuh has them: (summary, checks)."""
-    # The manager stores the summary first and the checks after it, and
-    # can take minutes for both: wait until it has all of them
+def agent_log():
+    """The agent's whole ossec.log."""
+    if WINDOWS:
+        try:
+            return (AGENT_WIN / "ossec.log").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+    return sh("sudo cat /var/ossec/logs/ossec.log 2>/dev/null")[1]
+
+
+def keep_agent_log(label):
+    """The agent's whole ossec.log with the results (scanned for keys)."""
+    log = agent_log()
+    if log:
+        (OUT / f"wazuh-agent-ossec-{re.sub(r'[^a-z0-9]+', '-', label.lower()).strip('-')}.log").write_text(log, encoding="utf-8")
+
+
+def restart_agent():
+    if WINDOWS:
+        ps("Restart-Service -Name WazuhSvc -Force", 180)
+    else:
+        sh("sudo systemctl restart wazuh-agent", 180)
+
+
+def policy_full_path(name):
+    return str(AGENT_WIN / name) if WINDOWS else f"/var/ossec/etc/{name}"
+
+
+def neodesk_policy_part(name, mark, label):
+    """NeoDesk's part, strictly: the file with its rights, the block's line
+    and the agent's own evaluation of the policy after the job's restart
+    (in the agent's log after `mark`)."""
+    there, rights = policy_file(name)
+    check(f"{label}: the policy file is in the agent's folder with NeoDesk's rights", there and rights, f"{name} {there} {rights}")
+    _, block = block_of()
+    check(f"{label}: NeoDesk's block names the policy by its full path", policy_path_in_block(name) in block, block[-300:])
+    needle = f"Evaluation finished for policy '{policy_full_path(name)}'"
+    seen = wait_for(lambda: needle in agent_log()[mark:], 240, 10)
+    check(f"{label}: the agent evaluated the policy after the job's restart", bool(seen), needle)
+
+
+def sca_listing(wz, agent_id):
+    """Wazuh's whole SCA listing of an agent, CIS included, with each
+    policy's file hash and end of scan."""
+    items = wz.call("GET", f"/sca/{agent_id}")["data"]["affected_items"]
+    return [{k: i.get(k) for k in ("policy_id", "hash_file", "end_scan", "total_checks", "pass", "fail", "invalid")} for i in items]
+
+
+def wazuh_lists_policy(wz, agent_id, name, label):
+    """Wazuh's listing of the policy file NeoDesk placed (by its hash when
+    Wazuh gives one), with all its checks. Wazuh 4.14 sometimes doesn't
+    store the summary an agent sends right after a restart (W99): on a
+    miss the whole listing is printed, the agent restarted once, and the
+    check fails only if the policy is still missing; the first miss is
+    reported on its own line. Gives (summary, checks)."""
+    sha = hashlib.sha256(agent_file(name)).hexdigest()
+
     def scanned():
         items = wz.call("GET", f"/sca/{agent_id}")["data"]["affected_items"]
-        mine = [i for i in items if str(i.get("policy_id", "")).startswith("neodesk")]
+        mine = [i for i in items if str(i.get("policy_id", "")).startswith("neodesk") and (not i.get("hash_file") or i.get("hash_file") == sha)]
         if not mine or not mine[0].get("total_checks"):
             return None
         checks = wz.call("GET", f"/sca/{agent_id}/checks/{mine[0].get('policy_id')}?limit=500")["data"]["affected_items"]
         return (mine[0], checks) if len(checks) >= mine[0]["total_checks"] else None
     found = wait_for(scanned, 600, 15)
-    if found:
-        return found
-    items = wz.call("GET", f"/sca/{agent_id}")["data"]["affected_items"]
-    mine = [i for i in items if str(i.get("policy_id", "")).startswith("neodesk")]
-    return (mine[0] if mine else {}), []
-
-
-def sca_diagnostics(name, label):
-    """When Wazuh lists no NeoDesk policy: the agent's own lines about SCA
-    and the policy's text, published with the results (the text holds the
-    installation's servers and public key, nothing secret)."""
-    if WINDOWS:
-        try:
-            log = (AGENT_WIN / "ossec.log").read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            log = ""
-        text = agent_file(name).decode("utf-8", "replace") if name else ""
-    else:
-        log = sh("sudo cat /var/ossec/logs/ossec.log")[1]
-        text = sh(f"sudo cat '/var/ossec/etc/{name}'")[1] if name else ""
-    lines = [l for l in log.splitlines() if re.search(r"sca|neodesk-client|policy", l, re.I)]
-    (OUT / f"sca-{label}.log").write_text("\n".join(lines[-80:]) + "\n\n" + text, encoding="utf-8")
-    info(f"w: the agent's SCA lines ({label})", " | ".join(lines[-6:]))
+    if not found:
+        first = sca_listing(wz, agent_id)
+        info(f"{label}: Wazuh's SCA listing of the agent after the wait", first)
+        restart_agent()
+        found = wait_for(scanned, 600, 15)
+        if found:
+            info(f"{label}: Wazuh listed the policy only after an agent restart",
+                 json.dumps({"policy": name, "sha256": sha, "before": first, "after": sca_listing(wz, agent_id)}))
+    summary, checks = found or ({}, [])
+    check(f"{label}: Wazuh lists NeoDesk's policy with all its checks, none invalid", bool(summary) and summary.get("invalid") == 0,
+          {k: summary.get(k) for k in ("policy_id", "hash_file", "total_checks", "pass", "fail", "invalid")} if summary else sca_listing(wz, agent_id))
+    return summary, checks
 
 
 def live_policy(c, wz, device_id, conn, agent_id, manager, on_start):
@@ -5895,21 +5938,13 @@ def live_policy(c, wz, device_id, conn, agent_id, manager, on_start):
     name = managed.get("policy") or ""
     if not check("w: the install placed NeoDesk's policy", re.fullmatch(r"neodesk-client-[0-9a-f]{8}\.yml", name) is not None, name):
         return
-    there, rights = policy_file(name)
-    check("w: the policy file is in the agent's folder with NeoDesk's rights", there and rights, f"{there} {rights}")
-    _, block = block_of()
-    check("w: NeoDesk's block names the policy by its full path", policy_path_in_block(name) in block, block[-300:])
-    rows = server_rows("SELECT CAST(payload AS TEXT) FROM device_telemetry_snapshots WHERE device_id = ? AND kind = 'wazuh_agent'", device_id)
-    summary, checks = sca_policy_listed(wz, agent_id)
-    check("w: the agent's configuration check lists NeoDesk's policy with its checks, none invalid",
-          bool(summary) and len(checks) == summary.get("total_checks") and summary.get("invalid") == 0,
-          {k: summary.get(k) for k in ("policy_id", "total_checks", "pass", "fail", "invalid")})
+    neodesk_policy_part(name, 0, "w: the install's policy")
+    summary, checks = wazuh_lists_policy(wz, agent_id, name, "w: the install's policy")
     info("w: the policy's checks", [(ch.get("id"), ch.get("result"), ch.get("reason") or "", ch.get("title")) for ch in checks][:20])
-    if not summary:
-        sca_diagnostics(name, "install")
     # A changed policy (another minimum version) replaces the old file. On
     # Windows the policy has no version check, so its text stays the same
     check("w: the policy's minimum version changes", policy_switch(c, conn, True, "1.6.1") == 200)
+    mark = len(agent_log())
     final, _ = wazuh_install(c, device_id, conn, manager, "w: an install with the changed policy", on_start)
     new = managed_state().get("policy") or ""
     if WINDOWS:
@@ -5919,6 +5954,9 @@ def live_policy(c, wz, device_id, conn, agent_id, manager, on_start):
         check("w: the changed policy has another name, in place, and the old file is gone",
               final.get("state") in ("installed", "connected") and new and new != name and policy_file(new)[0] and not policy_file(name)[0],
               f"{final.get('state')} {final.get('code')} {name} -> {new}")
+        if new and new != name:
+            neodesk_policy_part(new, mark, "w: the changed policy")
+            wazuh_lists_policy(wz, agent_id, new, "w: the changed policy")
     # The policy switched off: the next job takes the file and the block's line away
     check("w: the policy is switched off", policy_switch(c, conn, False) == 200)
     final, _ = wazuh_install(c, device_id, conn, manager, "w: an install with the policy off", on_start)
@@ -5949,6 +5987,15 @@ def linux_wazuh(c, device_id):
     if not env:
         return
     try:
+        # The manager's analysis daemon in debug: "Got summary event",
+        # "Requesting dump for policy"
+        # (wazuh-control exits 1 while a daemon is still coming up: the
+        # API answering is what counts)
+        code, out = wazuh_manager_sh("printf '\\nanalysisd.debug=1\\n' >> /var/ossec/etc/local_internal_options.conf && "
+                                     "(/var/ossec/bin/wazuh-control restart >/dev/null 2>&1; true)", 300)
+        time.sleep(20)
+        up = wait_for(lambda: WazuhAdmin(env).call("GET", "/")["data"].get("api_version"), 300, 10)
+        check("w: the manager runs again with its analysis daemon in debug", code == 0 and bool(up), out.strip()[-200:])
         manager = env["WAZUH_API_URL"].split("//", 1)[1].rsplit(":", 1)[0]
         # The agents sync is off for a new connection (neodeskapp/neodesk#965);
         # connected, the link's proof and the suggestions all come from it
