@@ -5232,6 +5232,20 @@ def report_of(c, device_id):
     return ((response_state(c, device_id).get("state") or {}).get("report")) or {}
 
 
+def local_release_seen(c, device_id):
+    """The device's report says released_by local_admin, or the server
+    recorded that report: the field lasts only until the device applies the
+    server's next revision, which the server sends at once."""
+    report = report_of(c, device_id) or {}
+    if report.get("released_by") == "local_admin":
+        return report
+    # The server writes it to the device's activity (its audit log)
+    _, answer = c.json("GET", f"/api/devices/{device_id}/activity")
+    if "released_by=local_admin" in json.dumps(answer):
+        return {"activity": "released_by=local_admin"}
+    return None
+
+
 def report_wait(c, device_id, test, seconds=90, every=1):
     return wait_for(lambda: (lambda r: r if r and test(r) else None)(report_of(c, device_id)), seconds, every)
 
@@ -5617,8 +5631,8 @@ def linux_response(c, device_id):
     code, out = linux_ns("neodesk --release-response", 60)
     check(f"{prefix}: neodesk --release-response as root releases", code == 0 and "Released" in out, out.strip()[-200:])
     check(f"{prefix}: released locally: NeoDesk's table is gone", "policy drop" not in ns_table())
-    report = report_wait(c, device_id, lambda r: r.get("released_by") == "local_admin", 120, 3)
-    check(f"{prefix}: the device reports released_by local_admin", bool(report), report_of(c, device_id))
+    report = wait_for(lambda: local_release_seen(c, device_id), 120, 3)
+    check(f"{prefix}: the device reports released_by local_admin", bool(report), report or report_of(c, device_id))
     audit = wait_for(lambda: "client.response.released" in sh(f"sudo cat {LINUX_AUDIT} 2>/dev/null")[1], 30, 2)
     check(f"{prefix}: the local release is in the device audit file", bool(audit))
 
@@ -5766,8 +5780,8 @@ def win_response(c, device_id):
         window("isolate", first)
         check(f"{prefix}: released: {OUTSIDE_ADDR}:443 is reachable again", win_reaches(OUTSIDE_ADDR, 443))
         window("isolate, restart the service and release on the device", restart)
-        check(f"{prefix}: the device reports released_by local_admin",
-              bool(report_wait(c, device_id, lambda r: r.get("released_by") == "local_admin", 60, 3)), report_of(c, device_id))
+        seen = wait_for(lambda: local_release_seen(c, device_id), 60, 3)
+        check(f"{prefix}: the device reports released_by local_admin", bool(seen), seen or report_of(c, device_id))
     finally:
         win_cleanup()
     # Lock last: the runner's session stays locked
