@@ -5896,11 +5896,14 @@ def sca_listing(wz, agent_id):
 
 def wazuh_lists_policy(wz, agent_id, name, label):
     """Wazuh's listing of the policy file NeoDesk placed (by its hash when
-    Wazuh gives one), with all its checks. Wazuh 4.14 sometimes doesn't
-    store the summary an agent sends right after a restart (W99): on a
-    miss the whole listing is printed, the agent restarted once, and the
-    check fails only if the policy is still missing; the first miss is
-    reported on its own line. Gives (summary, checks)."""
+    Wazuh gives one), with all its checks. Right after a start the agent's
+    event buffer is often full and can drop the policy's results, and a
+    dump the manager asks for is lost when the agent reloads for the
+    shared configuration (W99): on a miss the whole listing, the checks
+    Wazuh lists and the agent's buffer lines are printed, the agent
+    restarted once, and the check fails only if the policy is still
+    missing; the first miss is reported on its own line. Gives (summary,
+    checks)."""
     sha = hashlib.sha256(agent_file(name)).hexdigest()
 
     def scanned():
@@ -5914,6 +5917,10 @@ def wazuh_lists_policy(wz, agent_id, name, label):
     if not found:
         first = sca_listing(wz, agent_id)
         info(f"{label}: Wazuh's SCA listing of the agent after the wait", first)
+        listed = {i["policy_id"]: len(wz.call("GET", f"/sca/{agent_id}/checks/{i['policy_id']}?limit=500")["data"]["affected_items"])
+                  for i in first if str(i.get("policy_id") or "").startswith("neodesk")}
+        info(f"{label}: the checks Wazuh lists for NeoDesk's policy", listed)
+        info(f"{label}: the agent's buffer and reload lines", [l for l in agent_log().splitlines() if re.search(r"Agent buffer|reloading", l)][-20:])
         restart_agent()
         found = wait_for(scanned, 600, 15)
         if found:
