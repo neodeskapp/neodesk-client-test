@@ -5239,10 +5239,12 @@ def local_release_seen(c, device_id):
     report = report_of(c, device_id) or {}
     if report.get("released_by") == "local_admin":
         return report
-    # The server writes it to the device's activity (its audit log)
-    _, answer = c.json("GET", f"/api/devices/{device_id}/activity")
-    if "released_by=local_admin" in json.dumps(answer):
-        return {"activity": "released_by=local_admin"}
+    # The server writes it to the console's audit log
+    _, answer = c.json("GET", "/api/settings/audit?limit=200")
+    for row in (answer or {}).get("data") or []:
+        text = json.dumps(row)
+        if device_id in text and "released_by=local_admin" in text:
+            return row
     return None
 
 
