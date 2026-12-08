@@ -5466,10 +5466,8 @@ def manage_hand_agent(c, wz, env, device_id, conn, manager):
             check("w: the policy file is in the agent's folder with root:wazuh 0640", rights == ["root", "wazuh", "640"], rights)
             check("w: NeoDesk's block names the policy", f"/var/ossec/etc/{policy}</policy>" in block)
 
-        def scanned():
-            items = wz.call("GET", f"/sca/{hand_id}")["data"]["affected_items"]
-            return [i for i in items if str(i.get("policy_id", "")).startswith("neodesk")]
-        found = wait_for(scanned, 300, 15) or []
+        summary, _ = sca_policy_listed(wz, hand_id)
+        found = [summary] if summary else []
         check("w: the agent's configuration check lists NeoDesk's policy", bool(found), [i.get("policy_id") for i in found])
         if not found:
             sca_diagnostics(policy, "manage")
@@ -5849,15 +5847,21 @@ def policy_path_in_block(name):
 def sca_policy_listed(wz, agent_id, name_hint=""):
     """The agent's configuration-check results for NeoDesk's policy once
     Wazuh has them: (summary, checks)."""
+    # The manager stores the summary first and the checks after it, and
+    # can take minutes for both: wait until it has all of them
     def scanned():
         items = wz.call("GET", f"/sca/{agent_id}")["data"]["affected_items"]
         mine = [i for i in items if str(i.get("policy_id", "")).startswith("neodesk")]
-        return mine[0] if mine and (mine[0].get("total_checks") or 0) > 0 else None
-    summary = wait_for(scanned, 420, 15) or {}
-    checks = []
-    if summary:
-        checks = wz.call("GET", f"/sca/{agent_id}/checks/{summary.get('policy_id')}?limit=500")["data"]["affected_items"]
-    return summary, checks
+        if not mine or not mine[0].get("total_checks"):
+            return None
+        checks = wz.call("GET", f"/sca/{agent_id}/checks/{mine[0].get('policy_id')}?limit=500")["data"]["affected_items"]
+        return (mine[0], checks) if len(checks) >= mine[0]["total_checks"] else None
+    found = wait_for(scanned, 600, 15)
+    if found:
+        return found
+    items = wz.call("GET", f"/sca/{agent_id}")["data"]["affected_items"]
+    mine = [i for i in items if str(i.get("policy_id", "")).startswith("neodesk")]
+    return (mine[0] if mine else {}), []
 
 
 def sca_diagnostics(name, label):
