@@ -733,7 +733,7 @@ jobs:
             ls kx-new | head -20; ls kx-old
           fi
       - name: NeoDesk Headless of desktop_run, for the rules, Wazuh and response parts
-        if: endsWith(matrix.part, '-rules') || matrix.part == 'linux-wazuh' || endsWith(matrix.part, '-response')
+        if: endsWith(matrix.part, '-rules') || endsWith(matrix.part, '-wazuh') || endsWith(matrix.part, '-response')
         shell: bash
         run: |
           set -euo pipefail
@@ -741,6 +741,15 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then os=windows-x86_64; fi
           gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n "neodesk-headless-$os" -D run-headless
           ls run-headless
+      # win-wazuh runs its Wazuh manager under WSL1: Windows runners run no
+      # Linux containers and have no nested virtualization for WSL2
+      - name: WSL1 for the Wazuh manager
+        if: matrix.part == 'win-wazuh'
+        uses: Vampire/setup-wsl@v5
+        with:
+          distribution: Ubuntu-22.04
+          wsl-version: 1
+          additional-packages: curl ca-certificates openssl gnupg lsb-release debconf adduser procps python3
       - name: Tools
         shell: bash
         run: |
@@ -834,7 +843,7 @@ jobs:
       # The Wazuh part scans out for the agents' keys before it ends; out
       # of a run that ended before the scan is not published
       - name: Hold back the results of an unscanned Wazuh run
-        if: always() && matrix.part == 'linux-wazuh'
+        if: always() && endsWith(matrix.part, '-wazuh')
         shell: bash
         run: |
           if [ ! -f out/secret-scan-done ]; then
