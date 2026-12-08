@@ -631,7 +631,7 @@ jobs:
         include: ${{ fromJSON(inputs.console_matrix) }}
     name: console ${{ matrix.part }} ${{ matrix.mode }} ${{ matrix.n }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ endsWith(matrix.part, 'update-embedded') && 330 || 60 }}
+    timeout-minutes: ${{ endsWith(matrix.part, 'update-embedded') && 330 || endsWith(matrix.part, '-wazuh') && 90 || 60 }}
     permissions:
       contents: read
       actions: write
