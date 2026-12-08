@@ -5407,6 +5407,17 @@ def manage_hand_agent(c, wz, env, device_id, conn, manager):
         return
     hand_id = listed[0]["id"]
     key = remember_key(wz, hand_id)
+    if WINDOWS:
+        # NeoDesk's install over an agent someone else installed changes
+        # nothing on the device (linux-wazuh checks this in hand_agent);
+        # before the device reports the agent, or the server refuses it
+        # itself
+        before = agent_files_now()
+        final, _ = wazuh_install(c, device_id, conn, manager, "w: NeoDesk's install over the agent installed by hand",
+                                 lambda s: remember_key(wz, s["agent_id"]))
+        check("w: NeoDesk's install leaves an agent it didn't install alone", final.get("state") == "unmanaged" and final.get("code") == "agent_not_managed",
+              f"{final.get('state')} {final.get('code')}")
+        check("w: its configuration and key are unchanged", agent_files_now() == before)
     # The device reports the agent with its next hourly inventory, which a
     # start of the service sends at once
     restart_neodesk()
@@ -5416,15 +5427,6 @@ def manage_hand_agent(c, wz, env, device_id, conn, manager):
         return rows and json.loads(rows[0][0]).get("agent_id") == hand_id
     check("w: the device reports the agent installed by hand", bool(wait_for(reported, 300, 10)))
     c.json("POST", f"/api/integrations/wazuh/connections/{conn}/sync", {})
-    if WINDOWS:
-        # NeoDesk's install over an agent someone else installed changes
-        # nothing on the device (linux-wazuh checks this in hand_agent)
-        before = agent_files_now()
-        final, _ = wazuh_install(c, device_id, conn, manager, "w: NeoDesk's install over the agent installed by hand",
-                                 lambda s: remember_key(wz, s["agent_id"]))
-        check("w: NeoDesk's install leaves an agent it didn't install alone", final.get("state") == "unmanaged" and final.get("code") == "agent_not_managed",
-              f"{final.get('state')} {final.get('code')}")
-        check("w: its configuration and key are unchanged", agent_files_now() == before)
     status, linked = c.json("PUT", f"/api/integrations/wazuh/connections/{conn}/agents/{hand_id}/link", {"device_id": device_id})
     check("w: a person links the agent to the device", status == 200 and (linked.get("data") or {}).get("device_id") == device_id,
           f"HTTP {status} {linked.get('code')}")
@@ -5469,6 +5471,8 @@ def manage_hand_agent(c, wz, env, device_id, conn, manager):
             return [i for i in items if str(i.get("policy_id", "")).startswith("neodesk")]
         found = wait_for(scanned, 300, 15) or []
         check("w: the agent's configuration check lists NeoDesk's policy", bool(found), [i.get("policy_id") for i in found])
+        if not found:
+            sca_diagnostics(policy, "manage")
     elif POLICY_LIVE:
         check("w: manage placed NeoDesk's policy", False, managed.get("policy"))
     else:
@@ -5486,6 +5490,36 @@ def manage_hand_agent(c, wz, env, device_id, conn, manager):
 
     upgrade_job(c, wz, env, device_id, conn, hand_id, key, version)
     remove_through_neodesk(c, wz, device_id, conn, hand_id, "w: the managed agent removed")
+
+
+def rollout_manage_with_new_policy(c, conn, hand_id):
+    """w: the rollout sends an adopted agent manage when its policy
+    differs: the device's next report names the old policy, the rollout
+    sends manage with the new one, which replaces the file and the
+    block's line (Linux: the minimum version changes the policy's text
+    there only)."""
+    old = managed_state().get("policy") or ""
+    check("w: the policy's minimum version changes again", policy_switch(c, conn, True, "1.6.2") == 200)
+    # A report newer than the device's last job
+    restart_neodesk()
+
+    def replaced():
+        import sqlite3
+        db = sqlite3.connect(str(SRV / "db.sqlite3"), timeout=30)
+        try:
+            db.execute("UPDATE wazuh_rollouts SET last_run_ms = 0 WHERE connection_id = ?", (conn,))
+            db.commit()
+        finally:
+            db.close()
+        now = managed_state().get("policy") or ""
+        return now if now and now != old else None
+    new = wait_for(replaced, 900, 60) or ""
+    jobs = server_rows("SELECT action, state FROM wazuh_agent_jobs WHERE connection_id = ? AND agent_id = ?", conn, hand_id)
+    _, block = block_of()
+    check("w: the rollout's manage put the new policy in place and took the old one away",
+          bool(new) and policy_file(new)[0] and not policy_file(old)[0] and policy_path_in_block(new) in block and old not in block,
+          f"{old} -> {new} {jobs}")
+    check("w: it was a manage job", any(j[0] == "manage" for j in jobs), jobs)
 
 
 def upgrade_job(c, wz, env, device_id, conn, hand_id, key, version):
@@ -5522,7 +5556,11 @@ def upgrade_job(c, wz, env, device_id, conn, hand_id, key, version):
         check(f"w: the upgrade job installs {WAZUH_VERSION} over the agent {version}", bool(done), agent_version_on_device())
         rows = server_rows("SELECT state, code, tries FROM wazuh_upgrades WHERE connection_id = ? AND agent_id = ?", conn, hand_id)
         check("w: Wazuh's own upgrade failed", bool(rows) and rows[0][0] == "failed", rows)
-        jobs = server_rows("SELECT action, state, task_id FROM wazuh_agent_jobs WHERE connection_id = ? AND agent_id = ?", conn, hand_id)
+        def upgrade_ended():
+            jobs = server_rows("SELECT action, state, task_id FROM wazuh_agent_jobs WHERE connection_id = ? AND agent_id = ?", conn, hand_id)
+            ended = [j for j in jobs if j[0] == "upgrade" and j[1] not in ("installing", "reserved", "registered")]
+            return ended or None
+        jobs = wait_for(upgrade_ended, 300, 10) or server_rows("SELECT action, state, task_id FROM wazuh_agent_jobs WHERE connection_id = ? AND agent_id = ?", conn, hand_id)
         task = next((j for j in jobs if j[0] == "upgrade"), None)
         output = fleet_output(c, task[2]) if task else ""
         check("w: NeoDesk's upgrade job did the upgrade", bool(task) and task[1] in ("installed", "connected") and "was upgraded" in output,
@@ -5540,6 +5578,8 @@ def upgrade_job(c, wz, env, device_id, conn, hand_id, key, version):
         if WINDOWS:
             for name in ("client.keys", "ossec.conf"):
                 check(f"w: after the upgrade {name} is for SYSTEM and Administrators only", win_only_admins(AGENT_WIN / name), win_acl(AGENT_WIN / name))
+        if POLICY_LIVE and not WINDOWS:
+            rollout_manage_with_new_policy(c, conn, hand_id)
     finally:
         c.json("PATCH", f"/api/integrations/wazuh/connections/{conn}/rollout", {"enabled": False})
 
@@ -5820,6 +5860,24 @@ def sca_policy_listed(wz, agent_id, name_hint=""):
     return summary, checks
 
 
+def sca_diagnostics(name, label):
+    """When Wazuh lists no NeoDesk policy: the agent's own lines about SCA
+    and the policy's text, published with the results (the text holds the
+    installation's servers and public key, nothing secret)."""
+    if WINDOWS:
+        try:
+            log = (AGENT_WIN / "ossec.log").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            log = ""
+        text = agent_file(name).decode("utf-8", "replace") if name else ""
+    else:
+        log = sh("sudo cat /var/ossec/logs/ossec.log")[1]
+        text = sh(f"sudo cat '/var/ossec/etc/{name}'")[1] if name else ""
+    lines = [l for l in log.splitlines() if re.search(r"sca|neodesk-client|policy", l, re.I)]
+    (OUT / f"sca-{label}.log").write_text("\n".join(lines[-80:]) + "\n\n" + text, encoding="utf-8")
+    info(f"w: the agent's SCA lines ({label})", " | ".join(lines[-6:]))
+
+
 def live_policy(c, wz, device_id, conn, agent_id, manager, on_start):
     """w: NeoDesk's configuration-check policy on the agent NeoDesk
     installed (neodeskapp/neodesk#995): in place with its rights, named in
@@ -5842,14 +5900,21 @@ def live_policy(c, wz, device_id, conn, agent_id, manager, on_start):
     check("w: the agent's configuration check lists NeoDesk's policy with its checks, none invalid",
           bool(summary) and len(checks) == summary.get("total_checks") and summary.get("invalid") == 0,
           {k: summary.get(k) for k in ("policy_id", "total_checks", "pass", "fail", "invalid")})
-    info("w: the policy's checks", [(ch.get("id"), ch.get("result"), ch.get("title")) for ch in checks][:20])
-    # A changed policy (another minimum version) replaces the old file
+    info("w: the policy's checks", [(ch.get("id"), ch.get("result"), ch.get("reason") or "", ch.get("title")) for ch in checks][:20])
+    if not summary:
+        sca_diagnostics(name, "install")
+    # A changed policy (another minimum version) replaces the old file. On
+    # Windows the policy has no version check, so its text stays the same
     check("w: the policy's minimum version changes", policy_switch(c, conn, True, "1.6.1") == 200)
     final, _ = wazuh_install(c, device_id, conn, manager, "w: an install with the changed policy", on_start)
     new = managed_state().get("policy") or ""
-    check("w: the changed policy has another name, in place, and the old file is gone",
-          final.get("state") in ("installed", "connected") and new and new != name and policy_file(new)[0] and not policy_file(name)[0],
-          f"{final.get('state')} {final.get('code')} {name} -> {new}")
+    if WINDOWS:
+        check("w: on Windows the minimum version doesn't change the policy", final.get("state") in ("installed", "connected") and new == name,
+              f"{final.get('state')} {final.get('code')} {name} -> {new}")
+    else:
+        check("w: the changed policy has another name, in place, and the old file is gone",
+              final.get("state") in ("installed", "connected") and new and new != name and policy_file(new)[0] and not policy_file(name)[0],
+              f"{final.get('state')} {final.get('code')} {name} -> {new}")
     # The policy switched off: the next job takes the file and the block's line away
     check("w: the policy is switched off", policy_switch(c, conn, False) == 200)
     final, _ = wazuh_install(c, device_id, conn, manager, "w: an install with the policy off", on_start)
