@@ -4634,15 +4634,23 @@ class WazuhAdmin:
         self.token = ""
 
     def call(self, method, path):
-        if not self.token:
-            auth = base64.b64encode(f"{self.env['WAZUH_API_ADMIN_USER']}:{self.env['WAZUH_API_ADMIN_PASSWORD']}".encode()).decode()
-            req = urllib.request.Request(self.env["WAZUH_API_URL"] + "/security/user/authenticate?raw=true", method="POST",
-                                         headers={"Authorization": "Basic " + auth})
-            with urllib.request.urlopen(req, context=self.ctx, timeout=60) as resp:
-                self.token = resp.read().decode()
-        req = urllib.request.Request(self.env["WAZUH_API_URL"] + path, method=method, headers={"Authorization": "Bearer " + self.token})
-        with urllib.request.urlopen(req, context=self.ctx, timeout=60) as resp:
-            return json.loads(resp.read().decode())
+        # Wazuh's token lasts 15 minutes and a restart of the manager ends
+        # it: sign in again once on 401
+        for attempt in (0, 1):
+            if not self.token:
+                auth = base64.b64encode(f"{self.env['WAZUH_API_ADMIN_USER']}:{self.env['WAZUH_API_ADMIN_PASSWORD']}".encode()).decode()
+                req = urllib.request.Request(self.env["WAZUH_API_URL"] + "/security/user/authenticate?raw=true", method="POST",
+                                             headers={"Authorization": "Basic " + auth})
+                with urllib.request.urlopen(req, context=self.ctx, timeout=60) as resp:
+                    self.token = resp.read().decode()
+            req = urllib.request.Request(self.env["WAZUH_API_URL"] + path, method=method, headers={"Authorization": "Bearer " + self.token})
+            try:
+                with urllib.request.urlopen(req, context=self.ctx, timeout=60) as resp:
+                    return json.loads(resp.read().decode())
+            except urllib.error.HTTPError as e:
+                if e.code != 401 or attempt:
+                    raise
+                self.token = ""
 
     def agents(self, query):
         return self.call("GET", "/agents?" + query)["data"]["affected_items"]
