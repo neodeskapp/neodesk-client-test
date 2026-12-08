@@ -5071,6 +5071,22 @@ def headless_session(device_id, password, label, mark):
     return new
 
 
+def refused_line(new, pos, agent_id, base, what):
+    """When Headless refused a session: the refusal's reason and route, and
+    the device's refusal rule on its own agent, from the audit file."""
+    refused = [l for l in new if audit_type(l) == "client.session.refused"]
+    if not refused:
+        return
+    neo = refused[0]["neodesk"]
+    session = neo.get("session") or {}
+    info(f"w: {what} was refused", {"reason": neo["event"].get("reason"), "route": session.get("route"),
+                                    "rendezvous_server": session.get("rendezvous_server"), "kind": session.get("kind")})
+    alert = alerts_since(pos, agent_id, base + 96)
+    check(f"w: the manager raises rule {base + 96} for {what}'s refusal on the device's own agent {agent_id}, from the audit file",
+          bool(alert) and (alert.get("decoder") or {}).get("name") == "neodesk-device" and alert.get("location", "").endswith(LINUX_AUDIT),
+          f"{(alert.get('decoder') or {}).get('name')} {alert.get('location')}" if alert else f"no alert of {base + 96} on {agent_id}")
+
+
 def wazuh_audit_file(c, wz, device_id, conn, agent_id):
     """w: the device audit file switched on through the Wazuh connection
     (neodeskapp/neodesk#988, #990, #994 and the switch on top): the pack
@@ -5139,9 +5155,13 @@ def wazuh_audit_file(c, wz, device_id, conn, agent_id):
     pw.chmod(0o600)
     code, _ = sh(f"sudo sh -c 'neodesk --password \"$(cat {shlex.quote(str(pw))})\"' >/dev/null 2>&1", 60)
     info("w: Headless has a permanent password", f"exit {code}")
+    # Sessions with the permanent password, as the unattended access docs set them
+    for option, value in (("approve-mode", "password"), ("verification-method", "use-permanent-password")):
+        info(f"w: neodesk --option {option} {value}", sh(f"sudo neodesk --option {option} {value}")[1].strip()[-200:])
     pos, mark = alerts_size(), len(audit_lines_linux())
     new = headless_session(device_id, password, "wazuh-session-1", mark)
     started = [l for l in new if audit_type(l) == "client.session.started"]
+    refused_line(new, pos, agent_id, base, "the first session")
     if check("w: the session's start is in the device audit file", bool(started), [audit_type(l) for l in new]):
         session = started[0]["neodesk"].get("session") or {}
         info("w: the session's line", {k: session.get(k) for k in ("route", "rendezvous_server", "relay_server", "kind", "auth")})
@@ -5170,6 +5190,7 @@ def wazuh_audit_file(c, wz, device_id, conn, agent_id):
         pos, mark = alerts_size(), len(audit_lines_linux())
         new = headless_session(device_id, password, "wazuh-session-2", mark)
         started = [l for l in new if audit_type(l) == "client.session.started"]
+        refused_line(new, pos, agent_id, base, "the second session")
         if check("w: the second session's start is in the device audit file", bool(started), [audit_type(l) for l in new]):
             route = (started[0]["neodesk"].get("session") or {}).get("route")
             rule = base + (917 if route == "direct" else 908)
