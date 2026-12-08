@@ -745,7 +745,7 @@ jobs:
       # Linux containers and have no nested virtualization for WSL2
       - name: WSL1 for the Wazuh manager
         if: matrix.part == 'win-wazuh'
-        uses: Vampire/setup-wsl@3b46b44374d5d0ae94654c45d114a3ed7a0e07a8 # v5
+        uses: Vampire/setup-wsl@3b46b44374d5d0ae94654c45d114a3ed7a0e07a8 # v5.0.1
         with:
           distribution: Ubuntu-22.04
           wsl-version: 1
