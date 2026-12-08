@@ -5126,17 +5126,28 @@ def open_outside(addr, port=80):
         return None
 
 
-def still_talks(sock):
-    """Whether a connection opened before still carries a request and its
-    answer."""
+def exchange(sock, timeout=4):
+    """Sends a request on the connection and reads its answer whole (the
+    head of a HEAD request): "answer", "closed" for an orderly close by
+    the far end, "reset", or "timeout" when nothing comes."""
+    import socket
+    sock.settimeout(timeout)
     try:
-        sock.settimeout(3)
         sock.sendall(b"HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: keep-alive\r\n\r\n")
-        return len(sock.recv(64)) > 0
-    except OSError:
-        return False
-    finally:
-        sock.close()
+        got = b""
+        while b"\r\n\r\n" not in got:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return "closed" if not got else "answer"
+            got += chunk
+        return "answer"
+    except socket.timeout:
+        return "timeout"
+    except (ConnectionResetError, ConnectionAbortedError):
+        return "reset"
+    except OSError as err:
+        # WinError 10060/10053/10054 and their kin: the firewall dropped it
+        return "timeout" if "timed out" in str(err).lower() else "reset"
 
 
 def runner_address():
@@ -5274,19 +5285,28 @@ def response_one_shots(c, device_id, prefix, message, set_password):
     # remote-desktop session, which Headless doesn't keep. What it proves
     # here is the refusal path; ending a running session is in the
     # client's own tests and the desktop parts
-    info(f"{prefix}: a Viewer session to the device", "open" if holder else "not open")
+    # held_session's holder fills only when the Viewer ends; the thread says
+    # whether the session came up
+    info(f"{prefix}: a Viewer session to the device", "open" if viewer is not None else "not open")
     ended = response_run(c, device_id, f"{prefix}: end sessions", {"action": "end_sessions"})
+    data = {}
     if ended:
         data = (ended.get("result") or {}).get("data") or ended.get("result") or {}
         check(f"{prefix}: end sessions is done", ended.get("status") == "done", ended)
         info(f"{prefix}: end sessions ended", data)
         check(f"{prefix}: end sessions: from the API call to the result in under {RESPONSE_TARGET} s (the nudge)",
               ended["took"] < RESPONSE_TARGET, f"{ended['took']:.1f} s")
+    after = ""
     if viewer:
         viewer.join(150)
         report = holder.get("report") or {}
-        info(f"{prefix}: the Viewer's session at the end", report.get("after_end") or report.get("notes"))
-    return password
+        after = str(report.get("after_end") or report.get("notes") or "")
+        info(f"{prefix}: the Viewer's session at the end", after)
+    if WINDOWS:
+        # Headless on Windows keeps the Viewer's remote session: it must end
+        check(f"{prefix}: end sessions ended the Viewer's remote session",
+              (data.get("ended") or 0) >= 1 and "remote" in (data.get("kinds") or []), data)
+        check(f"{prefix}: the Viewer says its session ended", re.search(r"\bended\b", after, re.I) is not None, after[:300])
     # Sent again under the same action the device answers from its ledger:
     # the server counts it once (the server's own tests cover the resend)
     if message is None:
@@ -5295,6 +5315,7 @@ def response_one_shots(c, device_id, prefix, message, set_password):
               status == 409 and answer.get("error") == "capability_missing", f"HTTP {status} {answer}")
     else:
         message()
+    return password
 
 
 def blocked_session(device_id, password, prefix):
@@ -5377,7 +5398,8 @@ NS_DROPIN = "/etc/systemd/system/neodesk.service.d/e2e-netns.conf"
 # The boot unit loads the saved rules: in the device's namespace too, never
 # into the runner's own network
 NS_DROPIN_BOOT = "/etc/systemd/system/neodesk-isolation.service.d/e2e-netns.conf"
-BOOT_SCRIPT = "/var/lib/neodesk/isolation.nft"
+BOOT_DIR = "/var/lib/neodesk-isolation"
+BOOT_SCRIPT = BOOT_DIR + "/isolation.nft"
 
 
 def linux_headless_ns(c):
@@ -5534,6 +5556,17 @@ def linux_response(c, device_id):
     sh("sudo systemctl start neodesk", 60)
     check(f"{prefix}: the service takes over and reports it isolated",
           bool(report_wait(c, device_id, lambda r: r.get("isolated") and r.get("confirmed"), 150, 3)))
+    rights = sh(f"sudo stat -c '%U %a' {BOOT_DIR} {BOOT_SCRIPT}")[1].split()
+    check(f"{prefix}: the boot script's folder and the script are root's alone", rights == ["root", "700", "root", "600"], rights)
+
+    # A flush of the ruleset (`systemctl reload nftables`) takes NeoDesk's
+    # table away: the device puts it back at its next tick
+    linux_ns("nft flush ruleset")
+    back = wait_for(lambda: "policy drop" in ns_table(), 45, 3)
+    check(f"{prefix}: after a flush of the ruleset the table is back within 45 s", bool(back))
+    check(f"{prefix}: ... and a host outside can't be reached", not ns_reaches(f"{OUTSIDE_ADDR}:443"))
+    check(f"{prefix}: ... and the device still reports it isolated",
+          bool(report_wait(c, device_id, lambda r: r.get("isolated") and r.get("confirmed"), 60, 3)))
 
     # Confirmed, then the server goes away: it holds past 10 minutes
     ns_cut(True)
@@ -5683,7 +5716,12 @@ def win_response(c, device_id):
             if sock is None:
                 info(f"{prefix}: no {label} connection to the outside before isolating (no route)")
                 continue
-            check(f"{prefix}: isolated: a {label} connection opened before the isolation is cut", not still_talks(sock))
+            # Cut: the request goes nowhere (a timeout) or the connection is
+            # reset; an orderly close by the far end proves nothing
+            seen = exchange(sock)
+            sock.close()
+            check(f"{prefix}: isolated: a {label} connection opened before the isolation is cut (timeout or reset)",
+                  seen in ("timeout", "reset"), seen)
         check(f"{prefix}: isolated: {OUTSIDE_ADDR}:443 can't be reached", not win_reaches(OUTSIDE_ADDR, 443, 3))
         check(f"{prefix}: isolated: the NeoDesk server stays reachable", fetch(API + "/api/health", timeout=5)[0] == 200)
         check(f"{prefix}: isolated: names resolve", win_resolves(OUTSIDE_NAME))
@@ -5721,8 +5759,10 @@ def win_response(c, device_id):
         early = [("IPv4", open_outside(OUTSIDE_ADDR)), ("IPv6", open_outside(OUTSIDE_ADDR6))]
         for label, sock in early:
             if sock is not None:
-                probe = open_outside(OUTSIDE_ADDR if label == "IPv4" else OUTSIDE_ADDR6)
-                check(f"{prefix}: before isolating, a {label} connection to the outside carries a request", bool(probe) and still_talks(probe))
+                # The same connection carries a request and its whole answer
+                # now, and stays open
+                seen = exchange(sock)
+                check(f"{prefix}: before isolating, the {label} connection to the outside carries a request", seen == "answer", seen)
         window("isolate", first)
         check(f"{prefix}: released: {OUTSIDE_ADDR}:443 is reachable again", win_reaches(OUTSIDE_ADDR, 443))
         window("isolate, restart the service and release on the device", restart)
