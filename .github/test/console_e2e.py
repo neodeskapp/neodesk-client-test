@@ -4634,15 +4634,23 @@ class WazuhAdmin:
         self.token = ""
 
     def call(self, method, path):
-        if not self.token:
-            auth = base64.b64encode(f"{self.env['WAZUH_API_ADMIN_USER']}:{self.env['WAZUH_API_ADMIN_PASSWORD']}".encode()).decode()
-            req = urllib.request.Request(self.env["WAZUH_API_URL"] + "/security/user/authenticate?raw=true", method="POST",
-                                         headers={"Authorization": "Basic " + auth})
-            with urllib.request.urlopen(req, context=self.ctx, timeout=60) as resp:
-                self.token = resp.read().decode()
-        req = urllib.request.Request(self.env["WAZUH_API_URL"] + path, method=method, headers={"Authorization": "Bearer " + self.token})
-        with urllib.request.urlopen(req, context=self.ctx, timeout=60) as resp:
-            return json.loads(resp.read().decode())
+        # Wazuh's token lasts 15 minutes and a restart of the manager ends
+        # it: sign in again once on 401
+        for attempt in (0, 1):
+            if not self.token:
+                auth = base64.b64encode(f"{self.env['WAZUH_API_ADMIN_USER']}:{self.env['WAZUH_API_ADMIN_PASSWORD']}".encode()).decode()
+                req = urllib.request.Request(self.env["WAZUH_API_URL"] + "/security/user/authenticate?raw=true", method="POST",
+                                             headers={"Authorization": "Basic " + auth})
+                with urllib.request.urlopen(req, context=self.ctx, timeout=60) as resp:
+                    self.token = resp.read().decode()
+            req = urllib.request.Request(self.env["WAZUH_API_URL"] + path, method=method, headers={"Authorization": "Bearer " + self.token})
+            try:
+                with urllib.request.urlopen(req, context=self.ctx, timeout=60) as resp:
+                    return json.loads(resp.read().decode())
+            except urllib.error.HTTPError as e:
+                if e.code != 401 or attempt:
+                    raise
+                self.token = ""
 
     def agents(self, query):
         return self.call("GET", "/agents?" + query)["data"]["affected_items"]
@@ -4987,6 +4995,232 @@ def cancelled_install(c, wz, device_id, conn, manager, name):
     check("w: the device never ran the cancelled install", sh("dpkg -s wazuh-agent")[0] != 0 and not Path("/var/ossec").exists())
 
 
+LINUX_AUDIT_LISTS = "/var/ossec/etc/lists"
+
+
+def wazuh_manager_sh(script, timeout=120):
+    """A shell command in the manager's container, as the manager's admin
+    would run it."""
+    name = os.environ.get("WZ_PREFIX", "wz-conn") + "-manager"
+    return sh(f"docker exec {name} sh -c {shlex.quote(script)}", timeout)
+
+
+def pack_install(c, conn, label):
+    """Starts the pack's install through the console and waits for its end:
+    the pack's status then, or {}."""
+    status, answer = c.json("POST", f"/api/integrations/wazuh/connections/{conn}/pack/install", {})
+    run_id = (answer.get("data") or {}).get("id")
+    if not check(f"{label}: the console starts the pack's install", status == 202 and run_id, f"HTTP {status} {answer.get('code') or ''}"):
+        return {}
+
+    def ended():
+        _, st = c.json("GET", f"/api/integrations/wazuh/connections/{conn}/pack")
+        st = st.get("data") or {}
+        run = st.get("run") or {}
+        return st if run.get("id") == run_id and run.get("state") == "done" else None
+    st = wait_for(ended, 900, 10) or {}
+    run = st.get("run") or {}
+    info(f"{label}: the run", f"{run.get('result')} {run.get('error') or ''} needs_setup={run.get('needs_setup')} left_out={run.get('left_out')}")
+    return st
+
+
+def alerts_size():
+    out = wazuh_manager_sh("stat -c %s /var/ossec/logs/alerts/alerts.json")[1].strip()
+    return int(out) if out.isdigit() else 0
+
+
+def alerts_since(pos, agent_id, rule_id, seconds=120):
+    """The first alert of the rule on the agent after byte pos of the
+    manager's alerts.json, or None."""
+    def found():
+        for line in wazuh_manager_sh(f"tail -c +{pos + 1} /var/ossec/logs/alerts/alerts.json", 60)[1].splitlines():
+            try:
+                a = json.loads(line)
+            except ValueError:
+                continue
+            if (a.get("agent") or {}).get("id") == agent_id and (a.get("rule") or {}).get("id") == str(rule_id):
+                return a
+        return None
+    return wait_for(found, seconds, 5)
+
+
+def audit_lines_linux():
+    lines = []
+    for line in sh(f"sudo cat {LINUX_AUDIT} 2>/dev/null")[1].splitlines():
+        try:
+            lines.append(json.loads(line))
+        except ValueError:
+            lines.append(None)
+    return lines
+
+
+def audit_switch(lines):
+    """The audit_changed lines of lines, as (old, new)."""
+    return [((l["neodesk"].get("change") or {}).get("old"), (l["neodesk"].get("change") or {}).get("new"))
+            for l in lines if audit_type(l) == "client.audit_changed"]
+
+
+def headless_session(device_id, password, label, mark):
+    """A session to Headless with the Viewer in a browser; the audit lines
+    it wrote after line mark."""
+    report = viewer_session(device_id, password, label)
+    info(f"{label}: the Viewer", {k: report.get(k) for k in ("connected", "notes") if k in report})
+    wait_for(lambda: [l for l in audit_lines_linux()[mark:] if audit_type(l) == "client.session.started"], 60, 3)
+    new = audit_lines_linux()[mark:]
+    info(f"{label}: the audit lines after it", [audit_type(l) for l in new])
+    return new
+
+
+def refused_line(new, pos, agent_id, base, what):
+    """When Headless refused a session: the refusal's reason and route, and
+    the device's refusal rule on its own agent, from the audit file. True
+    when it was refused."""
+    refused = [l for l in new if audit_type(l) == "client.session.refused"]
+    if not refused:
+        return False
+    neo = refused[0]["neodesk"]
+    session = neo.get("session") or {}
+    info(f"w: {what} was refused", {"reason": neo["event"].get("reason"), "route": session.get("route"),
+                                    "rendezvous_server": session.get("rendezvous_server"), "kind": session.get("kind")})
+    alert = alerts_since(pos, agent_id, base + 96)
+    check(f"w: the manager raises rule {base + 96} for {what}'s refusal on the device's own agent {agent_id}, from the audit file",
+          bool(alert) and (alert.get("decoder") or {}).get("name") == "neodesk-device" and alert.get("location", "").endswith(LINUX_AUDIT),
+          f"{(alert.get('decoder') or {}).get('name')} {alert.get('location')}" if alert else f"no alert of {base + 96} on {agent_id}")
+    return True
+
+
+def session_started(started, refused, what):
+    """A started session in the file; a session Headless refused on this
+    runner (it refuses the Viewer's sessions there, reason "other") is
+    reported, and the rules of a started session stay unchecked."""
+    if not started and refused:
+        info(f"w: Headless refused {what}, so the rules of a started session aren't checked with the app here",
+             "contrib/wazuh/agent-check.sh in neodeskapp/neodesk checks them with a real agent and the app's line")
+        return False
+    return check(f"w: {what}'s start is in the device audit file", bool(started))
+
+
+def wazuh_audit_file(c, wz, device_id, conn, agent_id):
+    """w: the device audit file switched on through the Wazuh connection
+    (neodeskapp/neodesk#988, #990, #994 and the switch on top): the pack
+    installed through the console, its lists declared, the connection's
+    switch writing the file on the device whose agent NeoDesk installed,
+    the agent reading it, a session raising the session rule on that
+    agent, and with neodesk-servers kept, a session through an ID server
+    that isn't in it raising the unknown-server rule."""
+    _, view = c.json("GET", f"/api/integrations/wazuh/connections/{conn}")
+    if "audit_file" not in (view.get("data") or {}):
+        info("w: the server under test has no audit file switch on the Wazuh connection; not checked")
+        return
+    if sh(f"sudo test -e {LINUX_AUDIT}")[0] != 0:
+        check("w: the Headless build has the device audit file", not REQUIRE_DEVICE_AUDIT)
+        return
+
+    # The pack, through the console. The first install names the lists the
+    # manager doesn't declare; the admin declares them and installs again.
+    st = pack_install(c, conn, "w: the pack's first install")
+    run = st.get("run") or {}
+    missing = (st.get("installed") or {}).get("missing_lists") or []
+    check("w: the pack installs, waiting only for its lists", run.get("result") in ("installed", "partial") and not run.get("needs_setup"),
+          f"{run.get('result')} missing {missing}")
+    if missing:
+        script = ["set -e", "conf=/var/ossec/etc/ossec.conf"]
+        for n in missing:
+            script.append(f"[ -e {LINUX_AUDIT_LISTS}/{n} ] || install -o wazuh -g wazuh -m 0660 /dev/null {LINUX_AUDIT_LISTS}/{n}")
+            script.append(f"grep -qF '<list>etc/lists/{n}</list>' $conf || "
+                          f"sed -i 's|<rule_dir>etc/rules</rule_dir>|<rule_dir>etc/rules</rule_dir>\\n    <list>etc/lists/{n}</list>|' $conf")
+        script.append("/var/ossec/bin/wazuh-control restart >/dev/null 2>&1")
+        code, out = wazuh_manager_sh("\n".join(script), 600)
+        check("w: the admin declares the pack's lists and restarts the manager", code == 0, out.strip()[-300:])
+        wz.token = ""
+        wait_for(lambda: wz.call("GET", "/manager/status"), 300, 10)
+        st = pack_install(c, conn, "w: the pack's second install")
+        run = st.get("run") or {}
+    installed = st.get("installed") or {}
+    if not check("w: the whole pack is on the manager", run.get("result") in ("installed", "unchanged") and not installed.get("partial")
+                 and not installed.get("missing_lists") and not run.get("left_out"),
+                 f"{run.get('result')} partial {installed.get('partial')} left out {run.get('left_out')}"):
+        return
+    base = int(st.get("base_rule_id") or installed.get("base_rule_id") or 0)
+    connected = wait_for(lambda: wazuh_state(c, device_id, conn).get("state") == "connected", 300, 10)
+    check("w: the agent is connected again after the manager's restart", bool(connected), wazuh_state(c, device_id, conn).get("state"))
+
+    # The device's own switch off: what is on from here comes from the server
+    info("w: neodesk --option nd-audit-file N", sh("sudo neodesk --option nd-audit-file N")[1].strip()[-200:])
+    wait_for(lambda: audit_switch(audit_lines_linux())[-1:] == [("on", "off")], 60, 3)
+    mark = len(audit_lines_linux())
+    time.sleep(60)
+    check("w: with the device's own switch off and the connection's off, the file takes no line", len(audit_lines_linux()) == mark,
+          [audit_type(l) for l in audit_lines_linux()[mark:]])
+
+    status, answer = c.json("PATCH", f"/api/integrations/wazuh/connections/{conn}", {"audit_file": True})
+    check("w: the connection's switch \"write the device audit file\" goes on", status == 200 and (answer.get("data") or {}).get("audit_file") is True,
+          f"HTTP {status}")
+    on = wait_for(lambda: ("off", "on") in audit_switch(audit_lines_linux()[mark:]), 300, 5)
+    check("w: Headless, whose agent NeoDesk installed, switches the file on from the server", bool(on), audit_switch(audit_lines_linux()[mark:]))
+    local = sh("sudo neodesk --option nd-audit-file")[1].strip().splitlines()
+    info("w: the device's own setting stays", local[-1:] if local else "")
+
+    # A session: the session rule on the device's own agent
+    password = "Wz-" + base64.urlsafe_b64encode(os.urandom(12)).decode().rstrip("=")
+    pw = WORK / "headless-password"
+    pw.write_text(password, encoding="utf-8")
+    pw.chmod(0o600)
+    code, _ = sh(f"sudo sh -c 'neodesk --password \"$(cat {shlex.quote(str(pw))})\"' >/dev/null 2>&1", 60)
+    info("w: Headless has a permanent password", f"exit {code}")
+    # Sessions with the permanent password, as the unattended access docs set them
+    for option, value in (("approve-mode", "password"), ("verification-method", "use-permanent-password")):
+        info(f"w: neodesk --option {option} {value}", sh(f"sudo neodesk --option {option} {value}")[1].strip()[-200:])
+    pos, mark = alerts_size(), len(audit_lines_linux())
+    new = headless_session(device_id, password, "wazuh-session-1", mark)
+    started = [l for l in new if audit_type(l) == "client.session.started"]
+    refused = refused_line(new, pos, agent_id, base, "the first session")
+    info("w: the audit lines of the first session", [audit_type(l) for l in new])
+    if session_started(started, refused, "the first session"):
+        session = started[0]["neodesk"].get("session") or {}
+        info("w: the session's line", {k: session.get(k) for k in ("route", "rendezvous_server", "relay_server", "kind", "auth")})
+        # A direct session raises the direct-session child of the session rule
+        rule = base + (916 if session.get("route") == "direct" else 94)
+        alert = alerts_since(pos, agent_id, rule)
+        check(f"w: the manager raises rule {rule} on the device's own agent {agent_id} ({session.get('route')})", bool(alert),
+              (alert or {}).get("decoder", {}).get("name") if alert else f"no alert of {rule} on {agent_id}")
+        if alert:
+            check("w: it came through the device decoder from the audit file",
+                  (alert.get("decoder") or {}).get("name") == "neodesk-device" and alert.get("location", "").endswith(LINUX_AUDIT),
+                  f"{(alert.get('decoder') or {}).get('name')} {alert.get('location')}")
+    check("w: no audit line holds the password", password not in sh(f"sudo cat {LINUX_AUDIT}")[1])
+
+    # neodesk-servers kept with another ID server: the next session came
+    # through one that isn't in it
+    code, out = wazuh_manager_sh(f"printf 'neodesk:maintained\\ndesk.example.com:server\\n' > {LINUX_AUDIT_LISTS}/neodesk-servers && "
+                                 f"rm -f {LINUX_AUDIT_LISTS}/neodesk-servers.cdb")
+    reloaded = False
+    try:
+        reloaded = code == 0 and wz.call("PUT", "/manager/analysisd/reload").get("error") == 0
+    except Exception as e:  # noqa: BLE001
+        info("w: analysisd reload", str(e)[:200])
+    if check("w: the admin keeps neodesk-servers with another ID server and analysisd reloads", reloaded, out.strip()[-200:]):
+        time.sleep(15)
+        pos, mark = alerts_size(), len(audit_lines_linux())
+        new = headless_session(device_id, password, "wazuh-session-2", mark)
+        started = [l for l in new if audit_type(l) == "client.session.started"]
+        refused = refused_line(new, pos, agent_id, base, "the second session")
+        info("w: the audit lines of the second session", [audit_type(l) for l in new])
+        if session_started(started, refused, "the second session"):
+            route = (started[0]["neodesk"].get("session") or {}).get("route")
+            rule = base + (917 if route == "direct" else 908)
+            alert = alerts_since(pos, agent_id, rule)
+            check(f"w: the manager raises rule {rule} for a session through an ID server not in neodesk-servers ({route})", bool(alert),
+                  json.dumps((alert or {}).get("data", {}).get("neodesk_hosts")) if alert else f"no alert of {rule} on {agent_id}")
+
+    # The connection's switch off again: the device goes back to its own
+    mark = len(audit_lines_linux())
+    status, _ = c.json("PATCH", f"/api/integrations/wazuh/connections/{conn}", {"audit_file": False})
+    off = wait_for(lambda: ("on", "off") in audit_switch(audit_lines_linux()[mark:]), 300, 5)
+    check("w: with the connection's switch off, Headless goes back to its own setting and stops the file", status == 200 and bool(off),
+          audit_switch(audit_lines_linux()[mark:]))
+
+
 def linux_wazuh(c, device_id):
     """w: the Wazuh agent installed, enrolled and reported on NeoDesk
     Headless through the console (neodeskapp/neodesk#936, #937, #938 and
@@ -4995,8 +5229,10 @@ def linux_wazuh(c, device_id):
     that leaves nothing behind, a package with a wrong SHA-512 refused, the
     real one installed and connected, the link registered and reported by
     the fingerprint of the key, NeoDesk's block in the agent's
-    configuration, a second install that changes nothing, and the key in
-    nothing the job publishes."""
+    configuration, a second install that changes nothing, the device
+    audit file switched on through the connection and read by that agent
+    (when the server under test has the switch), and the key in nothing
+    the job publishes."""
     env = wazuh_up()
     if not env:
         return
@@ -5101,6 +5337,7 @@ def linux_wazuh(c, device_id):
         answers = json.dumps(wazuh_states(c, device_id)) + output + fleet_output(c, started.get("task_id")) + json.dumps(c.json("GET", f"/api/peers/{device_id}/telemetry")[1])
         check("w: the agent's key is in no answer of the console", not holds_secret(answers.encode()))
         info("w: the agent", f"{agent_id} {name} {listed}")
+        wazuh_audit_file(c, wz, device_id, conn, agent_id)
     finally:
         sh("sudo cp /var/ossec/logs/ossec.log '{0}/wazuh-agent-ossec.log' 2>/dev/null; sudo chown $(id -u) '{0}/wazuh-agent-ossec.log' 2>/dev/null; true".format(OUT))
         wazuh_down()
