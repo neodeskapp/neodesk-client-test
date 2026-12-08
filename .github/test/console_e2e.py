@@ -5137,9 +5137,11 @@ def wazuh_audit_file(c, wz, device_id, conn, agent_id):
     if check("w: the session's start is in the device audit file", bool(started), [audit_type(l) for l in new]):
         session = started[0]["neodesk"].get("session") or {}
         info("w: the session's line", {k: session.get(k) for k in ("route", "rendezvous_server", "relay_server", "kind", "auth")})
-        alert = alerts_since(pos, agent_id, base + 94)
-        check(f"w: the manager raises rule {base + 94} on the device's own agent {agent_id}", bool(alert),
-              (alert or {}).get("decoder", {}).get("name") if alert else f"no alert of {base + 94} on {agent_id}")
+        # A direct session raises the direct-session child of the session rule
+        rule = base + (916 if session.get("route") == "direct" else 94)
+        alert = alerts_since(pos, agent_id, rule)
+        check(f"w: the manager raises rule {rule} on the device's own agent {agent_id} ({session.get('route')})", bool(alert),
+              (alert or {}).get("decoder", {}).get("name") if alert else f"no alert of {rule} on {agent_id}")
         if alert:
             check("w: it came through the device decoder from the audit file",
                   (alert.get("decoder") or {}).get("name") == "neodesk-device" and alert.get("location", "").endswith(LINUX_AUDIT),
