@@ -5073,10 +5073,11 @@ def headless_session(device_id, password, label, mark):
 
 def refused_line(new, pos, agent_id, base, what):
     """When Headless refused a session: the refusal's reason and route, and
-    the device's refusal rule on its own agent, from the audit file."""
+    the device's refusal rule on its own agent, from the audit file. True
+    when it was refused."""
     refused = [l for l in new if audit_type(l) == "client.session.refused"]
     if not refused:
-        return
+        return False
     neo = refused[0]["neodesk"]
     session = neo.get("session") or {}
     info(f"w: {what} was refused", {"reason": neo["event"].get("reason"), "route": session.get("route"),
@@ -5085,6 +5086,18 @@ def refused_line(new, pos, agent_id, base, what):
     check(f"w: the manager raises rule {base + 96} for {what}'s refusal on the device's own agent {agent_id}, from the audit file",
           bool(alert) and (alert.get("decoder") or {}).get("name") == "neodesk-device" and alert.get("location", "").endswith(LINUX_AUDIT),
           f"{(alert.get('decoder') or {}).get('name')} {alert.get('location')}" if alert else f"no alert of {base + 96} on {agent_id}")
+    return True
+
+
+def session_started(started, refused, what):
+    """A started session in the file; a session Headless refused on this
+    runner (it refuses the Viewer's sessions there, reason "other") is
+    reported, and the rules of a started session stay unchecked."""
+    if not started and refused:
+        info(f"w: Headless refused {what}, so the rules of a started session aren't checked with the app here",
+             "contrib/wazuh/agent-check.sh in neodeskapp/neodesk checks them with a real agent and the app's line")
+        return False
+    return check(f"w: {what}'s start is in the device audit file", bool(started))
 
 
 def wazuh_audit_file(c, wz, device_id, conn, agent_id):
@@ -5161,8 +5174,9 @@ def wazuh_audit_file(c, wz, device_id, conn, agent_id):
     pos, mark = alerts_size(), len(audit_lines_linux())
     new = headless_session(device_id, password, "wazuh-session-1", mark)
     started = [l for l in new if audit_type(l) == "client.session.started"]
-    refused_line(new, pos, agent_id, base, "the first session")
-    if check("w: the session's start is in the device audit file", bool(started), [audit_type(l) for l in new]):
+    refused = refused_line(new, pos, agent_id, base, "the first session")
+    info("w: the audit lines of the first session", [audit_type(l) for l in new])
+    if session_started(started, refused, "the first session"):
         session = started[0]["neodesk"].get("session") or {}
         info("w: the session's line", {k: session.get(k) for k in ("route", "rendezvous_server", "relay_server", "kind", "auth")})
         # A direct session raises the direct-session child of the session rule
@@ -5190,8 +5204,9 @@ def wazuh_audit_file(c, wz, device_id, conn, agent_id):
         pos, mark = alerts_size(), len(audit_lines_linux())
         new = headless_session(device_id, password, "wazuh-session-2", mark)
         started = [l for l in new if audit_type(l) == "client.session.started"]
-        refused_line(new, pos, agent_id, base, "the second session")
-        if check("w: the second session's start is in the device audit file", bool(started), [audit_type(l) for l in new]):
+        refused = refused_line(new, pos, agent_id, base, "the second session")
+        info("w: the audit lines of the second session", [audit_type(l) for l in new])
+        if session_started(started, refused, "the second session"):
             route = (started[0]["neodesk"].get("session") or {}).get("route")
             rule = base + (917 if route == "direct" else 908)
             alert = alerts_since(pos, agent_id, rule)
