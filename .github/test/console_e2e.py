@@ -5002,10 +5002,14 @@ def linux_wazuh(c, device_id):
         return
     try:
         manager = env["WAZUH_API_URL"].split("//", 1)[1].rsplit(":", 1)[0]
+        # The agents sync is off for a new connection (neodeskapp/neodesk#965);
+        # connected, the link's proof and the suggestions all come from it
         status, made = c.json("POST", "/api/integrations/wazuh/connections",
-                              {"name": "E2E Wazuh", "api_url": env["WAZUH_API_URL"], "ca_certs": env["CA"]})
-        conn = ((made.get("data") or made).get("id")) or ""
-        check("w: a connection to the Wazuh in the run", status in (200, 201) and conn, f"HTTP {status}")
+                              {"name": "E2E Wazuh", "api_url": env["WAZUH_API_URL"], "ca_certs": env["CA"], "sync": {"agents": True}})
+        made = made.get("data") or made
+        conn = made.get("id") or ""
+        check("w: a connection to the Wazuh in the run, with the agents sync on", status in (200, 201) and conn and (made.get("sync") or {}).get("agents"),
+              f"HTTP {status} {made.get('sync')}")
         status, setup = c.json("POST", f"/api/integrations/wazuh/connections/{conn}/setup",
                                {"api_user": env["WAZUH_API_ADMIN_USER"], "api_password": env["WAZUH_API_ADMIN_PASSWORD"]}, timeout=300)
         if not check("w: NeoDesk's setup makes its own API user and role", status == 200 and (setup.get("data") or {}).get("ok"), f"HTTP {status}"):
