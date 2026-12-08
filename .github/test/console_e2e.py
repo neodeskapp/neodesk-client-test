@@ -5419,6 +5419,7 @@ def manage_hand_agent(c, wz, env, device_id, conn, manager):
     code, out = install_agent_by_hand(url, manager, hand_name)
     if not check(f"w: an agent {version} installed by hand runs", code == 0, out.strip()[-300:]):
         return
+    harness_sca_interval("w: the agent installed by hand")
     listed = wait_for(lambda: (lambda a: a if a and a[0].get("status") == "active" else None)(wz.agents(f"name={hand_name}&select=id,status")), 240, 10) or []
     if not check("w: the manager lists the agent installed by hand", len(listed) == 1, listed):
         return
@@ -5477,7 +5478,7 @@ def manage_hand_agent(c, wz, env, device_id, conn, manager):
     if policy:
         # The server sends a configuration-check policy: in place and scanned
         neodesk_policy_part(policy, mark, "w: the managed agent's policy")
-        wazuh_lists_policy(wz, hand_id, policy, "w: the managed agent's policy")
+        wazuh_lists_policy(wz, hand_id, policy, "w: the managed agent's policy", mark)
     elif POLICY_LIVE:
         check("w: manage placed NeoDesk's policy", False, managed.get("policy"))
     else:
@@ -5528,7 +5529,7 @@ def rollout_manage_with_new_policy(c, wz, conn, hand_id):
     check("w: it was a manage job", any(j[0] == "manage" for j in jobs), jobs)
     if new:
         neodesk_policy_part(new, mark, "w: the rollout's policy")
-        wazuh_lists_policy(wz, hand_id, new, "w: the rollout's policy")
+        wazuh_lists_policy(wz, hand_id, new, "w: the rollout's policy", mark)
 
 
 def upgrade_job(c, wz, env, device_id, conn, hand_id, key, version):
@@ -5766,11 +5767,12 @@ def win_wazuh(c, device_id):
             return (keys_sha(), hashlib.sha256(agent_file("ossec.conf")).hexdigest(),
                     ps(f"(Get-Item -LiteralPath '{AGENT_WIN / 'ossec.conf'}').LastWriteTimeUtc.Ticks; (Get-Item -LiteralPath '{AGENT_WIN / 'client.keys'}').LastWriteTimeUtc.Ticks; "
                        "(Get-CimInstance Win32_Service -Filter \"Name='WazuhSvc'\").ProcessId"))
+        start_mark = harness_sca_interval("w: the agent NeoDesk installed")
         before = files()
         final, again = wazuh_install(c, device_id, conn, address, "w: a second install", on_start)
         check("w: a second install changes nothing", final.get("state") in ("installed", "connected") and files() == before
               and "nothing changed" in (final.get("message") or ""), f"{final.get('state')} {final.get('message')}")
-        live_policy(c, wz, device_id, conn, agent_id, address, on_start)
+        live_policy(c, wz, device_id, conn, agent_id, address, on_start, start_mark)
 
         # The agent's folder writable for Users: the job changes nothing
         before = agent_files_now()
@@ -5894,50 +5896,93 @@ def sca_listing(wz, agent_id):
     return [{k: i.get(k) for k in ("policy_id", "hash_file", "end_scan", "total_checks", "pass", "fail", "invalid")} for i in items]
 
 
-def wazuh_lists_policy(wz, agent_id, name, label):
-    """Wazuh's listing of the policy file NeoDesk placed (by its hash when
-    Wazuh gives one), with all its checks. Right after a start the agent's
-    event buffer is often full and can drop the policy's results, and a
-    dump the manager asks for is lost when the agent reloads for the
-    shared configuration (W99): on a miss the whole listing, the checks
-    Wazuh lists and the agent's buffer lines are printed, the agent
-    restarted once, and the check fails only if the policy is still
-    missing; the first miss is reported on its own line. Gives (summary,
-    checks)."""
+# A real agent scans every 12 hours; the harness's own agents scan every 5
+# minutes and answer the manager's request for results within a minute, so
+# the listing after the next scheduled scan fits the part (W101). Both are
+# the agent's own settings, outside NeoDesk's block.
+SCA_INTERVAL = "5m"
+SCA_NEXT_SCAN = 5 * 60 + 240
+
+
+def sca_interval_of(conf):
+    """The interval of the agent's own <sca> element, before NeoDesk's
+    block: (text before the value, value, text after) or None."""
+    start = conf.find("<!-- NeoDesk begin")
+    head = conf if start < 0 else conf[:start]
+    m = re.search(r"<sca>(?:(?!</sca>).)*?<interval>([^<]*)</interval>", head, re.S)
+    return (conf[:m.start(1)], m.group(1), conf[m.end(1):]) if m else None
+
+
+def harness_sca_interval(label):
+    """Sets the harness's short SCA interval in the agent's own <sca>
+    element and sca.request_db_interval=1, then restarts the agent. Gives
+    the agent log's length before the restart."""
+    conf = agent_file("ossec.conf").decode("utf-8", "replace")
+    parts = sca_interval_of(conf)
+    if not check(f"{label}: the agent's own configuration has an SCA interval", parts is not None, conf[-300:]):
+        return len(agent_log())
+    text = (parts[0] + SCA_INTERVAL + parts[2]).encode("utf-8")
+    if WINDOWS:
+        (AGENT_WIN / "ossec.conf").write_bytes(text)
+        with open(AGENT_WIN / "local_internal_options.conf", "a", encoding="ascii", newline="\r\n") as f:
+            f.write("\nsca.request_db_interval=1\n")
+    else:
+        subprocess.run(["sudo", "tee", "/var/ossec/etc/ossec.conf"], input=text, capture_output=True, timeout=60)
+        sh("printf '\\nsca.request_db_interval=1\\n' | sudo tee -a /var/ossec/etc/local_internal_options.conf >/dev/null")
+    mark = len(agent_log())
+    restart_agent()
+    now = sca_interval_of(agent_file("ossec.conf").decode("utf-8", "replace"))
+    info(f"{label}: the harness set the agent's SCA interval",
+         f"{parts[1]} -> {now and now[1]}, results requested by the manager within a minute: a real agent scans every 12 hours, and NeoDesk's "
+         "policy is listed only after a scan whose results the agent's buffer kept")
+    return mark
+
+
+def wazuh_lists_policy(wz, agent_id, name, label, mark, start="the job's restart"):
+    """Wazuh's listing of the policy file NeoDesk placed, strictly: policy
+    neodesk_client with the current file's SHA-256, all its checks, none
+    invalid. Right after a start the agent's event buffer is often full and
+    drops the policy's results (W101), so a miss right after `start` is
+    recorded with the agent's buffer lines (the agent log after `mark`) and
+    is no failure; a miss after the agent's next scheduled scan fails. No
+    restart. Gives (summary, checks)."""
+    kept = sca_interval_of(agent_file("ossec.conf").decode("utf-8", "replace"))
+    check(f"{label}: NeoDesk's job left the harness's SCA interval alone", kept is not None and kept[1] == SCA_INTERVAL, kept and kept[1])
     sha = hashlib.sha256(agent_file(name)).hexdigest()
 
     def scanned():
         items = wz.call("GET", f"/sca/{agent_id}")["data"]["affected_items"]
-        mine = [i for i in items if str(i.get("policy_id", "")).startswith("neodesk") and (not i.get("hash_file") or i.get("hash_file") == sha)]
+        mine = [i for i in items if i.get("policy_id") == "neodesk_client" and i.get("hash_file") == sha]
         if not mine or not mine[0].get("total_checks"):
             return None
-        checks = wz.call("GET", f"/sca/{agent_id}/checks/{mine[0].get('policy_id')}?limit=500")["data"]["affected_items"]
+        checks = wz.call("GET", f"/sca/{agent_id}/checks/neodesk_client?limit=500")["data"]["affected_items"]
         return (mine[0], checks) if len(checks) >= mine[0]["total_checks"] else None
-    found = wait_for(scanned, 240, 15)
+
+    def agent_lines(pattern):
+        return [l for l in agent_log()[mark:].splitlines() if re.search(pattern, l)]
+    found = wait_for(scanned, 90, 15)
     if not found:
-        first = sca_listing(wz, agent_id)
-        info(f"{label}: Wazuh's SCA listing of the agent after the wait", first)
-        listed = {i["policy_id"]: len(wz.call("GET", f"/sca/{agent_id}/checks/{i['policy_id']}?limit=500")["data"]["affected_items"])
-                  for i in first if str(i.get("policy_id") or "").startswith("neodesk")}
-        info(f"{label}: the checks Wazuh lists for NeoDesk's policy", listed)
-        info(f"{label}: the agent's buffer and reload lines", [l for l in agent_log().splitlines() if re.search(r"Agent buffer|reloading", l)][-20:])
-        mark = len(agent_log())
-        restart_agent()
-        found = wait_for(scanned, 360, 15)
-        if not found:
-            info(f"{label}: the agent's SCA, buffer and connection lines after the restart",
-                 [l for l in agent_log()[mark:].splitlines() if re.search(r"sca|Agent buffer|reloading|Connected|Lost connection", l)
-                  and not re.search(r"Rule |Checking|Condition|pattern|Considering", l)][-80:])
+        full = [l for l in agent_lines(r"Agent buffer") if "full" in l or "flooded" in l]
+        listing = sca_listing(wz, agent_id)
+        listed = len(wz.call("GET", f"/sca/{agent_id}/checks/neodesk_client?limit=500")["data"]["affected_items"]) \
+            if any(i.get("policy_id") == "neodesk_client" for i in listing) else 0
+        info(f"{label}: not listed yet after {start}" + (": the agent's buffer was full" if full else ""),
+             json.dumps({"policy": name, "sha256": sha, "listing": listing, "checks_listed": listed,
+                         "buffer": agent_lines(r"Agent buffer|reloading")[-20:]}))
+        found = wait_for(scanned, SCA_NEXT_SCAN, 15)
         if found:
-            info(f"{label}: Wazuh listed the policy only after an agent restart",
-                 json.dumps({"policy": name, "sha256": sha, "before": first, "after": sca_listing(wz, agent_id)}))
+            info(f"{label}: Wazuh listed the policy after the agent's next scan", {k: found[0].get(k) for k in ("hash_file", "end_scan")})
+        else:
+            info(f"{label}: the agent's SCA, buffer and connection lines since {start}",
+                 [l for l in agent_lines(r"sca|Agent buffer|reloading|Connected|Lost connection")
+                  if not re.search(r"Rule |Checking|Condition|pattern|Considering|Result for|Beginning evaluation|wm_sca_read_command", l)][-80:])
     summary, checks = found or ({}, [])
-    check(f"{label}: Wazuh lists NeoDesk's policy with all its checks, none invalid", bool(summary) and summary.get("invalid") == 0,
-          {k: summary.get(k) for k in ("policy_id", "hash_file", "total_checks", "pass", "fail", "invalid")} if summary else sca_listing(wz, agent_id))
+    check(f"{label}: Wazuh lists NeoDesk's policy, the current file, with all its checks, none invalid", bool(summary) and summary.get("invalid") == 0,
+          {k: summary.get(k) for k in ("policy_id", "hash_file", "total_checks", "pass", "fail", "invalid")} if summary else {"sha256": sha, "listing": sca_listing(wz, agent_id)})
     return summary, checks
 
 
-def live_policy(c, wz, device_id, conn, agent_id, manager, on_start):
+def live_policy(c, wz, device_id, conn, agent_id, manager, on_start, start_mark):
     """w: NeoDesk's configuration-check policy on the agent NeoDesk
     installed (neodeskapp/neodesk#995): in place with its rights, named in
     the block, scanned by the agent with no invalid check; a changed policy
@@ -5951,7 +5996,7 @@ def live_policy(c, wz, device_id, conn, agent_id, manager, on_start):
     if not check("w: the install placed NeoDesk's policy", re.fullmatch(r"neodesk-client-[0-9a-f]{8}\.yml", name) is not None, name):
         return
     neodesk_policy_part(name, 0, "w: the install's policy")
-    summary, checks = wazuh_lists_policy(wz, agent_id, name, "w: the install's policy")
+    summary, checks = wazuh_lists_policy(wz, agent_id, name, "w: the install's policy", start_mark, "the harness's restart")
     info("w: the policy's checks", [(ch.get("id"), ch.get("result"), ch.get("reason") or "", ch.get("title")) for ch in checks][:20])
     # A changed policy (another minimum version) replaces the old file. On
     # Windows the policy has no version check, so its text stays the same
@@ -5968,7 +6013,7 @@ def live_policy(c, wz, device_id, conn, agent_id, manager, on_start):
               f"{final.get('state')} {final.get('code')} {name} -> {new}")
         if new and new != name:
             neodesk_policy_part(new, mark, "w: the changed policy")
-            wazuh_lists_policy(wz, agent_id, new, "w: the changed policy")
+            wazuh_lists_policy(wz, agent_id, new, "w: the changed policy", mark)
     # The policy switched off: the next job takes the file and the block's line away
     check("w: the policy is switched off", policy_switch(c, conn, False) == 200)
     final, _ = wazuh_install(c, device_id, conn, manager, "w: an install with the policy off", on_start)
@@ -6098,7 +6143,9 @@ def linux_wazuh(c, device_id):
         rights = sh("sudo stat -c '%U %G %a' /var/ossec/etc/ossec.conf /var/ossec/etc/client.keys")[1].split()
         check("w: ossec.conf and client.keys have Wazuh's owner and mode", rights == ["root", "wazuh", "660", "root", "wazuh", "640"], rights)
 
-        # A second install changes nothing on the device
+        # A second install changes nothing on the device, also after the
+        # harness's own change outside NeoDesk's block
+        start_mark = harness_sca_interval("w: the agent NeoDesk installed")
         files = "sudo sha256sum /var/ossec/etc/ossec.conf /var/ossec/etc/client.keys; sudo stat -c %Y /var/ossec/etc/ossec.conf /var/ossec/etc/client.keys; pidof wazuh-agentd"
         before = sh(files)[1]
         final, again = wazuh_install(c, device_id, conn, manager, "w: a second install", on_start)
@@ -6116,7 +6163,7 @@ def linux_wazuh(c, device_id):
         answers = json.dumps(wazuh_states(c, device_id)) + output + fleet_output(c, started.get("task_id")) + json.dumps(c.json("GET", f"/api/peers/{device_id}/telemetry")[1])
         check("w: the agent's key is in no answer of the console", not holds_secret(answers.encode()))
         info("w: the agent", f"{agent_id} {name} {listed}")
-        live_policy(c, wz, device_id, conn, agent_id, manager, on_start)
+        live_policy(c, wz, device_id, conn, agent_id, manager, on_start, start_mark)
         wazuh_audit_file(c, wz, device_id, conn, agent_id)
 
         # Remove, manage, upgrade (neodeskapp/neodesk-client#274)
