@@ -106,8 +106,10 @@ def hold(page):
         time.sleep(1)
         text = visible_text(page)
         button = page.get_by_role("button", name="Reconnect")
+        # The toolbar's own Disconnect button is no sign: the tab's status
+        # ("Ended") and the Reconnect button are
         ended = (button.count() > 0 and button.first.is_visible()) or re.search(
-            r"closed|ended|disconnect|web console", text, re.I)
+            r"\bended\b|\bclosed\b|web console", text, re.I)
         if ended:
             result["ended_by_device"] = True
             result["after_end"] = text[:600]
