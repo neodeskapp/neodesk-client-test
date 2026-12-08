@@ -732,8 +732,8 @@ jobs:
             gh release download "${{ inputs.kx_old_desktop }}" -R "$SRC" -D kx-old -p "neodesk-*-windows-x86_64.exe"
             ls kx-new | head -20; ls kx-old
           fi
-      - name: NeoDesk Headless of desktop_run, for the rules parts and the Wazuh part
-        if: endsWith(matrix.part, '-rules') || matrix.part == 'linux-wazuh'
+      - name: NeoDesk Headless of desktop_run, for the rules, Wazuh and response parts
+        if: endsWith(matrix.part, '-rules') || matrix.part == 'linux-wazuh' || endsWith(matrix.part, '-response')
         shell: bash
         run: |
           set -euo pipefail
@@ -787,6 +787,39 @@ jobs:
           for id in $(gh run list -R "$GITHUB_REPOSITORY" -w companion-build.yml -e workflow_dispatch -L 20 --json databaseId,status -q '.[] | select(.status != "completed") | .databaseId'); do
             gh run cancel "$id" -R "$GITHUB_REPOSITORY" || true
           done
+      # The response parts isolate the device: on Linux in a network
+      # namespace of its own, on Windows the runner itself for minutes. The
+      # runner ends with no rule of the isolation, whatever happened.
+      - name: Remove every isolation rule
+        if: always() && endsWith(matrix.part, '-response')
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            # The service first: it would put its rules back
+            powershell -NoProfile -NonInteractive -Command '$ErrorActionPreference = "Stop"; if (Get-Service -Name "NeoDesk Headless" -ErrorAction SilentlyContinue) { Stop-Service -Name "NeoDesk Headless" -Force }; Get-NetFirewallRule | Where-Object { $_.DisplayName -like "NeoDesk-isolation-*" } | Remove-NetFirewallRule'
+            left="$(powershell -NoProfile -NonInteractive -Command '$ErrorActionPreference = "Stop"; @(Get-NetFirewallRule | Where-Object { $_.DisplayName -like "NeoDesk-isolation-*" }).Count')"
+          else
+            sudo systemctl stop neodesk neodesk-isolation 2>/dev/null || true
+            sudo ip netns pids ndiso 2>/dev/null | xargs -r sudo kill -9 || true
+            sudo ip netns del ndiso 2>/dev/null || true
+            sudo nft delete table inet neodesk_isolation 2>/dev/null || true
+            left="$(sudo nft list tables 2>/dev/null | grep -c neodesk_isolation || true)"
+          fi
+          left="$(echo "$left" | tr -d '[:space:]')"
+          echo "isolation rules left: $left"
+          test "$left" = 0
+      # The response parts scan their output for the device's key, tokens
+      # and passwords before they end; out of a run that ended before the
+      # scan is not published
+      - name: Hold back the results of an unscanned response run
+        if: always() && endsWith(matrix.part, '-response')
+        shell: bash
+        run: |
+          if [ ! -f out/secret-scan-done ]; then
+            find out -mindepth 1 -delete
+            echo "The run ended before its secret scan; its results are not published." > out/secret-scan.txt
+          fi
       - name: Put the hosts file back
         if: always()
         shell: bash

@@ -90,6 +90,31 @@ def painted(page):
 # once the device ends the connection, and wait for a picture again
 # (result "switch").
 SWITCH = os.environ.get("VIEWER_SWITCH_SESSION", "")
+# VIEWER_HOLD_FILE: once the session is up (a picture, or the password
+# taken and the session open for 15 s), write "up" to this file and keep the
+# session open for up to VIEWER_HOLD_SECONDS, watching whether the device
+# ends it (result "ended_by_device", "after_end").
+HOLD = os.environ.get("VIEWER_HOLD_FILE", "")
+HOLD_SECONDS = int(os.environ.get("VIEWER_HOLD_SECONDS", "120"))
+
+
+def hold(page):
+    Path(HOLD).write_text("up", encoding="utf-8")
+    result["ended_by_device"] = False
+    deadline = time.time() + HOLD_SECONDS
+    while time.time() < deadline:
+        time.sleep(1)
+        text = visible_text(page)
+        button = page.get_by_role("button", name="Reconnect")
+        # The toolbar's own Disconnect button is no sign: the tab's status
+        # ("Ended") and the Reconnect button are
+        ended = (button.count() > 0 and button.first.is_visible()) or re.search(
+            r"\bended\b|\bclosed\b|web console", text, re.I)
+        if ended:
+            result["ended_by_device"] = True
+            result["after_end"] = text[:600]
+            shot(page, "11-ended")
+            return
 
 
 def switch_session(page):
@@ -156,8 +181,13 @@ with sync_playwright() as p:
         page.goto(f"{console}/remote/{device}?standalone=1", wait_until="domcontentloaded", timeout=60000)
         deadline = time.time() + 120
         typed = False
+        typed_at = None
         last = ""
         while time.time() < deadline:
+            if HOLD and typed_at and time.time() - typed_at > 15 and page.locator("canvas, video").count() > 0 \
+                    and not re.search(r"wrong|failed|refused|blocked|not allowed", visible_text(page), re.I):
+                result["connected"] = True
+                break
             time.sleep(2)
             if not result["viewer_opened"] and page.locator("canvas, video").count() > 0:
                 result["viewer_opened"] = True
@@ -168,6 +198,7 @@ with sync_playwright() as p:
                 field.first.fill(device_password)
                 field.first.press("Enter")
                 typed = True
+                typed_at = time.time()
                 continue
             pictures = painted(page)
             last = json.dumps(pictures)
@@ -190,6 +221,8 @@ with sync_playwright() as p:
             shot(page, "6-later")
         if result["frame"] and SWITCH:
             switch_session(page)
+        if HOLD and result["connected"]:
+            hold(page)
     except Exception as err:  # noqa: BLE001
         result["notes"].append(f"stopped: {err!r}"[:600])
         result["text"] = visible_text(page)

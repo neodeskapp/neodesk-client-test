@@ -79,6 +79,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -136,6 +137,11 @@ def record(kind, name, detail=""):
     with RESULTS.open("a", encoding="utf-8") as f:
         f.write(line + "\n")
     print(line, flush=True)
+    # While the output is held for the secret scan, the log still shows how
+    # far the run got: the kind and the name, never the detail
+    if HELD is not None:
+        sys.__stdout__.write(mask(f"{kind}\t{name}") + "\n")
+        sys.__stdout__.flush()
 
 
 def check(name, ok, detail=""):
@@ -1996,6 +2002,7 @@ def win_headless(c):
     check("j: NeoDesk Headless is installed with its service", service("NeoDesk Headless") == "Running", service("NeoDesk Headless"))
     status, made = c.json("POST", "/api/panel/tokens", {"name": "e2e headless"})
     token = made.get("token") or (made.get("data") or {}).get("token") or ""
+    remember_secret(token)
     code, out = run([str(HEADLESS_WIN / "neodesk.exe"), "--enroll", "--server", "127.0.0.1", "--key", server_key(), "--token", token, "--api", API], 120)
     info("j: neodesk --enroll", f"exit {code} {out.replace(token, '<token>').strip()[-300:]}")
     device_id = wait_for(lambda: (lambda i: i if re.fullmatch(r"\d{6,}", i) else None)(cli(HEADLESS_WIN, "--get-id")), 90, 3) or ""
@@ -4737,6 +4744,43 @@ def secret_forms(key):
     return [f for f in forms if len(f) >= 16]
 
 
+def remember_secret(value):
+    """A secret of the run the scan looks for (a token, a password)."""
+    if value and value not in SECRETS:
+        SECRETS.append(value)
+
+
+def remember_device_key():
+    """The device's Ed25519 secret key, read from the service's config
+    into memory, for the scan: the 64 bytes and the 32-byte seed in hex,
+    whose other forms secret_forms makes."""
+    import glob as globmod
+    if WINDOWS:
+        texts = []
+        for pattern in (r"C:\Windows\ServiceProfiles\**\*.toml",
+                        r"C:\Windows\System32\config\systemprofile\AppData\**\*.toml",
+                        r"C:\ProgramData\NeoDesk Headless\**\*.toml"):
+            for path in globmod.glob(pattern, recursive=True):
+                try:
+                    texts.append(Path(path).read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    pass
+        text = "\n".join(texts)
+    else:
+        p = subprocess.run(["sudo", "sh", "-c", "cat /root/.config/*/*.toml"], capture_output=True, timeout=60)
+        text = p.stdout.decode("utf-8", "replace")
+    found = False
+    for m in re.finditer(r"key_pair\s*=\s*\[\s*\[([0-9,\s]+)\]", text):
+        raw = bytes(int(x) for x in m.group(1).replace("\n", " ").split(",") if x.strip())
+        if len(raw) == 64:
+            remember_secret(raw.hex())
+            remember_secret(raw[:32].hex())
+            found = True
+    if not found:
+        KEYS_MISSED.append("the device's signing key")
+        sys.__stdout__.write("The device's signing key wasn't found in the service's config: the scan can't look for it.\n")
+
+
 def remember_key(wz, agent_id):
     """Reads an agent's key from Wazuh into memory; it leaves the harness
     only as its fingerprint."""
@@ -4787,14 +4831,18 @@ def publication_scan():
     input the scan couldn't read or a find fails the run: the artifacts
     are deleted, the output withheld, and the diagnostic is a fixed
     sentence. The publication stamp is written only when all held."""
-    if PART != "linux-wazuh":
+    if not (PART == "linux-wazuh" or PART.endswith("-response")):
         return
+    if PART.endswith("-response"):
+        remember_device_key()
     problems = 0
+    hits = []
 
-    def scan(data):
+    def scan(data, where=""):
         nonlocal problems
         if holds_secret(data):
             problems += 1
+            hits.append(where)
 
     def scan_tree(root):
         nonlocal problems
@@ -4802,17 +4850,31 @@ def publication_scan():
             try:
                 if path.is_symlink() or not path.is_file():
                     continue
-                scan(path.read_bytes())
+                scan(path.read_bytes(), str(path))
             except OSError:
                 problems += 1
     scan_tree(OUT)
     scan_tree(SRV)
     if HELD is not None:
-        scan(HELD.getvalue().encode("utf-8", "replace"))
-    roots = ["/root/.local/share", "/var/log", "/var/lib/neodesk-audit", "/var/lib/neodesk-wazuh", "/var/ossec/logs", "/var/ossec/queue/diff"]
+        scan(HELD.getvalue().encode("utf-8", "replace"), "the part's output")
+    if WINDOWS:
+        # The service's logs and folders on Windows
+        for root in (r"C:\ProgramData\NeoDesk Headless", r"C:\Windows\ServiceProfiles"):
+            if Path(root).exists():
+                for path in Path(root).rglob("*"):
+                    try:
+                        if path.is_file() and not path.is_symlink() and path.suffix != ".toml":
+                            scan(path.read_bytes(), str(path))
+                    except OSError:
+                        pass
+        roots = []
+    else:
+        roots = ["/root/.local/share", "/var/log", "/var/lib/neodesk-audit", "/var/lib/neodesk-wazuh", "/var/ossec/logs", "/var/ossec/queue/diff"]
     present = [r for r in roots if sh(f"sudo test -e '{r}'")[0] == 0]
     import tarfile
     try:
+        if not present:
+            raise StopIteration
         tar = subprocess.run(["sudo", "tar", "-cf", "-", "--exclude=/var/log/journal", *present], capture_output=True, timeout=600)
         # 1: a log grew while it was read, its content is in the archive
         if tar.returncode not in (0, 1):
@@ -4824,25 +4886,31 @@ def publication_scan():
                     if handle is None:
                         problems += 1
                     else:
-                        scan(handle.read())
+                        scan(handle.read(), member.name)
+    except StopIteration:
+        pass
     except (tarfile.TarError, OSError, subprocess.SubprocessError):
         problems += 1
-    for cmd in (["sudo", "journalctl", "--no-pager", "-o", "cat"],
-                ["sh", "-c", "set -e; for c in $(docker ps -aq); do docker logs \"$c\" 2>&1; done"]):
+    for cmd in ([] if WINDOWS else [["sudo", "journalctl", "--no-pager", "-o", "cat"],
+                ["sh", "-c", "set -e; for c in $(docker ps -aq); do docker logs \"$c\" 2>&1; done"]]):
         try:
             p = subprocess.run(cmd, capture_output=True, timeout=600)
             if p.returncode != 0:
                 problems += 1
-            scan(p.stdout)
+            scan(p.stdout, cmd[1] if cmd[0] == "sudo" else "docker logs")
         except (OSError, subprocess.SubprocessError):
             problems += 1
     passed = problems == 0 and not KEYS_MISSED and bool(SECRETS)
+    if hits:
+        # Where, never what
+        sys.__stdout__.write("A secret of the run was found in: " + ", ".join(sorted(set(hits)))[:2000] + "\n")
     if not passed:
         for child in OUT.iterdir():
             shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()
         RESULTS.write_text("", encoding="utf-8")
         (OUT / "secret-scan.txt").write_text("The artifacts were deleted: the key scan failed.\n", encoding="utf-8")
-    check("w: every Wazuh agent key of the run was collected and found in nothing the job publishes, the server's folder, the logs, the journal "
+    what = "Wazuh agent key" if PART == "linux-wazuh" else "device key, token and password"
+    check(f"s: every {what} of the run was collected and found in nothing the job publishes, the server's folder, the logs, the journal "
           "or the containers' logs", passed)
     release_output(passed)
     if passed:
@@ -5036,11 +5104,702 @@ def linux_wazuh(c, device_id):
 
 # --- the run -------------------------------------------------------------
 
+
+# --- device response actions (neodeskapp/neodesk-client#273) ------------
+
+RESPONSE_TARGET = 10  # seconds from the API call to the device's result
+OUTSIDE_ADDR6 = "2606:4700:4700::1111"
+
+
+def open_outside(addr, port=80):
+    """A TCP connection to a host outside every allow list, opened now;
+    None when it doesn't open (no IPv6 on the runner)."""
+    import socket
+    family = socket.AF_INET6 if ":" in addr else socket.AF_INET
+    s = socket.socket(family, socket.SOCK_STREAM)
+    s.settimeout(6)
+    try:
+        s.connect((addr, port))
+        return s
+    except OSError:
+        s.close()
+        return None
+
+
+def exchange(sock, timeout=4):
+    """Sends a request on the connection and reads its answer whole (the
+    head of a HEAD request): "answer", "closed" for an orderly close by
+    the far end, "reset", or "timeout" when nothing comes."""
+    import socket
+    sock.settimeout(timeout)
+    try:
+        sock.sendall(b"HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: keep-alive\r\n\r\n")
+        got = b""
+        while b"\r\n\r\n" not in got:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return "closed" if not got else "answer"
+            got += chunk
+        return "answer"
+    except socket.timeout:
+        return "timeout"
+    except (ConnectionResetError, ConnectionAbortedError):
+        return "reset"
+    except OSError as err:
+        # WinError 10060/10053/10054 and their kin: the firewall dropped it
+        return "timeout" if "timed out" in str(err).lower() else "reset"
+
+
+def runner_address():
+    """This runner's own IPv4 address on its network (not loopback)."""
+    import socket
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 9))  # no packet goes out
+        return probe.getsockname()[0]
+    finally:
+        probe.close()
+ND_NS = "ndiso"
+ND_NS_HOST = "10.231.0.1"
+ND_NS_DEVICE = "10.231.0.2"
+# Hosts outside every allow list: an address and a name
+OUTSIDE_ADDR = "1.1.1.1"
+OUTSIDE_NAME = "example.com"
+
+
+RESPONSE_TOKEN = {"token": ""}
+
+
+def api_json(method, path, body=None):
+    """A call of the server's own API (port 21114) as the admin, where the
+    response routes are."""
+    for _ in range(2):
+        if not RESPONSE_TOKEN["token"]:
+            RESPONSE_TOKEN["token"] = api_token()
+        status, answer = fetch_json(API + path, method=method, body=body,
+                                    headers={"Authorization": f"Bearer {RESPONSE_TOKEN['token']}"})
+        if status != 401:
+            return status, answer
+        RESPONSE_TOKEN["token"] = ""
+    return status, answer
+
+
+def response_state(c, device_id):
+    status, answer = api_json("GET", f"/api/peers/{device_id}/response")
+    return answer if status == 200 else {}
+
+
+def response_post(c, device_id, body):
+    """POST an action; (HTTP status, answer, time of the call)."""
+    t0 = time.time()
+    status, answer = api_json("POST", f"/api/peers/{device_id}/response", body)
+    return status, answer, t0
+
+
+def response_action(c, device_id, action_id):
+    for a in response_state(c, device_id).get("actions") or []:
+        if a.get("action_id") == action_id:
+            return a
+    return None
+
+
+FINAL = ("done", "refused", "failed", "timeout", "expired", "withdrawn", "superseded")
+
+
+def response_wait(c, device_id, action_id, statuses=FINAL, seconds=90, every=0.5):
+    """The action once its status is one of `statuses`, and the seconds it
+    took from now."""
+    t0 = time.time()
+    found = wait_for(lambda: (lambda a: a if a and a.get("status") in statuses else None)(
+        response_action(c, device_id, action_id)), seconds, every)
+    return found, time.time() - t0
+
+
+def response_run(c, device_id, label, body, statuses=FINAL, seconds=90):
+    """Takes an action through the API and waits for the device's result.
+    Returns the action as the server keeps it, or None."""
+    status, answer, t0 = response_post(c, device_id, body)
+    action = answer.get("action") or {}
+    if not check(f"{label}: the API takes it", status == 202 and action.get("action_id"), f"HTTP {status} {json.dumps(answer)[:300]}"):
+        return None
+    found, _ = response_wait(c, device_id, action["action_id"], statuses, seconds)
+    took = time.time() - t0
+    info(f"{label}: the device's result", f"{json.dumps(found)[:600]} after {took:.1f} s")
+    return dict(found or {}, took=took)
+
+
+def report_of(c, device_id):
+    return ((response_state(c, device_id).get("state") or {}).get("report")) or {}
+
+
+def local_release_seen(c, device_id):
+    """The device's report says released_by local_admin, or the server
+    recorded that report: the field lasts only until the device applies the
+    server's next revision, which the server sends at once."""
+    report = report_of(c, device_id) or {}
+    if report.get("released_by") == "local_admin":
+        return report
+    # The server writes it to the console's audit log
+    _, answer = c.json("GET", "/api/settings/audit?limit=200")
+    for row in (answer or {}).get("data") or []:
+        text = json.dumps(row)
+        if device_id in text and "released_by=local_admin" in text:
+            return row
+    return None
+
+
+def report_wait(c, device_id, test, seconds=90, every=1):
+    return wait_for(lambda: (lambda r: r if r and test(r) else None)(report_of(c, device_id)), seconds, every)
+
+
+def response_capabilities(c, device_id, want, prefix):
+    """The server's view of what the device listed: `want` maps each
+    member of the answer's capabilities to the value it must have."""
+    caps = wait_for(lambda: (lambda s: s.get("capabilities") if (s.get("capabilities") or {}).get("nudge") else None)(
+        response_state(c, device_id)), 150, 3) or {}
+    info(f"{prefix}: what the server says the device can do", caps)
+    for key, value in want.items():
+        check(f"{prefix}: capabilities: {key} is {value}", caps.get(key) == value, caps)
+
+
+def held_session(device_id, password, label):
+    """A Viewer session to the device, held open in the background: the
+    report's holder and the thread, once the session is up; (None, None)
+    when it doesn't come up."""
+    pw = WORK / f"{label}-device-password"
+    pw.write_text(password, encoding="utf-8")
+    up = WORK / f"{label}-up"
+    up.unlink(missing_ok=True)
+    holder = {}
+    env = dict(os.environ, VIEWER_HOLD_FILE=str(up), VIEWER_HOLD_SECONDS="90")
+
+    def go():
+        code, out = run([sys.executable, str(HERE / "viewer.py"), CONSOLE, "admin", str(WORK / "admin-password"),
+                         str(device_id), str(pw), str(OUT), label], 420, env=env)
+        try:
+            holder["report"] = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            holder["report"] = {"notes": [out[-400:]]}
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    if wait_for(lambda: up.exists() or not t.is_alive(), 240, 2) and up.exists():
+        return holder, t
+    t.join(30)
+    info(f"{label}: the session didn't come up", holder.get("report"))
+    return None, None
+
+
+def response_one_shots(c, device_id, prefix, message, set_password):
+    """End sessions with a session open, and the message where the device
+    shows it, else refused at once by the server. `set_password` gives the
+    device a password for the Viewer."""
+    password = f"Nd-e2e-{random.randrange(10**8, 10**9)}"
+    remember_secret(password)
+    set_password(password)
+    holder, viewer = held_session(device_id, password, "response-session")
+    # NeoDesk Headless takes shell and file sessions; the Viewer opens a
+    # remote-desktop session, which Headless doesn't keep. What it proves
+    # here is the refusal path; ending a running session is in the
+    # client's own tests and the desktop parts
+    # held_session's holder fills only when the Viewer ends; the thread says
+    # whether the session came up
+    info(f"{prefix}: a Viewer session to the device", "open" if viewer is not None else "not open")
+    ended = response_run(c, device_id, f"{prefix}: end sessions", {"action": "end_sessions"})
+    data = {}
+    if ended:
+        data = (ended.get("result") or {}).get("data") or ended.get("result") or {}
+        check(f"{prefix}: end sessions is done", ended.get("status") == "done", ended)
+        info(f"{prefix}: end sessions ended", data)
+        check(f"{prefix}: end sessions: from the API call to the result in under {RESPONSE_TARGET} s (the nudge)",
+              ended["took"] < RESPONSE_TARGET, f"{ended['took']:.1f} s")
+    after = ""
+    if viewer:
+        viewer.join(150)
+        report = holder.get("report") or {}
+        after = str(report.get("after_end") or report.get("notes") or "")
+        info(f"{prefix}: the Viewer's session at the end", after)
+    if WINDOWS:
+        # Headless on Windows keeps the Viewer's remote session: it must end
+        check(f"{prefix}: end sessions ended the Viewer's remote session",
+              (data.get("ended") or 0) >= 1 and "remote" in (data.get("kinds") or []), data)
+        check(f"{prefix}: the Viewer says its session ended", re.search(r"\bended\b", after, re.I) is not None, after[:300])
+    # Sent again under the same action the device answers from its ledger:
+    # the server counts it once (the server's own tests cover the resend)
+    if message is None:
+        status, answer, _ = response_post(c, device_id, {"action": "message", "title": "Notice", "text": "Hello"})
+        check(f"{prefix}: a message to a device that can't show it is refused at once (capability_missing)",
+              status == 409 and answer.get("error") == "capability_missing", f"HTTP {status} {answer}")
+    else:
+        message()
+    return password
+
+
+def blocked_session(device_id, password, prefix):
+    """A new Viewer session while the device's IT blocks new sessions: it
+    doesn't come up, and the page says it is blocked."""
+    report = viewer_session(device_id, password, "response-blocked")
+    text = " ".join([str(report.get("text", ""))] + [str(n) for n in report.get("notes", [])])
+    check(f"{prefix}: blocked: a new session doesn't come up", not report.get("frame") and not report.get("connected"),
+          report.get("notes"))
+    check(f"{prefix}: blocked: the caller is told the sessions are blocked", re.search(r"blocked", text, re.I) is not None,
+          text[:400])
+
+
+def linux_ns_password(password):
+    """The device's password for the Viewer, through a root-only file: no
+    secret on a sudo command line."""
+    path = WORK / "ns-password"
+    path.write_text(password, encoding="utf-8")
+    sh(f"sudo install -m 0600 -o root '{path}' /root/.nd-e2e-pw && rm -f '{path}'", 30)
+    linux_ns('neodesk --password "$(cat /root/.nd-e2e-pw)"; rm -f /root/.nd-e2e-pw', 60)
+
+
+def linux_ns(script, timeout=120):
+    """Runs `script` as root in the device's network namespace."""
+    return sh(f"sudo ip netns exec {ND_NS} bash -c {shlex.quote(script)}", timeout)
+
+
+def linux_ns_up():
+    """A network namespace for the device with its own firewall, reaching
+    this runner at ND_NS_HOST and the internet through NAT. Nothing of the
+    isolation can reach the runner's own firewall."""
+    # nftables, the tool the device prefers (its iptables chains are tested
+    # in the client's own tests)
+    sh("sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nftables >/dev/null", 300)
+    code, out = sh(f"""set -e
+sudo ip netns add {ND_NS}
+sudo ip link add nd-host type veth peer name nd-dev
+sudo ip link set nd-dev netns {ND_NS}
+sudo ip addr add {ND_NS_HOST}/24 dev nd-host
+sudo ip link set nd-host up
+sudo ip netns exec {ND_NS} ip addr add {ND_NS_DEVICE}/24 dev nd-dev
+sudo ip netns exec {ND_NS} ip link set nd-dev up
+sudo ip netns exec {ND_NS} ip link set lo up
+sudo ip netns exec {ND_NS} ip route add default via {ND_NS_HOST}
+sudo sysctl -qw net.ipv4.ip_forward=1
+sudo iptables -t nat -A POSTROUTING -s {ND_NS_DEVICE}/32 -j MASQUERADE -m comment --comment nd-response-e2e
+sudo iptables -I FORWARD 1 -s {ND_NS_DEVICE}/32 -j ACCEPT -m comment --comment nd-response-e2e
+sudo iptables -I FORWARD 1 -d {ND_NS_DEVICE}/32 -j ACCEPT -m comment --comment nd-response-e2e
+# The namespace's own resolver: the runner's upstream, not its 127.0.0.53
+up=$(awk '/^nameserver/ {{print $2; exit}}' /run/systemd/resolve/resolv.conf 2>/dev/null || true)
+sudo mkdir -p /etc/netns/{ND_NS}
+echo "nameserver ${{up:-168.63.129.16}}" | sudo tee /etc/netns/{ND_NS}/resolv.conf >/dev/null
+""", 120)
+    check("i: the device's network namespace is up", code == 0, out.strip()[-400:])
+    return code == 0
+
+
+def linux_ns_down():
+    """Takes the namespace away with everything in it, the device's rules
+    too. Runs whatever happened before."""
+    sh(f"""sudo ip netns pids {ND_NS} 2>/dev/null | xargs -r sudo kill -9
+sudo ip netns del {ND_NS} 2>/dev/null
+sudo ip link del nd-host 2>/dev/null
+while sudo iptables -t nat -D POSTROUTING -s {ND_NS_DEVICE}/32 -j MASQUERADE -m comment --comment nd-response-e2e 2>/dev/null; do :; done
+while sudo iptables -D FORWARD -s {ND_NS_DEVICE}/32 -j ACCEPT -m comment --comment nd-response-e2e 2>/dev/null; do :; done
+while sudo iptables -D FORWARD -d {ND_NS_DEVICE}/32 -j ACCEPT -m comment --comment nd-response-e2e 2>/dev/null; do :; done
+sudo rm -rf /etc/netns/{ND_NS}
+sudo systemctl stop neodesk 2>/dev/null
+sudo systemctl stop neodesk-isolation 2>/dev/null
+sudo rm -f {NS_DROPIN} {NS_DROPIN_BOOT}
+sudo systemctl daemon-reload
+true""", 60)
+    # The runner itself was never isolated: nothing of NeoDesk's is in its
+    # firewall
+    _, tables = sh("sudo nft list tables 2>/dev/null; sudo iptables -S 2>/dev/null | grep -c NEODESK_ISO || true")
+    check("i: the runner's own firewall has nothing of the isolation", "neodesk_isolation" not in tables and tables.strip().endswith("0"), tables.strip()[-300:])
+
+
+NS_DROPIN = "/etc/systemd/system/neodesk.service.d/e2e-netns.conf"
+# The boot unit loads the saved rules: in the device's namespace too, never
+# into the runner's own network
+NS_DROPIN_BOOT = "/etc/systemd/system/neodesk-isolation.service.d/e2e-netns.conf"
+BOOT_DIR = "/var/lib/neodesk-isolation"
+BOOT_SCRIPT = BOOT_DIR + "/isolation.nft"
+
+
+def linux_headless_ns(c):
+    """k: NeoDesk Headless of desktop_run, its service in the network
+    namespace from its first start (systemd's NetworkNamespacePath), enrolled
+    from there with the server's address on the runner's side of the
+    namespace. Nothing of the device runs in the runner's own network."""
+    if not linux_ns_up():
+        return None
+    for dropin in (NS_DROPIN, NS_DROPIN_BOOT):
+        sh(f"sudo mkdir -p {Path(dropin).parent} && printf '[Service]\\nNetworkNamespacePath=/run/netns/{ND_NS}\\n' | sudo tee {dropin} >/dev/null", 60)
+    sh("sudo systemctl daemon-reload", 60)
+    folder = Path(os.environ.get("RUN_HEADLESS", "run-headless"))
+    deb = next(iter(sorted(folder.glob("*amd64.deb")) or sorted(folder.glob("*.deb"))), None)
+    check("k: the Headless build's deb is there", bool(deb), str(folder))
+    if not deb:
+        return None
+    code, out = sh(f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq '{deb}'", 900)
+    check("k: NeoDesk Headless installs with its service", code == 0 and sh("systemctl is-active neodesk")[1].strip() == "active", out.strip()[-300:])
+    pid = sh("systemctl show -p MainPID --value neodesk")[1].strip()
+    same = sh(f"sudo readlink /proc/{pid}/ns/net; sudo ip netns exec {ND_NS} readlink /proc/self/ns/net")[1].split()
+    check("k: the service runs in the device's namespace", len(same) == 2 and same[0] == same[1], same)
+    status, made = c.json("POST", "/api/panel/tokens", {"name": "e2e headless"})
+    token = made.get("token") or (made.get("data") or {}).get("token") or ""
+    remember_secret(token)
+    api = f"http://{ND_NS_HOST}:21114"
+    # The token through a root-only file: no secret on a sudo command line
+    tfile = WORK / "ns-token"
+    tfile.write_text(token, encoding="utf-8")
+    sh(f"sudo install -m 0600 -o root '{tfile}' /root/.nd-e2e-token && rm -f '{tfile}'", 30)
+    code, out = linux_ns(f"neodesk --enroll --server {ND_NS_HOST} --key '{server_key()}' --token \"$(cat /root/.nd-e2e-token)\" --api '{api}'; "
+                         "rc=$?; rm -f /root/.nd-e2e-token; exit $rc", 120)
+    info("k: neodesk --enroll in the namespace", f"exit {code} {out.replace(token, '<token>').strip()[-300:]}")
+
+    def headless_id():
+        lines = linux_ns("neodesk --get-id")[1].strip().splitlines()
+        found = lines[-1].strip() if lines else ""
+        return found if re.fullmatch(r"\d{6,}", found) else None
+    device_id = wait_for(headless_id, 60, 3) or ""
+    listed = wait_for(lambda: device_listed(c, device_id), 150, 5) if device_id else None
+    check("k: Headless is in the console's device list, enrolled by its token", bool(listed), f"ID {device_id} {short(listed)}")
+    return device_id if listed else None
+
+
+def ns_reaches(target, timeout=6):
+    """Whether a TCP connection from the device's namespace to target
+    (host:port) opens."""
+    host, port = target.rsplit(":", 1)
+    code, _ = linux_ns(f"timeout {timeout} bash -c 'exec 3<>/dev/tcp/{host}/{port}'", timeout + 5)
+    return code == 0
+
+
+def ns_has_connection(target):
+    """Whether a process in the namespace talks to target (host:port) now
+    or did a moment ago."""
+    return target in linux_ns("ss -tan")[1]
+
+
+def ns_resolves(name):
+    code, out = linux_ns(f"getent ahostsv4 {name} | head -1", 20)
+    return code == 0 and out.strip() != ""
+
+
+def ns_table():
+    return linux_ns("nft list table inet neodesk_isolation 2>/dev/null")[1]
+
+
+def ns_cut(on):
+    """The device can't reach the NeoDesk server (a table of the test's own
+    in the namespace, before NeoDesk's), or can again."""
+    if on:
+        return linux_ns(f"nft -f - <<'EOF'\ntable inet e2e_cut {{\n\tchain out {{\n\t\ttype filter hook output priority filter - 20; policy accept;\n\t\tip daddr {ND_NS_HOST} drop\n\t}}\n}}\nEOF")[0] == 0
+    return linux_ns("nft delete table inet e2e_cut 2>/dev/null; true")[0] == 0
+
+
+def linux_response(c, device_id):
+    """r: the response actions on NeoDesk Headless for Linux, each through
+    the server's API, with the device in a network namespace of its own
+    (linux_headless_ns): the runner itself is never isolated."""
+    prefix = "r"
+    response_capabilities(c, device_id, {"nudge": True, "end_sessions": "typed", "block_sessions": "device",
+                                         "lock_screen": True, "isolate": True, "message": False}, prefix)
+    password = response_one_shots(c, device_id, prefix, None, linux_ns_password)
+    locked = response_run(c, device_id, f"{prefix}: lock the screen", {"action": "lock_screen"})
+    if locked:
+        # Nobody is signed in on a runner's desktop
+        check(f"{prefix}: lock the screen with nobody signed in is refused no_user_session",
+              locked.get("status") == "refused" and locked.get("code") == "no_user_session", locked)
+        check(f"{prefix}: lock: result in under {RESPONSE_TARGET} s", locked["took"] < RESPONSE_TARGET, f"{locked['took']:.1f} s")
+    # Block and allow again
+    blocked = response_run(c, device_id, f"{prefix}: block new sessions", {"action": "block_sessions"}, ("done", "refused", "failed"))
+    report = report_wait(c, device_id, lambda r: r.get("blocked") is True, 60)
+    check(f"{prefix}: the device reports the block", bool(report) and report.get("blocked_since"), report)
+    if blocked:
+        check(f"{prefix}: block: the device's report in under {RESPONSE_TARGET} s", blocked["took"] < RESPONSE_TARGET, f"{blocked['took']:.1f} s")
+    blocked_session(device_id, password, prefix)
+    response_run(c, device_id, f"{prefix}: allow new sessions", {"action": "allow_sessions"}, ("done", "refused", "failed"))
+    check(f"{prefix}: the device reports the block lifted", bool(report_wait(c, device_id, lambda r: r.get("blocked") is False, 60)))
+
+    # The device audit file records the local release (switched on here)
+    linux_ns("neodesk --option nd-audit-file Y", 60)
+
+    # Isolation; the device runs in its own namespace
+    check(f"{prefix}: before isolating, the namespace reaches the internet", ns_reaches(f"{OUTSIDE_ADDR}:443"))
+    check(f"{prefix}: before isolating, the namespace resolves names", ns_resolves(OUTSIDE_NAME))
+    check(f"{prefix}: the namespace reaches the NeoDesk server's API", ns_reaches(f"{ND_NS_HOST}:21114"))
+
+    # Isolate: confirmed, outside blocked, server and names reachable
+    iso = response_run(c, device_id, f"{prefix}: isolate", {"action": "isolate", "override_protected": True},
+                       ("done", "refused", "failed"))
+    if iso:
+        check(f"{prefix}: isolate is done", iso.get("status") == "done", iso)
+        check(f"{prefix}: isolate: from the API call to the device's report in under {RESPONSE_TARGET} s",
+              iso["took"] < RESPONSE_TARGET, f"{iso['took']:.1f} s")
+    table = ns_table()
+    (OUT / "isolation-nftables.txt").write_text(table, encoding="utf-8")
+    check(f"{prefix}: the namespace has NeoDesk's table, dropping the rest", "policy drop" in table, table[:400])
+    check(f"{prefix}: isolated: a host outside the allow list can't be reached", not ns_reaches(f"{OUTSIDE_ADDR}:443"))
+    check(f"{prefix}: isolated: the NeoDesk server stays reachable", ns_reaches(f"{ND_NS_HOST}:21114"))
+    check(f"{prefix}: isolated: names resolve", ns_resolves(OUTSIDE_NAME))
+    confirmed = report_wait(c, device_id, lambda r: r.get("isolated") and r.get("confirmed"), 150, 3)
+    check(f"{prefix}: the device confirms the isolation with the next sealed answer", bool(confirmed), report_of(c, device_id))
+
+    # A restart of the service: the table is gone as after a reboot and
+    # comes back before the device connects
+    sh("sudo systemctl stop neodesk", 60)
+    linux_ns("nft delete table inet neodesk_isolation")
+    check(f"{prefix}: with the service stopped and the table removed (a reboot), the namespace reaches the internet",
+          ns_reaches(f"{OUTSIDE_ADDR}:443"))
+    t0 = time.time()
+    sh("sudo systemctl start neodesk", 60)
+    back = wait_for(lambda: "policy drop" in ns_table(), 30, 0.5)
+    check(f"{prefix}: after the restart the isolation is back at once", bool(back), f"{time.time() - t0:.1f} s")
+    check(f"{prefix}: after the restart a host outside can't be reached", not ns_reaches(f"{OUTSIDE_ADDR}:443"))
+    check(f"{prefix}: after the restart the device reports it isolated and confirmed",
+          bool(report_wait(c, device_id, lambda r: r.get("isolated") and r.get("confirmed"), 150, 3)))
+
+    # At boot: the oneshot unit loads the saved rules before the network.
+    # A runner can't reboot; what stands in: the service stopped, the table
+    # flushed, and the unit started alone (in the device's namespace)
+    check(f"{prefix}: the saved rules are on disk for the next boot", sh(f"sudo test -s {BOOT_SCRIPT}")[0] == 0)
+    unit = sh("systemctl is-enabled neodesk-isolation; systemctl show neodesk-isolation -p Before -p WantedBy --value")[1]
+    check(f"{prefix}: the boot unit is enabled and runs before network-pre.target",
+          unit.startswith("enabled") and "network-pre.target" in unit, unit.strip())
+    sh("sudo systemctl stop neodesk", 60)
+    linux_ns("nft delete table inet neodesk_isolation")
+    check(f"{prefix}: with the service stopped and the table flushed, the namespace reaches the internet",
+          ns_reaches(f"{OUTSIDE_ADDR}:443"))
+    code, out = sh("sudo systemctl restart neodesk-isolation", 60)
+    check(f"{prefix}: the boot unit alone puts the isolation back", code == 0 and "policy drop" in ns_table(), out.strip()[-200:])
+    check(f"{prefix}: ... and a host outside can't be reached", not ns_reaches(f"{OUTSIDE_ADDR}:443"))
+    check(f"{prefix}: ... in the device's namespace only, not on the runner",
+          "neodesk_isolation" not in sh("sudo nft list tables")[1])
+    sh("sudo systemctl start neodesk", 60)
+    check(f"{prefix}: the service takes over and reports it isolated",
+          bool(report_wait(c, device_id, lambda r: r.get("isolated") and r.get("confirmed"), 150, 3)))
+    rights = sh(f"sudo stat -c '%U %a' {BOOT_DIR} {BOOT_SCRIPT}")[1].split()
+    check(f"{prefix}: the boot script's folder and the script are root's alone", rights == ["root", "700", "root", "600"], rights)
+
+    # A flush of the ruleset (`systemctl reload nftables`) takes NeoDesk's
+    # table away: the device puts it back at its next tick
+    linux_ns("nft flush ruleset")
+    back = wait_for(lambda: "policy drop" in ns_table(), 45, 3)
+    check(f"{prefix}: after a flush of the ruleset the table is back within 45 s", bool(back))
+    check(f"{prefix}: ... and a host outside can't be reached", not ns_reaches(f"{OUTSIDE_ADDR}:443"))
+    check(f"{prefix}: ... and the device still reports it isolated",
+          bool(report_wait(c, device_id, lambda r: r.get("isolated") and r.get("confirmed"), 60, 3)))
+
+    # Confirmed, then the server goes away: it holds past 10 minutes
+    ns_cut(True)
+    info(f"{prefix}: the NeoDesk server is cut off from the device for 10.5 minutes")
+    time.sleep(630)
+    check(f"{prefix}: a confirmed isolation holds while the server is away", "policy drop" in ns_table())
+    check(f"{prefix}: ... and a host outside still can't be reached", not ns_reaches(f"{OUTSIDE_ADDR}:443"))
+    ns_cut(False)
+    released = response_run(c, device_id, f"{prefix}: release the isolation", {"action": "release"}, ("done", "refused", "failed"), 120)
+    gone = wait_for(lambda: "neodesk_isolation" not in ns_table() and "policy drop" not in ns_table(), 60, 1)
+    check(f"{prefix}: released: NeoDesk's table is gone", bool(gone))
+    check(f"{prefix}: released: the saved rules for the boot are gone", sh(f"sudo test -e {BOOT_SCRIPT}")[0] != 0)
+    check(f"{prefix}: released: the namespace reaches the internet again", ns_reaches(f"{OUTSIDE_ADDR}:443"))
+    if released:
+        check(f"{prefix}: release is done", released.get("status") == "done", released)
+
+    # Isolated, then the server is cut off before the confirmation: it
+    # rolls back after 10 minutes and says so. A watcher in the
+    # namespace cuts within milliseconds of NeoDesk's table appearing,
+    # before the device's next sealed heartbeat can confirm it.
+    watcher = subprocess.Popen(["sudo", "ip", "netns", "exec", ND_NS, "bash", "-c",
+                                "until nft list table inet neodesk_isolation >/dev/null 2>&1; do sleep 0.02; done; "
+                                f"printf 'table inet e2e_cut {{\\n chain out {{\\n  type filter hook output priority filter - 20; policy accept;\\n  ip daddr {ND_NS_HOST} drop\\n }}\\n}}\\n' | nft -f -"])
+    status, answer, _ = response_post(c, device_id, {"action": "isolate", "override_protected": True})
+    action_id = (answer.get("action") or {}).get("action_id")
+    try:
+        watcher.wait(60)
+    except subprocess.TimeoutExpired:
+        watcher.kill()
+    applied = "policy drop" in ns_table()
+    cut = "e2e_cut" in linux_ns("nft list tables")[1]
+    check(f"{prefix}: isolated again and cut off right after", status == 202 and applied and cut, f"HTTP {status} applied={applied} cut={cut}")
+    info(f"{prefix}: the report before the cut", report_of(c, device_id))
+    time.sleep(570)
+    check(f"{prefix}: within the 10 minutes it is still isolated", "policy drop" in ns_table())
+    rolled = wait_for(lambda: "policy drop" not in ns_table(), 90, 2)
+    check(f"{prefix}: unconfirmed, the isolation rolls back after 10 minutes", bool(rolled))
+    check(f"{prefix}: rolled back: the namespace reaches the internet", ns_reaches(f"{OUTSIDE_ADDR}:443"))
+    ns_cut(False)
+    report = report_wait(c, device_id, lambda r: r.get("released_by") == "server_unreachable", 150, 3)
+    check(f"{prefix}: the device reports released_by server_unreachable", bool(report), report_of(c, device_id))
+    if action_id:
+        info(f"{prefix}: the server's view of that isolation", response_action(c, device_id, action_id))
+
+    # The administrator's way out on the device
+    iso = response_run(c, device_id, f"{prefix}: isolate for the local release", {"action": "isolate", "override_protected": True},
+                       ("done", "refused", "failed"))
+    code, out = linux_ns("neodesk --release-response", 60)
+    check(f"{prefix}: neodesk --release-response as root releases", code == 0 and "Released" in out, out.strip()[-200:])
+    check(f"{prefix}: released locally: NeoDesk's table is gone", "policy drop" not in ns_table())
+    report = wait_for(lambda: local_release_seen(c, device_id), 120, 3)
+    check(f"{prefix}: the device reports released_by local_admin", bool(report), report or report_of(c, device_id))
+    audit = wait_for(lambda: "client.response.released" in sh(f"sudo cat {LINUX_AUDIT} 2>/dev/null")[1], 30, 2)
+    check(f"{prefix}: the local release is in the device audit file", bool(audit))
+
+
+def win_firewall_rules():
+    return ps("Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'NeoDesk-isolation-*' } | "
+              "ForEach-Object { $_.DisplayName }").splitlines()
+
+
+def win_reaches(host, port, timeout=6):
+    out = ps(f"$c = New-Object System.Net.Sockets.TcpClient; $t = $c.ConnectAsync('{host}', {port}); "
+             f"if ($t.Wait({timeout * 1000}) -and $c.Connected) {{ 'open' }} else {{ 'closed' }}; $c.Close()", timeout + 20)
+    return out.strip().endswith("open")
+
+
+def win_resolves(name):
+    return bool(ps(f"(Resolve-DnsName -Name '{name}' -Type A -DnsOnly -ErrorAction SilentlyContinue | Where-Object {{ $_.IPAddress }}).IPAddress"))
+
+
+def win_cleanup():
+    """Whatever happened: no rule of the isolation stays on the runner."""
+    ps("Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'NeoDesk-isolation-*' } | Remove-NetFirewallRule")
+    check("i: the runner has no isolation rule left", not win_firewall_rules(), win_firewall_rules())
+
+
+def win_message(c, device_id, prefix):
+    title = f"E2E notice {random.randrange(1000, 9999)}"
+    status, answer, t0 = response_post(c, device_id, {"action": "message", "title": title,
+                                                     "text": "Please save your work.\nhttps://example.com stays text.",
+                                                     "wait_seconds": 120})
+    action_id = (answer.get("action") or {}).get("action_id")
+    if not check(f"{prefix}: the API takes the message", status == 202 and action_id, f"HTTP {status} {answer}"):
+        return
+    shown, _ = response_wait(c, device_id, action_id, ("running",) + FINAL, 60)
+    took = time.time() - t0
+    check(f"{prefix}: the message window is shown (running with shown_at)",
+          bool(shown) and shown.get("status") == "running" and shown.get("shown_at"), shown)
+    check(f"{prefix}: message shown in under {RESPONSE_TARGET} s from the API call", took < RESPONSE_TARGET, f"{took:.1f} s")
+    time.sleep(2)
+    shot("response-message")
+    dump = ui("dump", title)[1]
+    (OUT / "response-message-ui.txt").write_text(dump, encoding="utf-8")
+    # The box Windows draws for the service has no accessibility elements:
+    # the screenshot shows its text, and Enter presses its one button
+    check(f"{prefix}: the message window is on the screen with its title", dump.startswith("WINDOW"), dump[:300])
+    code, out = ui("keys", title, text="{ENTER}")
+    info(f"{prefix}: pressing OK", out.strip()[-200:])
+    done, _ = response_wait(c, device_id, action_id, FINAL, 60)
+    check(f"{prefix}: OK pressed: the message is done with confirmed_at",
+          bool(done) and done.get("status") == "done" and "confirmed_at" in json.dumps(done.get("result")), done)
+
+
+def win_response(c, device_id):
+    """r: the response actions on NeoDesk Headless for Windows (its service
+    as SYSTEM), each through the console's API. Isolation is short here:
+    the runner itself is isolated, so the 10-minute roll-back is tested on
+    Linux only."""
+    prefix = "r"
+    response_capabilities(c, device_id, {"nudge": True, "end_sessions": "typed", "block_sessions": "device",
+                                         "lock_screen": True, "isolate": True, "message": True}, prefix)
+    password = response_one_shots(c, device_id, prefix, lambda: win_message(c, device_id, prefix),
+                                  lambda pw: cli(HEADLESS_WIN, "--password", pw))
+    blocked = response_run(c, device_id, f"{prefix}: block new sessions", {"action": "block_sessions"}, ("done", "refused", "failed"))
+    check(f"{prefix}: the device reports the block", bool(report_wait(c, device_id, lambda r: r.get("blocked") is True, 60)))
+    if blocked:
+        check(f"{prefix}: block: the device's report in under {RESPONSE_TARGET} s", blocked["took"] < RESPONSE_TARGET, f"{blocked['took']:.1f} s")
+    blocked_session(device_id, password, prefix)
+    response_run(c, device_id, f"{prefix}: allow new sessions", {"action": "allow_sessions"}, ("done", "refused", "failed"))
+    # Each isolation of the runner lasts seconds: GitHub's runner can't
+    # renew its job while new connections are blocked (the step was
+    # cancelled 45 s into one). A watchdog removes the rules after 35 s
+    # whatever the test does; the long windows run on Linux in a namespace.
+    def window(label, inside):
+        dog = threading.Timer(35, lambda: ps("Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'NeoDesk-isolation-*' } | Remove-NetFirewallRule"))
+        t0 = time.time()
+        status, answer, _ = response_post(c, device_id, {"action": "isolate", "override_protected": True})
+        action_id = (answer.get("action") or {}).get("action_id")
+        if not check(f"{prefix}: {label}: the API takes the isolation", status == 202 and action_id, f"HTTP {status} {answer}"):
+            return
+        dog.start()
+        try:
+            applied = wait_for(lambda: len(win_firewall_rules()) >= 5, 15, 0.5)
+            check(f"{prefix}: {label}: Windows Firewall has NeoDesk's block rules in under {RESPONSE_TARGET} s",
+                  bool(applied) and time.time() - t0 < RESPONSE_TARGET, f"{time.time() - t0:.1f} s")
+            inside(action_id)
+        finally:
+            dog.cancel()
+        done, _ = response_wait(c, device_id, action_id, ("done", "refused", "failed"), 30)
+        info(f"{prefix}: {label}: the server's view of the isolation", done)
+
+    def first(_action_id):
+        # Connections opened before the isolation (wire format 5.2: every
+        # connection in and out except the allow list)
+        for label, sock in early:
+            if sock is None:
+                info(f"{prefix}: no {label} connection to the outside before isolating (no route)")
+                continue
+            # Cut: the request goes nowhere (a timeout) or the connection is
+            # reset; an orderly close by the far end proves nothing
+            seen = exchange(sock)
+            sock.close()
+            check(f"{prefix}: isolated: a {label} connection opened before the isolation is cut (timeout or reset)",
+                  seen in ("timeout", "reset"), seen)
+        check(f"{prefix}: isolated: {OUTSIDE_ADDR}:443 can't be reached", not win_reaches(OUTSIDE_ADDR, 443, 3))
+        check(f"{prefix}: isolated: the NeoDesk server stays reachable", fetch(API + "/api/health", timeout=5)[0] == 200)
+        check(f"{prefix}: isolated: names resolve", win_resolves(OUTSIDE_NAME))
+        # One listing (fast): the window has seconds
+        listing = run(["netsh", "advfirewall", "firewall", "show", "rule", "name=all", "verbose"], 30)[1]
+        blocks = [b for b in re.split(r"\r?\n\s*\r?\n", listing) if "NeoDesk-isolation-" in b]
+        (OUT / "isolation-windows-rules.txt").write_text("\n\n".join(blocks), encoding="utf-8")
+        t0 = time.time()
+        status, _, _ = response_post(c, device_id, {"action": "release"})
+        gone = wait_for(lambda: not win_firewall_rules(), 15, 0.5)
+        check(f"{prefix}: released through the console in under {RESPONSE_TARGET} s: no rule of NeoDesk's is left",
+              status == 202 and bool(gone) and time.time() - t0 < RESPONSE_TARGET, f"HTTP {status} {time.time() - t0:.1f} s")
+
+    def local():
+        code, out = run([str(HEADLESS_WIN / "neodesk.exe"), "--release-response"], 30)
+        check(f"{prefix}: neodesk --release-response elevated releases", "Released" in out, f"exit {code} {out.strip()[-200:]}")
+        check(f"{prefix}: released locally: no rule of NeoDesk's is left", bool(wait_for(lambda: not win_firewall_rules(), 10, 0.5)), win_firewall_rules())
+
+    def restart(action_id):
+        # Windows keeps the rules over a restart of the service (and a
+        # reboot); the service finds its state and keeps them. The restart
+        # waits until the device has saved the isolation (its result is
+        # in): a process stopped in the middle of one saves nothing
+        done, _ = response_wait(c, device_id, action_id, ("done", "refused", "failed"), 15)
+        check(f"{prefix}: before the restart the device has taken the isolation", bool(done) and done.get("status") == "done", done)
+        ps("Restart-Service -Name 'NeoDesk Headless' -Force", 60)
+        check(f"{prefix}: after a restart of the service the rules are in force", len(win_firewall_rules()) >= 5, win_firewall_rules()[:3])
+        check(f"{prefix}: after the restart {OUTSIDE_ADDR}:443 still can't be reached", not win_reaches(OUTSIDE_ADDR, 443, 4))
+        # The restarted service reconnects to the signal server first; the
+        # administrator's way out is at hand at once
+        local()
+
+    try:
+        check(f"{prefix}: before isolating, the runner reaches {OUTSIDE_ADDR}:443", win_reaches(OUTSIDE_ADDR, 443))
+        early = [("IPv4", open_outside(OUTSIDE_ADDR)), ("IPv6", open_outside(OUTSIDE_ADDR6))]
+        for label, sock in early:
+            if sock is not None:
+                # The same connection carries a request and its whole answer
+                # now, and stays open
+                seen = exchange(sock)
+                check(f"{prefix}: before isolating, the {label} connection to the outside carries a request", seen == "answer", seen)
+        window("isolate", first)
+        check(f"{prefix}: released: {OUTSIDE_ADDR}:443 is reachable again", win_reaches(OUTSIDE_ADDR, 443))
+        window("isolate, restart the service and release on the device", restart)
+        seen = wait_for(lambda: local_release_seen(c, device_id), 60, 3)
+        check(f"{prefix}: the device reports released_by local_admin", bool(seen), seen or report_of(c, device_id))
+    finally:
+        win_cleanup()
+    # Lock last: the runner's session stays locked
+    locked = response_run(c, device_id, f"{prefix}: lock the screen", {"action": "lock_screen"})
+    if locked:
+        check(f"{prefix}: lock the screen is done", locked.get("status") == "done", locked)
+        check(f"{prefix}: lock: result in under {RESPONSE_TARGET} s", locked["took"] < RESPONSE_TARGET, f"{locked['took']:.1f} s")
+        logon_ui = ps("Get-Process LogonUI -ErrorAction SilentlyContinue | ForEach-Object { $_.SessionId }")
+        check(f"{prefix}: the session shows the lock screen (LogonUI runs)", bool(logon_ui.strip()), logon_ui)
+
+
 def main():
     new_binary, old_binary = os.environ["SERVER_NEW"], os.environ.get("SERVER_OLD", "")
     wants_import = PART in ("linux", "win-companion") or PAIRING
     made = {}
-    if PART == "linux-wazuh":
+    if PART == "linux-wazuh" or PART.endswith("-response"):
         hold_output()
     info("part and mode", f"{PART} {MODE}")
     if PART == "mac-move":
@@ -5091,6 +5850,11 @@ def main():
           })
         if PART in TLS_PARTS:
             extra.update(api_tls())
+        if PART.endswith("-response"):
+            # An isolation needs the server's public address (wire format
+            # 5.3): the namespace's side of the runner on Linux, the
+            # runner's own address on Windows
+            extra["PANEL_PUBLIC_HOST"] = ND_NS_HOST if not WINDOWS else runner_address()
         if PART == "linux-wazuh":
             # The integrations' key file, which seals the Wazuh passwords and
             # the agent's enrolment key, is made in the keys folder
@@ -5172,6 +5936,23 @@ def main():
             if device_id:
                 with section("w: the Wazuh agent through the console (neodeskapp/neodesk-client#272)"):
                     linux_wazuh(c, device_id)
+        elif PART == "linux-response":
+            try:
+                device_id = None
+                with section("k: NeoDesk Headless joins the console from its own network namespace"):
+                    device_id = linux_headless_ns(c)
+                if device_id:
+                    with section("r: the response actions on Linux (neodeskapp/neodesk-client#273)"):
+                        linux_response(c, device_id)
+            finally:
+                linux_ns_down()
+        elif PART == "win-response":
+            device_id = None
+            with section("j: NeoDesk Headless joins the console"):
+                device_id = win_headless(c)
+            if device_id:
+                with section("r: the response actions on Windows (neodeskapp/neodesk-client#273)"):
+                    win_response(c, device_id)
         elif PART == "mac":
             with section("d: quick support on macOS"):
                 mac_quick_support(c, support, label)
