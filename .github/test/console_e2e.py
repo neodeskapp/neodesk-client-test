@@ -87,6 +87,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import uuid
 import urllib.request
 import zipfile
 from contextlib import contextmanager
@@ -4694,6 +4695,15 @@ def wazuh_install(c, device_id, conn, manager, label, on_start=None, wait=True):
     return final, started
 
 
+def synced_state(c, device_id, conn, state):
+    """Waits for the device's state, asking for a sync of Wazuh each
+    round: "connected" comes from Wazuh only."""
+    def seen():
+        c.json("POST", f"/api/integrations/wazuh/connections/{conn}/sync", {})
+        return wazuh_state(c, device_id, conn).get("state") == state
+    return wait_for(seen, 300, 15)
+
+
 def fleet_output(c, task_id):
     status, answer = c.json("GET", f"/api/panel/fleet/tasks/{task_id}/output")
     return json.dumps(answer)
@@ -4839,7 +4849,7 @@ def publication_scan():
     input the scan couldn't read or a find fails the run: the artifacts
     are deleted, the output withheld, and the diagnostic is a fixed
     sentence. The publication stamp is written only when all held."""
-    if not (PART == "linux-wazuh" or PART.endswith("-response")):
+    if not (PART in ("linux-wazuh", "win-wazuh") or PART.endswith("-response")):
         return
     if PART.endswith("-response"):
         remember_device_key()
@@ -4867,7 +4877,7 @@ def publication_scan():
         scan(HELD.getvalue().encode("utf-8", "replace"), "the part's output")
     if WINDOWS:
         # The service's logs and folders on Windows
-        for root in (r"C:\ProgramData\NeoDesk Headless", r"C:\Windows\ServiceProfiles"):
+        for root in (r"C:\ProgramData\NeoDesk Headless", r"C:\Windows\ServiceProfiles", str(STATE_WIN.parent), str(AGENT_WIN / "logs")):
             if Path(root).exists():
                 for path in Path(root).rglob("*"):
                     try:
@@ -4917,7 +4927,7 @@ def publication_scan():
             shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()
         RESULTS.write_text("", encoding="utf-8")
         (OUT / "secret-scan.txt").write_text("The artifacts were deleted: the key scan failed.\n", encoding="utf-8")
-    what = "Wazuh agent key" if PART == "linux-wazuh" else "device key, token and password"
+    what = "Wazuh agent key" if PART in ("linux-wazuh", "win-wazuh") else "device key, token and password"
     check(f"s: every {what} of the run was collected and found in nothing the job publishes, the server's folder, the logs, the journal "
           "or the containers' logs", passed)
     release_output(passed)
@@ -5221,6 +5231,456 @@ def wazuh_audit_file(c, wz, device_id, conn, agent_id):
           audit_switch(audit_lines_linux()[mark:]))
 
 
+def agent_action(c, device_id, conn, action, label, busy=("installing",)):
+    """Asks the console for remove or manage and waits until the job
+    ended: the state the console answered first and the final one."""
+    status, answer = 0, {}
+
+    def asked():
+        nonlocal status, answer
+        status, answer = c.json("POST", f"/api/devices/{device_id}/wazuh/agent/{action}", {"connection_id": conn})
+        # The client lists wazuh_agent_v2 in its next verified heartbeat
+        return not ((status == 409 and answer.get("code") == "client_too_old") or status == 502)
+    wait_for(asked, 240, 10)
+    started = (answer.get("data") or {}).get("agent_state") or {}
+    check(f"{label}: the console takes it", status == 200 and started.get("state") in busy,
+          f"HTTP {status} {answer.get('code')} {started.get('state')}")
+    if status != 200:
+        return started, {}
+    final = wait_for(lambda: (lambda s: s if s.get("state") not in busy + (None,) else None)(wazuh_state(c, device_id, conn)), 900, 10) or {}
+    info(f"{label}: the job ended", f"{final.get('state')} {final.get('code')} {final.get('message')}")
+    return started, final
+
+
+AGENT_WIN = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "ossec-agent"
+STATE_WIN = PF / "NeoDesk Wazuh" / "managed.json"
+
+
+def win_product_codes():
+    return ps("@(Get-ItemProperty 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' -ErrorAction SilentlyContinue "
+              "| Where-Object DisplayName -eq 'Wazuh Agent' | ForEach-Object { $_.PSChildName }) -join ','")
+
+
+def agent_gone_from_device():
+    """Nothing of the agent on the device: package, folder, unit, NeoDesk's state."""
+    left = []
+    if WINDOWS:
+        if win_product_codes():
+            left.append("product")
+        if AGENT_WIN.exists():
+            left.append(str(AGENT_WIN))
+        if service("WazuhSvc") not in ("", "Missing", None):
+            left.append("service " + str(service("WazuhSvc")))
+        if STATE_WIN.exists():
+            left.append("managed.json")
+        return left
+    if sh("dpkg -s wazuh-agent")[0] == 0:
+        left.append("package " + sh("dpkg-query -W -f='${db:Status-Status}' wazuh-agent")[1].strip())
+    if sh("sudo test -e /var/ossec")[0] == 0:
+        left.append("/var/ossec")
+    if sh("systemctl cat wazuh-agent")[0] == 0:
+        left.append("unit")
+    if sh("sudo test -e /var/lib/neodesk-wazuh/managed.json")[0] == 0:
+        left.append("managed.json")
+    return left
+
+
+def remove_through_neodesk(c, wz, device_id, conn, agent_id, label):
+    """w: the remove job uninstalls the agent NeoDesk manages, then NeoDesk
+    deletes it in Wazuh."""
+    started, final = agent_action(c, device_id, conn, "remove", label, busy=("removing",))
+    if not final:
+        return
+    check(f"{label}: the device answers that the agent is gone", final.get("state") == "removed", f"{final.get('state')} {final.get('code')} {final.get('message')}")
+    left = agent_gone_from_device()
+    check(f"{label}: nothing of the agent is left on the device", left == [], left)
+    output = fleet_output(c, started.get("task_id"))
+    check(f"{label}: the task's output says what it removed", "was removed" in output, output[-300:])
+    gone = wait_for(lambda: wz.agents(f"agents_list={agent_id}&select=id") == [], 300, 10)
+    check(f"{label}: NeoDesk deletes the agent in Wazuh after the device's answer", bool(gone), wz.agents(f"agents_list={agent_id}&select=id"))
+
+
+def agent_package_url(version):
+    if WINDOWS:
+        return f"https://packages.wazuh.com/4.x/windows/wazuh-agent-{version}-1.msi"
+    return f"https://packages.wazuh.com/4.x/apt/pool/main/w/wazuh-agent/wazuh-agent_{version}-1_amd64.deb"
+
+
+def previous_patch():
+    """The newest agent package before WAZUH_VERSION that Wazuh serves."""
+    major, minor, patch = (int(x) for x in WAZUH_VERSION.split("."))
+    for p in range(patch - 1, -1, -1):
+        version = f"{major}.{minor}.{p}"
+        url = agent_package_url(version)
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=60) as resp:
+                if resp.status == 200:
+                    return version, url
+        except Exception:  # noqa: BLE001
+            continue
+    return None, None
+
+
+def agent_file(name):
+    """A file of the agent's configuration folder, read as root."""
+    if WINDOWS:
+        try:
+            return (AGENT_WIN / name).read_bytes()
+        except OSError:
+            return b""
+    p = subprocess.run(["sudo", "cat", f"/var/ossec/etc/{name}"], capture_output=True, timeout=60)
+    return p.stdout
+
+
+def keys_sha():
+    return hashlib.sha256(agent_file("client.keys")).hexdigest()
+
+
+def block_of():
+    conf = agent_file("ossec.conf").decode("utf-8", "replace")
+    start, end = conf.find("<!-- NeoDesk begin"), conf.find("<!-- NeoDesk end -->")
+    return conf, (conf[start:end] if 0 <= start < end else "")
+
+
+def managed_state():
+    try:
+        if WINDOWS:
+            return json.loads(STATE_WIN.read_text(encoding="utf-8"))
+        return json.loads(sh("sudo cat /var/lib/neodesk-wazuh/managed.json")[1])
+    except (ValueError, OSError):
+        return {}
+
+
+def agent_version_on_device():
+    if WINDOWS:
+        try:
+            return json.loads((AGENT_WIN / "VERSION.json").read_text(encoding="utf-8")).get("version", "").lstrip("v")
+        except (ValueError, OSError):
+            return ""
+    return sh("dpkg-query -W -f='${Version}' wazuh-agent")[1].strip().split("-")[0]
+
+
+def restart_neodesk():
+    if WINDOWS:
+        ps("Restart-Service -Name 'NeoDesk Headless' -Force", 180)
+    else:
+        sh("sudo systemctl restart neodesk", 120)
+
+
+def install_agent_by_hand(url, manager, name):
+    """The agent of url installed as a person would, enrolled with the
+    manager's authd, its service started."""
+    if WINDOWS:
+        msi = WORK / "wazuh-agent-hand.msi"
+        urllib.request.urlretrieve(url, msi)
+        code, out = run(["msiexec.exe", "/i", str(msi), "/qn", "/norestart", f"WAZUH_MANAGER={manager}", f"WAZUH_AGENT_NAME={name}"], 900)
+        msi.unlink(missing_ok=True)
+        out2 = ps("Start-Service -Name WazuhSvc; (Get-Service -Name WazuhSvc).Status", 120)
+        return (0 if code in (0, 3010) and "Running" in out2 else code or 1), out + out2
+    deb = WORK / "wazuh-agent-adopt.deb"
+    code, out = sh(f"curl -fsSL '{url}' -o '{deb}' && sudo env WAZUH_MANAGER='{manager}' WAZUH_AGENT_NAME='{name}' apt-get install -y -qq '{deb}' "
+                   "&& sudo systemctl daemon-reload && sudo systemctl enable --now wazuh-agent", 900)
+    deb.unlink(missing_ok=True)
+    return code, out
+
+
+def manage_hand_agent(c, wz, env, device_id, conn, manager):
+    """w: an agent someone installed by hand, one patch behind the manager,
+    linked to the device by a person and then managed by NeoDesk: its block
+    goes in without a server, its key and registration stay, NeoDesk's state
+    and the adoption name the fingerprint of its own key. Then the upgrade
+    job installs the manager's version over it (Wazuh's own upgrade can't
+    fetch its package here), keeping key and block, and the remove job
+    takes it off the device and out of Wazuh."""
+    version, url = previous_patch()
+    if not check("w: Wazuh serves an agent one patch behind the manager", bool(version), WAZUH_VERSION):
+        return
+    hand_name = "adopt-" + device_id
+    code, out = install_agent_by_hand(url, manager, hand_name)
+    if not check(f"w: an agent {version} installed by hand runs", code == 0, out.strip()[-300:]):
+        return
+    listed = wait_for(lambda: (lambda a: a if a and a[0].get("status") == "active" else None)(wz.agents(f"name={hand_name}&select=id,status")), 240, 10) or []
+    if not check("w: the manager lists the agent installed by hand", len(listed) == 1, listed):
+        return
+    hand_id = listed[0]["id"]
+    key = remember_key(wz, hand_id)
+    # The device reports the agent with its next hourly inventory, which a
+    # start of the service sends at once
+    restart_neodesk()
+
+    def reported():
+        rows = server_rows("SELECT CAST(payload AS TEXT) FROM device_telemetry_snapshots WHERE device_id = ? AND kind = 'wazuh_agent'", device_id)
+        return rows and json.loads(rows[0][0]).get("agent_id") == hand_id
+    check("w: the device reports the agent installed by hand", bool(wait_for(reported, 300, 10)))
+    c.json("POST", f"/api/integrations/wazuh/connections/{conn}/sync", {})
+    status, linked = c.json("PUT", f"/api/integrations/wazuh/connections/{conn}/agents/{hand_id}/link", {"device_id": device_id})
+    check("w: a person links the agent to the device", status == 200 and (linked.get("data") or {}).get("device_id") == device_id,
+          f"HTTP {status} {linked.get('code')}")
+    keys_before = keys_sha()
+    conf_before, _ = block_of()
+    started, final = agent_action(c, device_id, conn, "manage", "w: NeoDesk manages the agent installed by hand")
+    if not final:
+        return
+    check("w: the manage job ends with the agent connected", final.get("state") in ("installed", "connected"), f"{final.get('state')} {final.get('code')} {final.get('message')}")
+    conf, block = block_of()
+    check("w: its configuration keeps everything before NeoDesk's block", conf.startswith(conf_before.rstrip("\n")), "")
+    check("w: NeoDesk's block holds labels, enrolment off and the device audit file, and no server",
+          block and "<server>" not in block and f'<label key="neodesk.device_id">{device_id}</label>' in block and "<enabled>no</enabled>" in block, block[:600])
+    check("w: client.keys is not written", keys_sha() == keys_before)
+    managed = managed_state()
+    check("w: NeoDesk's state names the agent and the fingerprint of its own key",
+          managed.get("connection") == conn and managed.get("agent_id") == hand_id and bool(key) and managed.get("key_fp") == key_fp(key), sorted(managed))
+    policy = managed.get("policy") or ""
+    if policy:
+        # The server sends a configuration-check policy: in place and scanned
+        if WINDOWS:
+            check("w: the policy file is in the agent's folder for SYSTEM and Administrators only", win_private(AGENT_WIN / policy), win_acl(AGENT_WIN / policy))
+            check("w: NeoDesk's block names the policy", f"{AGENT_WIN / policy}</policy>" in block)
+        else:
+            rights = sh(f"sudo stat -c '%U %G %a' '/var/ossec/etc/{policy}'")[1].split()
+            check("w: the policy file is in the agent's folder with root:wazuh 0640", rights == ["root", "wazuh", "640"], rights)
+            check("w: NeoDesk's block names the policy", f"/var/ossec/etc/{policy}</policy>" in block)
+
+        def scanned():
+            items = wz.call("GET", f"/sca/{hand_id}")["data"]["affected_items"]
+            return [i for i in items if str(i.get("policy_id", "")).startswith("neodesk")]
+        found = wait_for(scanned, 300, 15) or []
+        check("w: the agent's configuration check lists NeoDesk's policy", bool(found), [i.get("policy_id") for i in found])
+    else:
+        info("w: the policy file", "skipped: the server under test sends no sca_policy")
+    rows = server_rows("SELECT key_fp FROM wazuh_adoptions WHERE connection_id = ? AND agent_id = ?", conn, hand_id)
+    check("w: NeoDesk records the adoption with the key's fingerprint", bool(rows) and bool(key) and rows[0][0] == key_fp(key), len(rows))
+    # A second manage changes nothing on the device: the server refuses it
+    # (NeoDesk manages the agent already)
+    status, answer = c.json("POST", f"/api/devices/{device_id}/wazuh/agent/manage", {"connection_id": conn})
+    check("w: a second manage is refused, NeoDesk manages the agent already", status >= 400, f"HTTP {status} {answer.get('code')}")
+
+    upgrade_job(c, wz, env, device_id, conn, hand_id, key, version)
+    remove_through_neodesk(c, wz, device_id, conn, hand_id, "w: the managed agent removed")
+
+
+def upgrade_job(c, wz, env, device_id, conn, hand_id, key, version):
+    """w: the upgrade job over an agent NeoDesk took over. Wazuh's own
+    upgrade comes first and is made to fail (the manager can't reach the
+    package host); after its second failure the rollout sends the device
+    the upgrade job."""
+    if WINDOWS:
+        code, out = wsl("echo '127.0.0.1 packages.wazuh.com' >> /etc/hosts")
+    else:
+        container = env.get("WAZUH_MANAGER_CONTAINER", "")
+        code, out = sh(f"docker exec '{container}' sh -c 'echo \"127.0.0.1 packages.wazuh.com\" >> /etc/hosts'")
+    if not check("w: the manager can't fetch upgrade packages", code == 0, out.strip()[-200:]):
+        return
+    keys_before = keys_sha()
+    _, block_before = block_of()
+    status, answer = c.json("PATCH", f"/api/integrations/wazuh/connections/{conn}/rollout",
+                            {"enabled": True, "scope": "all", "version": WAZUH_VERSION})
+    if not check("w: a rollout of the manager's version runs", status == 200, f"HTTP {status} {answer.get('code')} {answer.get('error')}"):
+        return
+    try:
+        def upgraded():
+            # A test shortcut: the rollout runs every 15 minutes; the run
+            # is made due again each round instead of waiting
+            import sqlite3
+            db = sqlite3.connect(str(SRV / "db.sqlite3"), timeout=30)
+            try:
+                db.execute("UPDATE wazuh_rollouts SET last_run_ms = 0 WHERE connection_id = ?", (conn,))
+                db.commit()
+            finally:
+                db.close()
+            return agent_version_on_device() == WAZUH_VERSION
+        done = wait_for(upgraded, 900, 75)
+        check(f"w: the upgrade job installs {WAZUH_VERSION} over the agent {version}", bool(done), agent_version_on_device())
+        rows = server_rows("SELECT state, code, tries FROM wazuh_upgrades WHERE connection_id = ? AND agent_id = ?", conn, hand_id)
+        info("w: Wazuh's own upgrade", rows)
+        if not done:
+            return
+        check("w: the upgrade keeps the agent's key", keys_sha() == keys_before)
+        _, block_after = block_of()
+        check("w: the upgrade keeps NeoDesk's block", block_after == block_before and bool(block_after))
+        managed = managed_state()
+        check("w: NeoDesk's state still names the agent", managed.get("agent_id") == hand_id and managed.get("key_fp") == key_fp(key))
+        active = wait_for(lambda: (lambda a: a if a and a[0].get("status") == "active" and a[0].get("version", "").endswith(WAZUH_VERSION) else None)(
+            wz.agents(f"agents_list={hand_id}&select=id,status,version")), 300, 10) or []
+        check("w: Wazuh lists the same agent active on the new version", len(active) == 1, wz.agents(f"agents_list={hand_id}&select=id,status,version"))
+    finally:
+        c.json("PATCH", f"/api/integrations/wazuh/connections/{conn}/rollout", {"enabled": False})
+
+
+def wsl_path(path):
+    """A Windows path as WSL sees it: drives are mounted at /mnt/<letter>."""
+    p = str(Path(path).resolve())
+    return "/mnt/" + p[0].lower() + p[2:].replace("\\", "/")
+
+
+def wsl(script, timeout=300):
+    """A shell script as root in the runner's WSL1 Ubuntu (the default
+    distribution setup-wsl made), from a file."""
+    path = WORK / f"wsl-{uuid.uuid4().hex}.sh"
+    path.write_text("set -euo pipefail\n" + script + "\n", encoding="utf-8", newline="\n")
+    try:
+        # wsl.exe's own messages in UTF-8, not UTF-16
+        return run(["wsl.exe", "-u", "root", "--", "bash", wsl_path(path)], timeout, env={**os.environ, "WSL_UTF8": "1"})
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def wsl_wazuh_up(address):
+    """A Wazuh manager under WSL1 on this Windows runner: GitHub's Windows
+    runners run no Linux containers and have no nested virtualization, and
+    WSL1 shares the runner's network, so the agent and NeoDesk reach the
+    manager at the runner's own address. Its API gets a certificate for
+    that address from a CA made in this run; its admin login is the
+    package's own, on a manager only this runner reaches."""
+    folder = WORK / "wazuh-wsl"
+    folder.mkdir(parents=True, exist_ok=True)
+    out_dir = wsl_path(folder)
+    code, out = wsl(f"""
+cd /tmp
+curl -fsSL -o m.deb 'https://packages.wazuh.com/4.x/apt/pool/main/w/wazuh-manager/wazuh-manager_{WAZUH_VERSION}-1_amd64.deb'
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ./m.deb >/dev/null
+d=/var/ossec/api/configuration/ssl
+mkdir -p "$d"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=e2e-wazuh-ca -keyout /tmp/ca.key -out /tmp/ca.pem \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj /CN=wazuh.manager -keyout "$d/server.key" -out /tmp/s.csr 2>/dev/null
+printf 'subjectAltName=IP:{address},IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > /tmp/ext
+openssl x509 -req -in /tmp/s.csr -CA /tmp/ca.pem -CAkey /tmp/ca.key -CAcreateserial -days 2 -out "$d/server.crt" -extfile /tmp/ext 2>/dev/null
+rm -f /tmp/ca.key
+chown wazuh:wazuh "$d/server.key" "$d/server.crt"; chmod 0400 "$d/server.key"
+cp /tmp/ca.pem '{out_dir}/ca.pem'
+# What the test doesn't need stays off: the vulnerability scanner fetches
+# and unpacks its feed (gigabytes) and starved the runner under WSL1
+perl -0pi -e 's|(<vulnerability-detection>\\s*<enabled>)yes|${{1}}no|; s|(<indexer>\\s*<enabled>)yes|${{1}}no|; s|(<sca>\\s*<enabled>)yes|${{1}}no|; s|(<wodle name="syscollector">\\s*<disabled>)no|${{1}}yes|; s|(<syscheck>\\s*<disabled>)no|${{1}}yes|; s|(<rootcheck>\\s*<disabled>)no|${{1}}yes|' /var/ossec/etc/ossec.conf
+grep -A1 -E '<vulnerability-detection>|<indexer>' /var/ossec/etc/ossec.conf | head -4
+/var/ossec/bin/wazuh-control start >/dev/null 2>&1 || true
+""", 1200)
+    (OUT / "wazuh-wsl-up.log").write_text(out, encoding="utf-8")
+    if not check(f"w: Wazuh {WAZUH_VERSION} runs under WSL1 on this runner", code == 0 and (folder / "ca.pem").exists(), out.strip()[-300:]):
+        return None
+    env = {"WAZUH_API_URL": f"https://{address}:55000", "WAZUH_API_ADMIN_USER": "wazuh", "WAZUH_API_ADMIN_PASSWORD": "wazuh",
+           "CA": (folder / "ca.pem").read_text(encoding="utf-8")}
+    up = wait_for(lambda: WazuhAdmin(env).call("GET", "/")["data"].get("api_version"), 420, 10)
+    check("w: its API answers at the runner's address with the run's certificate", bool(up), up)
+    return env if up else None
+
+
+def wsl_wazuh_down():
+    code, out = wsl("tail -300 /var/ossec/logs/ossec.log 2>/dev/null || true", 120)
+    (OUT / "wazuh-manager-ossec.log").write_text(out, encoding="utf-8")
+    # The manager is left running: wazuh-control stop and wsl --shutdown
+    # hang under WSL1 on GitHub's runners, and the runner is lost about ten
+    # minutes later; the job's end takes the distribution with it
+
+
+def win_acl(path):
+    return ps(f"$a = Get-Acl -LiteralPath '{path}'; \"$($a.Owner) protected=$($a.AreAccessRulesProtected) \" + "
+              "(($a.Access | ForEach-Object { \"$($_.IdentityReference.Value):$($_.FileSystemRights)\" }) -join ',')")
+
+
+def win_private(path):
+    """Whether only SYSTEM and Administrators have rights on the file and
+    none of them are inherited."""
+    acl = win_acl(path)
+    if " protected=True " not in acl + " ":
+        return False
+    who = {e.split(":", 1)[0] for e in acl.split(" protected=True ", 1)[1].split(",") if e}
+    return bool(who) and who <= {"NT AUTHORITY\\SYSTEM", "BUILTIN\\Administrators"}
+
+
+def win_wazuh(c, device_id):
+    """w: the Wazuh agent job on Windows as NeoDesk Headless's SYSTEM
+    service (neodeskapp/neodesk#949, neodeskapp/neodesk-client#274): a
+    manager under WSL1 on this runner, the MSI installed with its hash,
+    the service started, client.keys and ossec.conf for SYSTEM and
+    Administrators only, the report's fingerprint, a second install that
+    changes nothing, the remove job, an agent one patch behind installed by
+    hand and managed, upgraded by the device job, removed again, and the
+    key in nothing the job publishes."""
+    address = runner_address()
+    env = wsl_wazuh_up(address)
+    if not env:
+        return
+    try:
+        # The agents sync is off for a new connection (neodeskapp/neodesk#965)
+        status, made = c.json("POST", "/api/integrations/wazuh/connections",
+                              {"name": "E2E Wazuh", "api_url": env["WAZUH_API_URL"], "ca_certs": env["CA"], "sync": {"agents": True}})
+        made = made.get("data") or made
+        conn = made.get("id") or ""
+        check("w: a connection to the Wazuh in the run, with the agents sync on", status in (200, 201) and conn and (made.get("sync") or {}).get("agents"),
+              f"HTTP {status} {made.get('code')} {made.get('sync')}")
+        status, setup = c.json("POST", f"/api/integrations/wazuh/connections/{conn}/setup",
+                               {"api_user": env["WAZUH_API_ADMIN_USER"], "api_password": env["WAZUH_API_ADMIN_PASSWORD"]}, timeout=300)
+        if not check("w: NeoDesk's setup makes its own API user and role", status == 200 and (setup.get("data") or {}).get("ok"), f"HTTP {status} {setup.get('code')}"):
+            return
+        wz = WazuhAdmin(env)
+        on_start = lambda s: remember_key(wz, s["agent_id"])  # noqa: E731
+        # The server names no MSI from Wazuh's checksum file, which gives the
+        # file as dist/<name> (it answers no_package): the MSI is named by
+        # hand, as on a server without internet, with the hash of Wazuh's
+        # checksum file, checked here against the file
+        url = agent_package_url(WAZUH_VERSION)
+        with urllib.request.urlopen(url, timeout=300) as resp:
+            msi_hash = hashlib.sha512(resp.read()).hexdigest()
+        with urllib.request.urlopen(f"https://packages.wazuh.com/4.x/checksums/wazuh/{WAZUH_VERSION}/wazuh-agent-{WAZUH_VERSION}-1.msi.sha512", timeout=60) as resp:
+            published = resp.read().decode().split()[0].lower()
+        check("w: the MSI's hash is the one Wazuh publishes", msi_hash == published)
+        hand = SRV / "console" / "wazuh" / "agent-packages.json"
+        hand.parent.mkdir(parents=True, exist_ok=True)
+        hand.write_text(json.dumps([{"os": "windows", "arch": "any", "format": "msi", "version": WAZUH_VERSION, "url": url, "sha512": published}]))
+        final, started = wazuh_install(c, device_id, conn, address, "w: the MSI Wazuh publishes", on_start)
+        agent_id = started.get("agent_id", "")
+        if not agent_id:
+            info("w: the install", f"{final.get('state')} {final.get('code')} {final.get('message')}")
+            return
+        key = remember_key(wz, agent_id)
+        check("w: the device's answer confirms the agent", final.get("state") in ("installed", "connected"), f"{final.get('state')} {final.get('code')} {final.get('message')}")
+        check("w: the agent's service runs", service("WazuhSvc") == "Running", service("WazuhSvc"))
+        state = agent_file("wazuh-agent.state").decode("utf-8", "replace")
+        check("w: the agent's state file says connected", "status='connected'" in state, state[:200])
+        connected = synced_state(c, device_id, conn, "connected")
+        check("w: Wazuh's sync shows it connected", bool(connected), wazuh_state(c, device_id, conn).get("state"))
+        for name in ("client.keys", "ossec.conf"):
+            check(f"w: {name} is for SYSTEM and Administrators only, nothing inherited", win_private(AGENT_WIN / name), win_acl(AGENT_WIN / name))
+        info("w: the agent's folder", win_acl(AGENT_WIN))
+        check("w: NeoDesk's own folder is for SYSTEM and Administrators only", "Users" not in win_acl(STATE_WIN.parent), win_acl(STATE_WIN.parent))
+        rows = server_rows("SELECT CAST(payload AS TEXT) FROM device_telemetry_snapshots WHERE device_id = ? AND kind = 'wazuh_agent'", device_id)
+        stored = json.loads(rows[0][0]) if rows else {}
+        check("w: the device reports the fingerprint of the key Wazuh issued, and not the key",
+              bool(key) and stored.get("key_fp") == key_fp(key) and stored.get("agent_id") == agent_id and stored.get("supported") is True,
+              f"agent {stored.get('agent_id')}, supported {stored.get('supported')}")
+        managed = managed_state()
+        check("w: NeoDesk's own state names the connection, the agent and the key's fingerprint",
+              managed.get("connection") == conn and managed.get("agent_id") == agent_id and managed.get("key_fp") == key_fp(key), sorted(managed))
+        conf, block = block_of()
+        check("w: NeoDesk's block is in the agent's configuration once, with Windows line breaks",
+              conf.count("<!-- NeoDesk begin") == 1 and "\r\n" in block and "\n" not in block.replace("\r\n", ""), repr(block[-80:]))
+        check("w: the block names the manager, the labels and the device audit file",
+              f"<address>{address}</address>" in block and f'<label key="neodesk.device_id">{device_id}</label>' in block
+              and "device-audit.json</location>" in block and "<enabled>no</enabled>" in block, block[:600])
+
+        def files():
+            return (keys_sha(), hashlib.sha256(agent_file("ossec.conf")).hexdigest(),
+                    ps(f"(Get-Item -LiteralPath '{AGENT_WIN / 'ossec.conf'}').LastWriteTimeUtc.Ticks; (Get-Item -LiteralPath '{AGENT_WIN / 'client.keys'}').LastWriteTimeUtc.Ticks; "
+                       "(Get-CimInstance Win32_Service -Filter \"Name='WazuhSvc'\").ProcessId"))
+        before = files()
+        final, again = wazuh_install(c, device_id, conn, address, "w: a second install", on_start)
+        check("w: a second install changes nothing", final.get("state") in ("installed", "connected") and files() == before
+              and "nothing changed" in (final.get("message") or ""), f"{final.get('state')} {final.get('message')}")
+
+        remove_through_neodesk(c, wz, device_id, conn, agent_id, "w: the agent NeoDesk installed removed")
+        manage_hand_agent(c, wz, env, device_id, conn, address)
+        answers = json.dumps(wazuh_states(c, device_id)) + fleet_output(c, started.get("task_id"))
+        check("w: the agent's key is in no answer of the console", not holds_secret(answers.encode()))
+    finally:
+        for name in ("ossec.log",):
+            try:
+                shutil.copy(AGENT_WIN / name, OUT / f"wazuh-agent-{name}")
+            except OSError:
+                pass
+        wsl_wazuh_down()
+
+
 def linux_wazuh(c, device_id):
     """w: the Wazuh agent installed, enrolled and reported on NeoDesk
     Headless through the console (neodeskapp/neodesk#936, #937, #938 and
@@ -5283,7 +5743,7 @@ def linux_wazuh(c, device_id):
             return
         key = remember_key(wz, agent_id)
         check("w: the device's answer confirms the agent", final.get("state") in ("installed", "connected"), f"{final.get('state')} {final.get('code')}")
-        connected = wait_for(lambda: wazuh_state(c, device_id, conn).get("state") == "connected", 300, 10)
+        connected = synced_state(c, device_id, conn, "connected")
         state = wazuh_state(c, device_id, conn)
         check("w: the agent is installed and connected", bool(connected), f"{state.get('state')} {state.get('code')} {state.get('message')}")
         check("w: the agent is installed by its package", sh("dpkg -s wazuh-agent")[0] == 0, sh("dpkg-query -W wazuh-agent")[1].strip())
@@ -5295,9 +5755,15 @@ def linux_wazuh(c, device_id):
         check("w: the device reports the fingerprint of the key Wazuh issued, and not the key",
               bool(key) and stored.get("key_fp") == key_fp(key) and stored.get("agent_id") == agent_id and not holds_secret(rows[0][0].encode() if rows else b""),
               f"agent {stored.get('agent_id')}, fingerprint matches: {bool(key) and stored.get('key_fp') == key_fp(key)}")
-        c.json("POST", f"/api/integrations/wazuh/connections/{conn}/sync", {})
-        _, view = c.json("GET", f"/api/integrations/wazuh/connections/{conn}/agents/{agent_id}")
-        agent = view.get("data") or {}
+        def linked():
+            c.json("POST", f"/api/integrations/wazuh/connections/{conn}/sync", {})
+            _, view = c.json("GET", f"/api/integrations/wazuh/connections/{conn}/agents/{agent_id}")
+            agent = view.get("data") or {}
+            return agent if agent.get("link_kind") == "reported" else None
+        agent = wait_for(linked, 300, 15) or {}
+        if not agent:
+            _, view = c.json("GET", f"/api/integrations/wazuh/connections/{conn}/agents/{agent_id}")
+            agent = view.get("data") or {}
         check("w: NeoDesk links the agent to the device by the device's report of the key's fingerprint", agent.get("device_id") == device_id and agent.get("link_kind") == "reported",
               f"{agent.get('device_id')} {agent.get('link_kind')}")
         keys_id = sh("sudo head -c 10 /var/ossec/etc/client.keys")[1].split(" ")[0]
@@ -5329,7 +5795,7 @@ def linux_wazuh(c, device_id):
               f"{final.get('state')} same files and agent process: {before == after}")
         check("w: the task's output says so too", "nothing changed" in output)
         check("w: the second install took the same agent", again.get("agent_id") == agent_id, again.get("agent_id"))
-        connected = wait_for(lambda: wazuh_state(c, device_id, conn).get("state") == "connected", 300, 10)
+        connected = synced_state(c, device_id, conn, "connected")
         check("w: Wazuh's next sync shows it connected again", bool(connected), wazuh_state(c, device_id, conn).get("state"))
         listed = wz.agents(f"name={name}&select=id")
         check("w: Wazuh has one agent for the device", len(listed) == 1, listed)
@@ -5338,6 +5804,10 @@ def linux_wazuh(c, device_id):
         check("w: the agent's key is in no answer of the console", not holds_secret(answers.encode()))
         info("w: the agent", f"{agent_id} {name} {listed}")
         wazuh_audit_file(c, wz, device_id, conn, agent_id)
+
+        # Remove, manage, upgrade (neodeskapp/neodesk-client#274)
+        remove_through_neodesk(c, wz, device_id, conn, agent_id, "w: the agent NeoDesk installed removed")
+        manage_hand_agent(c, wz, env, device_id, conn, manager)
     finally:
         sh("sudo cp /var/ossec/logs/ossec.log '{0}/wazuh-agent-ossec.log' 2>/dev/null; sudo chown $(id -u) '{0}/wazuh-agent-ossec.log' 2>/dev/null; true".format(OUT))
         wazuh_down()
@@ -6040,7 +6510,7 @@ def main():
     new_binary, old_binary = os.environ["SERVER_NEW"], os.environ.get("SERVER_OLD", "")
     wants_import = PART in ("linux", "win-companion") or PAIRING
     made = {}
-    if PART == "linux-wazuh" or PART.endswith("-response"):
+    if PART in ("linux-wazuh", "win-wazuh") or PART.endswith("-response"):
         hold_output()
     info("part and mode", f"{PART} {MODE}")
     if PART == "mac-move":
@@ -6096,7 +6566,7 @@ def main():
             # 5.3): the namespace's side of the runner on Linux, the
             # runner's own address on Windows
             extra["PANEL_PUBLIC_HOST"] = ND_NS_HOST if not WINDOWS else runner_address()
-        if PART == "linux-wazuh":
+        if PART in ("linux-wazuh", "win-wazuh"):
             # The integrations' key file, which seals the Wazuh passwords and
             # the agent's enrolment key, is made in the keys folder
             extra["KEYS_PATH"] = str(SRV)
@@ -6177,6 +6647,13 @@ def main():
             if device_id:
                 with section("w: the Wazuh agent through the console (neodeskapp/neodesk-client#272)"):
                     linux_wazuh(c, device_id)
+        elif PART == "win-wazuh":
+            device_id = None
+            with section("j: NeoDesk Headless joins the console"):
+                device_id = win_headless(c)
+            if device_id:
+                with section("w: the Wazuh agent on Windows through the console (neodeskapp/neodesk#949)"):
+                    win_wazuh(c, device_id)
         elif PART == "linux-response":
             try:
                 device_id = None
