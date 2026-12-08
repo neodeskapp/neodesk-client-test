@@ -5913,7 +5913,7 @@ def wazuh_lists_policy(wz, agent_id, name, label):
             return None
         checks = wz.call("GET", f"/sca/{agent_id}/checks/{mine[0].get('policy_id')}?limit=500")["data"]["affected_items"]
         return (mine[0], checks) if len(checks) >= mine[0]["total_checks"] else None
-    found = wait_for(scanned, 600, 15)
+    found = wait_for(scanned, 240, 15)
     if not found:
         first = sca_listing(wz, agent_id)
         info(f"{label}: Wazuh's SCA listing of the agent after the wait", first)
@@ -5921,8 +5921,13 @@ def wazuh_lists_policy(wz, agent_id, name, label):
                   for i in first if str(i.get("policy_id") or "").startswith("neodesk")}
         info(f"{label}: the checks Wazuh lists for NeoDesk's policy", listed)
         info(f"{label}: the agent's buffer and reload lines", [l for l in agent_log().splitlines() if re.search(r"Agent buffer|reloading", l)][-20:])
+        mark = len(agent_log())
         restart_agent()
-        found = wait_for(scanned, 600, 15)
+        found = wait_for(scanned, 360, 15)
+        if not found:
+            info(f"{label}: the agent's SCA, buffer and connection lines after the restart",
+                 [l for l in agent_log()[mark:].splitlines() if re.search(r"sca|Agent buffer|reloading|Connected|Lost connection", l)
+                  and not re.search(r"Rule |Checking|Condition|pattern|Considering", l)][-80:])
         if found:
             info(f"{label}: Wazuh listed the policy only after an agent restart",
                  json.dumps({"policy": name, "sha256": sha, "before": first, "after": sca_listing(wz, agent_id)}))
