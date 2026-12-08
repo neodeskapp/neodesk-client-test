@@ -5469,6 +5469,8 @@ def manage_hand_agent(c, wz, env, device_id, conn, manager):
             return [i for i in items if str(i.get("policy_id", "")).startswith("neodesk")]
         found = wait_for(scanned, 300, 15) or []
         check("w: the agent's configuration check lists NeoDesk's policy", bool(found), [i.get("policy_id") for i in found])
+    elif POLICY_LIVE:
+        check("w: manage placed NeoDesk's policy", False, managed.get("policy"))
     else:
         info("w: the policy file", "skipped: the server under test sends no sca_policy")
     rows = server_rows("SELECT key_fp FROM wazuh_adoptions WHERE connection_id = ? AND agent_id = ?", conn, hand_id)
@@ -5672,16 +5674,9 @@ def win_wazuh(c, device_id):
             return
         wz = WazuhAdmin(env)
         on_start = lambda s: remember_key(wz, s["agent_id"])  # noqa: E731
-        # The server names no MSI from Wazuh's checksum file, which gives the
-        # file as dist/<name> (it answers no_package): the MSI is named by
-        # hand, as on a server without internet, with the hash of Wazuh's
-        # checksum file, checked here against the file
+        policy_switch(c, conn, True, "1.6.0")
+        sync_off_refusal(c, device_id, conn, address)
         url = agent_package_url(WAZUH_VERSION)
-        with urllib.request.urlopen(url, timeout=300) as resp:
-            msi_hash = hashlib.sha512(resp.read()).hexdigest()
-        with urllib.request.urlopen(f"https://packages.wazuh.com/4.x/checksums/wazuh/{WAZUH_VERSION}/wazuh-agent-{WAZUH_VERSION}-1.msi.sha512", timeout=60) as resp:
-            published = resp.read().decode().split()[0].lower()
-        check("w: the MSI's hash is the one Wazuh publishes", msi_hash == published)
         hand = SRV / "console" / "wazuh" / "agent-packages.json"
         hand.parent.mkdir(parents=True, exist_ok=True)
         # An MSI whose SHA-512 is not the one of the file never reaches
@@ -5694,7 +5689,8 @@ def win_wazuh(c, device_id):
         check("w: nothing of it was installed and the download is gone",
               not win_product_codes() and not AGENT_WIN.exists() and service("WazuhSvc") in ("", None) and not [n for n in left if n.endswith(".msi")],
               f"{win_product_codes()} {AGENT_WIN.exists()} {left}")
-        hand.write_text(json.dumps([{"os": "windows", "arch": "any", "format": "msi", "version": WAZUH_VERSION, "url": url, "sha512": published}]))
+        # The MSI of the server's own package table
+        hand.unlink()
         final, started = wazuh_install(c, device_id, conn, address, "w: the MSI Wazuh publishes", on_start)
         agent_id = started.get("agent_id", "")
         if not agent_id:
@@ -5734,6 +5730,7 @@ def win_wazuh(c, device_id):
         final, again = wazuh_install(c, device_id, conn, address, "w: a second install", on_start)
         check("w: a second install changes nothing", final.get("state") in ("installed", "connected") and files() == before
               and "nothing changed" in (final.get("message") or ""), f"{final.get('state')} {final.get('message')}")
+        live_policy(c, wz, device_id, conn, agent_id, address, on_start)
 
         # The agent's folder writable for Users: the job changes nothing
         before = agent_files_now()
@@ -5758,6 +5755,113 @@ def win_wazuh(c, device_id):
             except OSError:
                 pass
         wsl_wazuh_down()
+
+
+# Whether the server under test sends NeoDesk's configuration-check
+# policy: its connection takes the switch and shows it on
+POLICY_LIVE = False
+
+
+def policy_switch(c, conn, on, min_version=None):
+    """The connection's switch for NeoDesk's configuration-check policy;
+    the answer's HTTP status, 0 when the server has no such switch."""
+    global POLICY_LIVE
+    body = {"sca_policy": on}
+    if min_version is not None:
+        body["client_min_version"] = min_version
+    status, answer = c.json("PATCH", f"/api/integrations/wazuh/connections/{conn}", body)
+    known = "sca_policy" in (answer.get("data") or answer)
+    if on and status == 200 and known:
+        POLICY_LIVE = True
+    if not known:
+        info("w: the policy switch", "the server under test has none: the policy checks are skipped")
+        return 0
+    return status
+
+
+def sync_off_refusal(c, device_id, conn, manager):
+    """w: while the connection's agents sync is off the server sends no
+    agent job (it couldn't follow what the job did)."""
+    c.json("PATCH", f"/api/integrations/wazuh/connections/{conn}", {"sync": {"agents": False}})
+    try:
+        status, answer = c.json("POST", f"/api/devices/{device_id}/wazuh/agent", {"connection_id": conn, "manager_address": manager})
+        check("w: with the agents sync off an install is refused (agents_sync_off)", status == 409 and answer.get("code") == "agents_sync_off",
+              f"HTTP {status} {answer.get('code')}")
+    finally:
+        status, _ = c.json("PATCH", f"/api/integrations/wazuh/connections/{conn}", {"sync": {"agents": True}})
+        check("w: the agents sync is on again", status == 200, f"HTTP {status}")
+
+
+def policy_file(name):
+    """Whether the policy file is in the agent's folder, with its rights."""
+    if WINDOWS:
+        path = AGENT_WIN / name
+        return path.exists(), win_private(path) if path.exists() else False
+    there = sh(f"sudo test -f '/var/ossec/etc/{name}'")[0] == 0
+    rights = sh(f"sudo stat -c '%U %G %a' '/var/ossec/etc/{name}'")[1].split()
+    return there, rights == ["root", "wazuh", "640"]
+
+
+def policy_path_in_block(name):
+    return (f"{AGENT_WIN / name}</policy>" if WINDOWS else f"/var/ossec/etc/{name}</policy>")
+
+
+def sca_policy_listed(wz, agent_id, name_hint=""):
+    """The agent's configuration-check results for NeoDesk's policy once
+    Wazuh has them: (summary, checks)."""
+    def scanned():
+        items = wz.call("GET", f"/sca/{agent_id}")["data"]["affected_items"]
+        mine = [i for i in items if str(i.get("policy_id", "")).startswith("neodesk")]
+        return mine[0] if mine and (mine[0].get("total_checks") or 0) > 0 else None
+    summary = wait_for(scanned, 420, 15) or {}
+    checks = []
+    if summary:
+        checks = wz.call("GET", f"/sca/{agent_id}/checks/{summary.get('policy_id')}?limit=500")["data"]["affected_items"]
+    return summary, checks
+
+
+def live_policy(c, wz, device_id, conn, agent_id, manager, on_start):
+    """w: NeoDesk's configuration-check policy on the agent NeoDesk
+    installed (neodeskapp/neodesk#995): in place with its rights, named in
+    the block, scanned by the agent with no invalid check; a changed policy
+    replaces the file; the policy switched off takes file and block line
+    away."""
+    if not POLICY_LIVE:
+        info("w: the policy file", "skipped: the server under test sends no sca_policy")
+        return
+    managed = managed_state()
+    name = managed.get("policy") or ""
+    if not check("w: the install placed NeoDesk's policy", re.fullmatch(r"neodesk-client-[0-9a-f]{8}\.yml", name) is not None, name):
+        return
+    there, rights = policy_file(name)
+    check("w: the policy file is in the agent's folder with NeoDesk's rights", there and rights, f"{there} {rights}")
+    _, block = block_of()
+    check("w: NeoDesk's block names the policy by its full path", policy_path_in_block(name) in block, block[-300:])
+    rows = server_rows("SELECT CAST(payload AS TEXT) FROM device_telemetry_snapshots WHERE device_id = ? AND kind = 'wazuh_agent'", device_id)
+    summary, checks = sca_policy_listed(wz, agent_id)
+    check("w: the agent's configuration check lists NeoDesk's policy with its checks, none invalid",
+          bool(summary) and len(checks) == summary.get("total_checks") and summary.get("invalid") == 0,
+          {k: summary.get(k) for k in ("policy_id", "total_checks", "pass", "fail", "invalid")})
+    info("w: the policy's checks", [(ch.get("id"), ch.get("result"), ch.get("title")) for ch in checks][:20])
+    # A changed policy (another minimum version) replaces the old file
+    check("w: the policy's minimum version changes", policy_switch(c, conn, True, "1.6.1") == 200)
+    final, _ = wazuh_install(c, device_id, conn, manager, "w: an install with the changed policy", on_start)
+    new = managed_state().get("policy") or ""
+    check("w: the changed policy has another name, in place, and the old file is gone",
+          final.get("state") in ("installed", "connected") and new and new != name and policy_file(new)[0] and not policy_file(name)[0],
+          f"{final.get('state')} {final.get('code')} {name} -> {new}")
+    # The policy switched off: the next job takes the file and the block's line away
+    check("w: the policy is switched off", policy_switch(c, conn, False) == 200)
+    final, _ = wazuh_install(c, device_id, conn, manager, "w: an install with the policy off", on_start)
+    _, block = block_of()
+    check("w: with the policy off the file and the block's line are gone",
+          final.get("state") in ("installed", "connected") and not policy_file(new)[0] and "<sca>" not in block and not managed_state().get("policy"),
+          f"{final.get('state')} {final.get('code')}")
+    rows = server_rows("SELECT CAST(payload AS TEXT) FROM device_telemetry_snapshots WHERE device_id = ? AND kind = 'wazuh_agent'", device_id)
+    stored = json.loads(rows[0][0]) if rows else {}
+    check("w: the device's report names no policy any more", stored.get("policy") == "", stored.get("policy"))
+    # On again for the agent NeoDesk takes over later
+    check("w: the policy is switched on again", policy_switch(c, conn, True, "1.6.0") == 200)
 
 
 def linux_wazuh(c, device_id):
@@ -5793,6 +5897,8 @@ def linux_wazuh(c, device_id):
         host = sh("hostname")[1].strip()
         name = re.sub(r"[^A-Za-z0-9_.-]+", "-", host).strip("-.") + "-" + device_id
         on_start = lambda s: remember_key(wz, s["agent_id"])  # noqa: E731
+        policy_switch(c, conn, True, "1.6.0")
+        sync_off_refusal(c, device_id, conn, manager)
 
         hand_agent(c, wz, device_id, conn, manager, name)
         cancelled_install(c, wz, device_id, conn, manager, name)
@@ -5882,6 +5988,7 @@ def linux_wazuh(c, device_id):
         answers = json.dumps(wazuh_states(c, device_id)) + output + fleet_output(c, started.get("task_id")) + json.dumps(c.json("GET", f"/api/peers/{device_id}/telemetry")[1])
         check("w: the agent's key is in no answer of the console", not holds_secret(answers.encode()))
         info("w: the agent", f"{agent_id} {name} {listed}")
+        live_policy(c, wz, device_id, conn, agent_id, manager, on_start)
         wazuh_audit_file(c, wz, device_id, conn, agent_id)
 
         # Remove, manage, upgrade (neodeskapp/neodesk-client#274)
