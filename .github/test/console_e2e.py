@@ -5636,8 +5636,9 @@ openssl x509 -req -in /tmp/s.csr -CA /tmp/ca.pem -CAkey /tmp/ca.key -CAcreateser
 rm -f /tmp/ca.key
 chown wazuh:wazuh "$d/server.key" "$d/server.crt"; chmod 0400 "$d/server.key"
 cp /tmp/ca.pem '{out_dir}/ca.pem'
-# The analysis daemon in debug: "Got summary event", "Requesting dump for policy"
-echo 'analysisd.debug=1' >> /var/ossec/etc/local_internal_options.conf
+# The analysis daemon in debug: "Got summary event", "Requesting dump for policy";
+# no daily rotation, so the whole log stays in ossec.log across midnight
+printf 'analysisd.debug=1\nmonitord.rotate_log=0\n' >> /var/ossec/etc/local_internal_options.conf
 # Agents may connect over UDP too (win-wazuh's agent installed by hand does)
 perl -0pi -e 's|(<remote>.*?<protocol>)tcp(</protocol>)|${{1}}tcp,udp${{2}}|s' /var/ossec/etc/ossec.conf
 # What the test doesn't need stays off: the vulnerability scanner fetches
@@ -5915,8 +5916,10 @@ def sca_interval_of(conf):
 
 def harness_sca_interval(label):
     """Sets the harness's short SCA interval in the agent's own <sca>
-    element and sca.request_db_interval=1, then restarts the agent. Gives
-    the agent log's length before the restart."""
+    element, sca.request_db_interval=1 and no daily rotation of its log
+    (monitord.rotate_log=0: the harness reads ossec.log by offsets, and a
+    run can cross midnight), then restarts the agent. Gives the agent
+    log's length before the restart."""
     conf = agent_file("ossec.conf").decode("utf-8", "replace")
     parts = sca_interval_of(conf)
     if not check(f"{label}: the agent's own configuration has an SCA interval", parts is not None, conf[-300:]):
@@ -5925,10 +5928,10 @@ def harness_sca_interval(label):
     if WINDOWS:
         (AGENT_WIN / "ossec.conf").write_bytes(text)
         with open(AGENT_WIN / "local_internal_options.conf", "a", encoding="ascii", newline="\r\n") as f:
-            f.write("\nsca.request_db_interval=1\n")
+            f.write("\nsca.request_db_interval=1\nmonitord.rotate_log=0\n")
     else:
         subprocess.run(["sudo", "tee", "/var/ossec/etc/ossec.conf"], input=text, capture_output=True, timeout=60)
-        sh("printf '\\nsca.request_db_interval=1\\n' | sudo tee -a /var/ossec/etc/local_internal_options.conf >/dev/null")
+        sh("printf '\\nsca.request_db_interval=1\\nmonitord.rotate_log=0\\n' | sudo tee -a /var/ossec/etc/local_internal_options.conf >/dev/null")
     mark = len(agent_log())
     restart_agent()
     now = sca_interval_of(agent_file("ossec.conf").decode("utf-8", "replace"))
@@ -6048,7 +6051,7 @@ def linux_wazuh(c, device_id):
         # "Requesting dump for policy"
         # (wazuh-control exits 1 while a daemon is still coming up: the
         # API answering is what counts)
-        code, out = wazuh_manager_sh("printf '\\nanalysisd.debug=1\\n' >> /var/ossec/etc/local_internal_options.conf && "
+        code, out = wazuh_manager_sh("printf '\\nanalysisd.debug=1\\nmonitord.rotate_log=0\\n' >> /var/ossec/etc/local_internal_options.conf && "
                                      "(/var/ossec/bin/wazuh-control restart >/dev/null 2>&1; true)", 300)
         time.sleep(20)
         up = wait_for(lambda: WazuhAdmin(env).call("GET", "/")["data"].get("api_version"), 300, 10)
