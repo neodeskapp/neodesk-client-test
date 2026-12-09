@@ -1372,22 +1372,31 @@ def ua_viewer(device_id, password, label, gets_in):
               [l for l in ua_log_text().splitlines() if "permanent password" in l.lower()][-3:])
 
 
+# The connection window's button that lets the caller in: with the scam
+# warning "I understand, allow", else "Allow" (older builds "Accept")
+UA_ALLOW_BUTTONS = ("I understand, allow", "Allow", "Accept")
+
+
 def ua_click_accept(seconds=60):
-    """Clicks Accept in the computer's connection window: the person at the
+    """Clicks the connection window's allow button: the person at the
     computer lets the caller in."""
     t0 = time.monotonic()
+    seen = {}
     while time.monotonic() - t0 < seconds:
         for w in windows():
             title = w.split(":", 1)[1] if ":" in w else ""
             if not title:
                 continue
             code, out = ui("dump", title)
-            if "\tAccept\t" in out:
-                code, out = ui("click", title, "Accept")
-                info("v: the person clicks Accept", f"{title}: {' '.join(out.split())[:160]}")
+            seen[title] = [l.split("\t")[1] for l in out.splitlines()[1:] if len(l.split("\t")) > 1][:40]
+            button = next((b for b in UA_ALLOW_BUTTONS if f"\t{b}\t" in out), None)
+            if button:
+                code, out = ui("click", title, button)
+                info(f"v: the person clicks {button}", f"{title}: {' '.join(out.split())[:160]}")
                 if code == 0:
                     return True
         time.sleep(3)
+    info("v: no allow button in the windows", seen)
     return False
 
 
@@ -1474,7 +1483,8 @@ def linux_unattended(c, invite):
     device_id = linux_invite(c, invite, "the invite")
     if not device_id:
         return
-    debs = sorted(Path(os.environ.get("RUN_DESKTOP", "")).rglob("neodesk-*.deb"))
+    # The artifact is a folder named like the package, with the package in it
+    debs = sorted(p for p in Path(os.environ.get("RUN_DESKTOP", "")).rglob("neodesk-*.deb") if p.is_file())
     if not check("v: the build run has the Linux package", bool(debs), sorted(str(p) for p in Path(os.environ.get("RUN_DESKTOP", ".")).rglob("*"))[:10]):
         return
     code, out = sh(f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-downgrades '{debs[0]}'", 900)
