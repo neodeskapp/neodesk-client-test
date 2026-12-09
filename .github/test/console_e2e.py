@@ -3853,7 +3853,9 @@ def win_rdp(c):
     the bar, their tray stays connected, and the bar names the server's
     company, not the old one of their own options (#820)."""
     with section("r: the server's branding names a company"):
-        status, answer = c.json("POST", "/api/settings/branding", {"brandingMode": "custom"})
+        # branding_mode since server 4.0.0, brandingMode before; a server
+        # ignores the name it doesn't know
+        status, answer = c.json("POST", "/api/settings/branding", {"branding_mode": "custom", "brandingMode": "custom"})
         info("r: custom branding mode", f"HTTP {status} {json.dumps(answer)[:200]}")
         status, answer = c.json("POST", "/api/client-branding", {"company_name": RDP_COMPANY})
         check("r: the console saves the client branding's company", status == 200, f"HTTP {status} {json.dumps(answer)[:200]}")
