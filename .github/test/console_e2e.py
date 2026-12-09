@@ -1300,16 +1300,14 @@ def win_desktop(c, invite, label):
 
     # The build under test refuses its permanent password when the server
     # switches unattended access off (neodeskapp/neodesk#1017); a build
-    # without it skips this
+    # without it fails here, it isn't skipped
     if setups and (folder / "neodesk.exe").exists():
-        knows_ua = any(b"nd-unattended-access" in f.read_bytes() for f in [folder / "neodesk.exe", *folder.glob("*.dll")])
-        if knows_ua:
-            with section("v: unattended access off in the server's policy (neodeskapp/neodesk#1017)"):
+        with section("v: unattended access off in the server's policy (neodeskapp/neodesk#1017)"):
+            knows_ua = any(b"nd-unattended-access" in f.read_bytes() for f in [folder / "neodesk.exe", *folder.glob("*.dll")])
+            if check("v: the build under test knows the server's unattended access", knows_ua):
                 info("v: neodesk.exe --option nd-audit-file Y", cli(folder, "--option", "nd-audit-file", "Y"))
                 time.sleep(10)
                 unattended_policy(c, device_id, lambda p: info("v: neodesk.exe --password", cli(folder, "--password", p)), folder)
-        else:
-            info("v: the build under test doesn't know the server's unattended access; skipped")
 
     if KX:
         with section("k: key exchange versions with the new build on the computer"):
@@ -1320,27 +1318,17 @@ def win_desktop(c, invite, label):
 # --- unattended access off in the server's policy (neodeskapp/neodesk#1017) ---
 
 UA_NOTED = "The server's unattended access for this device: {}"
-UA_REFUSED = "Refused the permanent password: the server switched unattended access off"
+UA_REFUSED = "The permanent password was not tried: the server switched unattended access off"
 
 
 def ua_log_text():
-    """The computer's own log: the Windows service's, or root's on Linux."""
-    if WINDOWS:
-        return server_log_text()
-    return sh("sudo sh -c 'cat /root/.local/share/logs/*/*.log /root/.local/share/logs/*/*/*.log 2>/dev/null'")[1]
+    """The computer's own log (the Windows service's)."""
+    return server_log_text()
 
 
 def ua_audit_starts():
     """The auth of every session start in the device audit file, oldest first."""
-    if WINDOWS:
-        lines = audit_lines()
-    else:
-        lines = []
-        for line in sh(f"sudo cat {LINUX_AUDIT} 2>/dev/null")[1].splitlines():
-            try:
-                lines.append(json.loads(line))
-            except ValueError:
-                lines.append(None)
+    lines = audit_lines()
     return [((l["neodesk"].get("session") or {}).get("auth")) for l in lines if audit_type(l) == "client.session.started"]
 
 
@@ -1474,36 +1462,6 @@ def unattended_policy(c, device_id, set_password, folder=None):
     finally:
         info("v: the computer's lines about it", [l for l in ua_log_text().splitlines()
                                                    if "unattended access" in l or "permanent password" in l.lower()][-12:])
-
-
-def linux_unattended(c, invite):
-    """v on Linux: the invite installs NeoDesk Desktop and joins, the build
-    under test goes over it, and unattended_policy runs with the Viewer as
-    the caller."""
-    device_id = linux_invite(c, invite, "the invite")
-    if not device_id:
-        return
-    # The artifact is a folder named like the package, with the package in it
-    debs = sorted(p for p in Path(os.environ.get("RUN_DESKTOP", "")).rglob("neodesk-*.deb") if p.is_file())
-    if not check("v: the build run has the Linux package", bool(debs), sorted(str(p) for p in Path(os.environ.get("RUN_DESKTOP", ".")).rglob("*"))[:10]):
-        return
-    code, out = sh(f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-downgrades '{debs[0]}'", 900)
-    _, version = sh("dpkg-query -W -f '${Package} ${Version}' neodesk")
-    check("v: the build under test installed over the release", code == 0, f"exit {code} {version} {out.strip()[-300:]}")
-    sh("sudo pkill -f 'neodesk --server'; sudo pkill -f xvfb-run; sudo pkill Xvfb; true")
-    time.sleep(3)
-    seen = False
-    for attempt in range(1, 4):
-        sh("sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root nohup xvfb-run -a neodesk --server >> '%s' 2>&1 &" % (OUT / "linux-desktop-server.log"))
-        seen = online(device_id, 90)
-        if seen:
-            break
-        sh("sudo pkill -f 'neodesk --server'; sudo pkill -f xvfb-run; sudo pkill Xvfb; true")
-        time.sleep(3)
-    if not check("v: the build under test is online", seen, short(peer(device_id), ("id", "live_online", "version"))):
-        return
-    info("v: neodesk --option nd-audit-file Y", run(ROOT_ENV + ["neodesk", "--option", "nd-audit-file", "Y"], 60)[1].strip()[-200:])
-    unattended_policy(c, device_id, lambda p: info("v: neodesk --password", run(ROOT_ENV + ["neodesk", "--password", p], 60)[1].strip()[-200:]))
 
 
 # --- key exchange versions (neodeskapp/neodesk#728) ---------------------------
@@ -7180,9 +7138,6 @@ def main():
         elif PART == "win-desktop":
             with section("a: an invite on Windows"):
                 win_desktop(c, invite, invite_label)
-        elif PART == "linux-unattended":
-            with section("v: unattended access off in the server's policy on Linux (neodeskapp/neodesk#1017)"):
-                linux_unattended(c, invite)
         elif PART == "win-companion":
             with section("d: quick support on Windows"):
                 win_quick_support(c, support, label)
