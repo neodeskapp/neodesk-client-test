@@ -732,6 +732,12 @@ jobs:
             gh release download "${{ inputs.kx_old_desktop }}" -R "$SRC" -D kx-old -p "neodesk-*-windows-x86_64.exe"
             ls kx-new | head -20; ls kx-old
           fi
+      - name: The Desktop of desktop_run on Linux, for the unattended access part
+        if: matrix.part == 'linux-unattended'
+        run: |
+          set -euo pipefail
+          gh run download "${{ inputs.desktop_run }}" -R "$SRC" -p 'neodesk-*-x86_64.deb' -D run-desktop
+          find run-desktop -type f
       - name: NeoDesk Headless of desktop_run, for the rules, Wazuh and response parts
         if: endsWith(matrix.part, '-rules') || endsWith(matrix.part, '-wazuh') || endsWith(matrix.part, '-response')
         shell: bash
