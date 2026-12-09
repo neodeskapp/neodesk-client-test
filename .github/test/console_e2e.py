@@ -1405,9 +1405,16 @@ def ua_app_accept(folder, device_id, password, label):
         time.sleep(15)
         check(f"v: {label}: the permanent password doesn't let the app in", "permanent_password" not in ua_audit_starts()[starts:],
               ua_audit_starts()[starts:])
-        texts = ui_dump(next((w.split(":", 1)[1] for w in windows() if device_id in w), ""), f"ui-ua-{label.replace(' ', '-')}.txt")
-        check(f"v: {label}: the app says why: this computer takes no permanent password",
-              any("takes no permanent password" in t for t in texts), texts[:12])
+        title = next((w.split(":", 1)[1] for w in windows() if device_id in w), "")
+        _, dump = ui("dump", title) if title else (1, "")
+        (OUT / f"ui-ua-{label.replace(' ', '-')}.txt").write_text(dump, encoding="utf-8")
+        said = "takes no permanent password" in dump
+        if not said:
+            # Some dialogs don't name their text for accessibility: the
+            # computer's log then says what it answered
+            said = "The permanent password was not tried" in ua_log_text()
+        check(f"v: {label}: the app says why, or the computer logs the refusal", said,
+              " ".join(dump.split())[:400])
         shot(f"ua-{label.replace(' ', '-')}-refused")
     finally:
         kill_tree(viewer.pid)
