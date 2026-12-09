@@ -1433,6 +1433,48 @@ def ua_app_accept(folder, device_id, password, label):
         end_sessions()
 
 
+def ua_device_token(device_id):
+    """The device token NeoDesk Desktop keeps for its server (a LocalConfig
+    option in a _local.toml of the service's profiles), for the device's
+    own requests; "" when none is found. Never logged: the logs are public."""
+    roots = [Path(os.environ.get("APPDATA", "")), Path(os.environ.get("ProgramData", r"C:\ProgramData")),
+             Path(r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming"),
+             Path(r"C:\Windows\System32\config\systemprofile\AppData\Roaming")]
+    for root in roots:
+        for file in sorted(root.glob("NeoDesk*/config/*_local.toml")) if root.is_dir() else []:
+            try:
+                text = file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            values = dict(re.findall(r"""^\s*['"]?(neodesk-device-token(?:-id)?)['"]?\s*=\s*['"]([^'"]*)['"]""", text, re.M))
+            if values.get("neodesk-device-token") and values.get("neodesk-device-token-id", device_id) == device_id:
+                return values["neodesk-device-token"]
+    return ""
+
+
+def ua_own_password_report(device_id, password):
+    """Round 2 of neodeskapp/neodesk#1017: the device's own password report
+    (POST /api/devices/self/access-policy with password_set, what older
+    clients send) makes an access-policy row with unattended access off, but
+    no administrator saved it: the server says nothing, and the permanent
+    password still lets the Viewer in."""
+    token = ua_device_token(device_id)
+    if not check("v: the harness finds the device's token for its own password report", bool(token)):
+        return
+    status, answer = fetch_json(API + "/api/devices/self/access-policy", method="POST",
+                                body={"device_id": device_id, "device_token": token, "password_set": True})
+    check("v: the device reports that it keeps a permanent password", status in (200, 204), f"HTTP {status} {json.dumps(answer)[:200]}")
+    _, policy = api_json("GET", f"/api/peers/{device_id}/access-policy")
+    info("v: the access policy after the device's own report", json.dumps(policy)[:300])
+    mark = len(ua_log_text())
+    # A few heartbeats (every 15 s): a server that took the row for a rule
+    # would answer "off" within them
+    time.sleep(75)
+    lines = [l for l in ua_log_text()[mark:].splitlines() if "unattended access for this device" in l]
+    check("v: own password report only: the computer takes no decision from it", not lines, lines[-3:])
+    ua_viewer(device_id, password, "own password report only", gets_in=True)
+
+
 def unattended_policy(c, device_id, set_password, folder=None):
     """v: the server's access policy switches unattended access off, first
     by the device's access rule, then by the organization's connection mode
@@ -1448,6 +1490,7 @@ def unattended_policy(c, device_id, set_password, folder=None):
         check(f"v: the access rule's unattended access {'on' if on else 'off'}", status == 200, f"HTTP {status} {json.dumps(answer)[:200]}")
 
     try:
+        ua_own_password_report(device_id, password)
         mark = len(ua_log_text())
         rule(False)
         if ua_wait_noted("off", mark):
