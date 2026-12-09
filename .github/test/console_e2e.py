@@ -1389,26 +1389,41 @@ def ua_click_accept(seconds=60):
 
 
 def ua_app_accept(folder, device_id, password, label):
-    """Windows: NeoDesk Desktop --connect with the permanent password; the
-    computer doesn't take it, the person clicks Accept and the caller is in."""
+    """Windows: NeoDesk Desktop --connect with the permanent password is
+    refused and told why; connecting again without a password, as the
+    refusal says, the person clicks Allow and the caller is in."""
     starts = len(ua_audit_starts())
-    viewer = subprocess.Popen([str(folder / "neodesk.exe"), "--connect", device_id, "--password", password])
-    try:
-        cm = wait_for(lambda: [p for p in processes() if "--cm" in p], 60, 3)
-        time.sleep(8)
-        check(f"v: {label}: the permanent password doesn't let the app in", "permanent_password" not in ua_audit_starts()[starts:],
-              ua_audit_starts()[starts:])
-        clicked = ua_click_accept()
-        shot(f"ua-{label.replace(' ', '-')}")
-        let_in = wait_for(lambda: "click" in ua_audit_starts()[starts:], 30, 2)
-        check(f"v: {label}: the person's Accept lets the caller in", bool(cm) and clicked and bool(let_in),
-              f"cm {bool(cm)} clicked {clicked} starts {ua_audit_starts()[starts:]}")
-    finally:
-        kill_tree(viewer.pid)
+
+    def end_sessions():
         for line in processes():
             if "--connect" in line or "--cm" in line:
                 kill_tree(line.split("/", 1)[0])
         time.sleep(5)
+
+    viewer = subprocess.Popen([str(folder / "neodesk.exe"), "--connect", device_id, "--password", password])
+    try:
+        time.sleep(15)
+        check(f"v: {label}: the permanent password doesn't let the app in", "permanent_password" not in ua_audit_starts()[starts:],
+              ua_audit_starts()[starts:])
+        texts = ui_dump(next((w.split(":", 1)[1] for w in windows() if device_id in w), ""), f"ui-ua-{label.replace(' ', '-')}.txt")
+        check(f"v: {label}: the app says why: this computer takes no permanent password",
+              any("takes no permanent password" in t for t in texts), texts[:12])
+        shot(f"ua-{label.replace(' ', '-')}-refused")
+    finally:
+        kill_tree(viewer.pid)
+        end_sessions()
+    viewer = subprocess.Popen([str(folder / "neodesk.exe"), "--connect", device_id])
+    try:
+        cm = wait_for(lambda: [p for p in processes() if "--cm" in p], 60, 3)
+        time.sleep(8)
+        clicked = ua_click_accept()
+        shot(f"ua-{label.replace(' ', '-')}")
+        let_in = wait_for(lambda: "click" in ua_audit_starts()[starts:], 30, 2)
+        check(f"v: {label}: without a password the person's Allow lets the caller in", bool(cm) and clicked and bool(let_in),
+              f"cm {bool(cm)} clicked {clicked} starts {ua_audit_starts()[starts:]}")
+    finally:
+        kill_tree(viewer.pid)
+        end_sessions()
 
 
 def unattended_policy(c, device_id, set_password, folder=None):
