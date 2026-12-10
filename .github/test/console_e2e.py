@@ -234,11 +234,12 @@ class Console:
             return status, {"_text": data.decode("utf-8", "replace")[:400]}
 
     def login(self, user="admin", password=ADMIN_PASS):
+        # NeoDesk 4.0.0 names it csrf_token; older servers csrfToken
         _, page = self.json("GET", "/api/auth/login-page")
-        self.csrf = page.get("csrfToken", "")
+        self.csrf = page.get("csrf_token") or page.get("csrfToken", "")
         status, answer = self.json("POST", "/api/auth/login", {"username": user, "password": password})
         _, page = self.json("GET", "/api/auth/login-page")
-        self.csrf = page.get("csrfToken", self.csrf)
+        self.csrf = page.get("csrf_token") or page.get("csrfToken", self.csrf)
         return status == 200 and answer.get("success") is True
 
 
