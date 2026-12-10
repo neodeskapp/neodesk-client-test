@@ -27,8 +27,20 @@ base=https://packages.wazuh.com/4.x/apt/pool/main
 curl -fsSL -o wazuh-manager.deb "$base/w/wazuh-manager/wazuh-manager_${version}-1_amd64.deb"
 curl -fsSL -o wazuh-indexer.deb "$base/w/wazuh-indexer/wazuh-indexer_${version}-1_amd64.deb"
 curl -fsSL -o filebeat.deb "$base/f/filebeat/filebeat-oss-7.10.2-amd64.deb"
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ./wazuh-manager.deb ./wazuh-indexer.deb ./filebeat.deb >/dev/null
-rm -f wazuh-manager.deb wazuh-indexer.deb filebeat.deb
+# WSL1's Ubuntu has a systemctl that can't reach a systemd, and the
+# indexer's maintainer scripts run it under set -e: while the packages
+# install, systemctl and systemd-tmpfiles do nothing
+stubs=/usr/local/sbin
+for tool in systemctl systemd-tmpfiles; do
+    printf '#!/bin/sh\nexit 0\n' > "$stubs/$tool"
+    chmod 0755 "$stubs/$tool"
+done
+if ! PATH="$stubs:$PATH" DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ./wazuh-manager.deb ./wazuh-indexer.deb ./filebeat.deb > /tmp/apt.log 2>&1; then
+    tail -n 40 /tmp/apt.log >&2
+    rm -f "$stubs/systemctl" "$stubs/systemd-tmpfiles"
+    exit 1
+fi
+rm -f "$stubs/systemctl" "$stubs/systemd-tmpfiles" wazuh-manager.deb wazuh-indexer.deb filebeat.deb
 echo "packages installed"
 
 # Certificates: one CA; the indexer's for <address> and loopback, its
