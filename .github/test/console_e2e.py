@@ -1298,10 +1298,235 @@ def win_desktop(c, invite, label):
             else:
                 info("w: the build under test has no device audit file; not required")
 
+    # The build under test refuses its permanent password when the server
+    # switches unattended access off (neodeskapp/neodesk#1017); a build
+    # without it fails here, it isn't skipped
+    if setups and (folder / "neodesk.exe").exists():
+        with section("v: unattended access off in the server's policy (neodeskapp/neodesk#1017)"):
+            knows_ua = any(b"nd-unattended-access" in f.read_bytes() for f in [folder / "neodesk.exe", *folder.glob("*.dll")])
+            if check("v: the build under test knows the server's unattended access", knows_ua):
+                info("v: neodesk.exe --option nd-audit-file Y", cli(folder, "--option", "nd-audit-file", "Y"))
+                time.sleep(10)
+                unattended_policy(c, device_id, lambda p: info("v: neodesk.exe --password", cli(folder, "--password", p)), folder)
+
     if KX:
         with section("k: key exchange versions with the new build on the computer"):
             time.sleep(15)
             kx_new_device(c, folder, device_id)
+
+
+# --- unattended access off in the server's policy (neodeskapp/neodesk#1017) ---
+
+UA_NOTED = "The server's unattended access for this device: {}"
+UA_REFUSED = "The permanent password was not tried: the server switched unattended access off"
+
+
+def ua_log_text():
+    """The computer's own log (the Windows service's)."""
+    return server_log_text()
+
+
+def ua_audit_starts():
+    """The auth of every session start in the device audit file, oldest first."""
+    lines = audit_lines()
+    return [((l["neodesk"].get("session") or {}).get("auth")) for l in lines if audit_type(l) == "client.session.started"]
+
+
+def ua_wait_noted(state, since):
+    """Waits for the computer to take the server's decision from a sealed
+    heartbeat (its log line), at most five minutes."""
+    want = UA_NOTED.format(state)
+    seen = wait_for(lambda: want in ua_log_text()[since:], 300, 5)
+    check(f"v: the computer took unattended access {state} from the server's sealed answer", bool(seen),
+          [l for l in ua_log_text().splitlines() if "unattended access for this device" in l][-3:])
+    return bool(seen)
+
+
+def ua_viewer(device_id, password, label, gets_in):
+    """A session from the Viewer with the permanent password: whether it
+    shows the screen, and how the computer's audit file says it got in."""
+    log_mark, starts = len(ua_log_text()), len(ua_audit_starts())
+    report = viewer_session(device_id, password, f"ua-{label}")
+    time.sleep(5)
+    new = ua_audit_starts()[starts:]
+    refused = UA_REFUSED in ua_log_text()[log_mark:]
+    if gets_in:
+        check(f"v: {label}: the Viewer gets in by the permanent password", bool(report.get("frame")) and "permanent_password" in new,
+              f"frame {report.get('frame')} starts {new} {report.get('notes', [])[-3:]}")
+    else:
+        check(f"v: {label}: the permanent password lets the Viewer in no more", not report.get("frame") and "permanent_password" not in new,
+              f"frame {report.get('frame')} starts {new} {report.get('notes', [])[-3:]}")
+        check(f"v: {label}: the computer's log says why", refused,
+              [l for l in ua_log_text().splitlines() if "permanent password" in l.lower()][-3:])
+
+
+# The connection window's button that lets the caller in: with the scam
+# warning "I understand, allow", else "Allow" (older builds "Accept")
+UA_ALLOW_BUTTONS = ("I understand, allow", "Allow", "Accept")
+
+
+def ua_click_accept(seconds=60):
+    """Clicks the connection window's allow button: the person at the
+    computer lets the caller in."""
+    t0 = time.monotonic()
+    seen = {}
+    while time.monotonic() - t0 < seconds:
+        for w in windows():
+            title = w.split(":", 1)[1] if ":" in w else ""
+            if not title:
+                continue
+            code, out = ui("dump", title)
+            seen[title] = [l.split("\t")[1] for l in out.splitlines()[1:] if len(l.split("\t")) > 1][:40]
+            button = next((b for b in UA_ALLOW_BUTTONS if f"\t{b}\t" in out), None)
+            if button:
+                code, out = ui("click", title, button)
+                info(f"v: the person clicks {button}", f"{title}: {' '.join(out.split())[:160]}")
+                if code == 0:
+                    return True
+        time.sleep(3)
+    info("v: no allow button in the windows", seen)
+    return False
+
+
+def ua_app_accept(folder, device_id, password, label):
+    """Windows: NeoDesk Desktop --connect with the permanent password is
+    refused and told why; connecting again without a password, as the
+    refusal says, the person clicks Allow and the caller is in."""
+    starts = len(ua_audit_starts())
+
+    def end_sessions():
+        for line in processes():
+            if "--connect" in line or "--cm" in line:
+                kill_tree(line.split("/", 1)[0])
+        time.sleep(5)
+
+    viewer = subprocess.Popen([str(folder / "neodesk.exe"), "--connect", device_id, "--password", password])
+    try:
+        time.sleep(15)
+        check(f"v: {label}: the permanent password doesn't let the app in", "permanent_password" not in ua_audit_starts()[starts:],
+              ua_audit_starts()[starts:])
+        title = next((w.split(":", 1)[1] for w in windows() if device_id in w), "")
+        _, dump = ui("dump", title) if title else (1, "")
+        (OUT / f"ui-ua-{label.replace(' ', '-')}.txt").write_text(dump, encoding="utf-8")
+        said = "takes no permanent password" in dump
+        if not said:
+            # Some dialogs don't name their text for accessibility: the
+            # computer's log then says what it answered
+            said = "The permanent password was not tried" in ua_log_text()
+        check(f"v: {label}: the app says why, or the computer logs the refusal", said,
+              " ".join(dump.split())[:400])
+        shot(f"ua-{label.replace(' ', '-')}-refused")
+    finally:
+        kill_tree(viewer.pid)
+        end_sessions()
+    viewer = subprocess.Popen([str(folder / "neodesk.exe"), "--connect", device_id])
+    try:
+        cm = wait_for(lambda: [p for p in processes() if "--cm" in p], 60, 3)
+        time.sleep(8)
+        clicked = ua_click_accept()
+        shot(f"ua-{label.replace(' ', '-')}")
+        let_in = wait_for(lambda: "click" in ua_audit_starts()[starts:], 30, 2)
+        check(f"v: {label}: without a password the person's Allow lets the caller in", bool(cm) and clicked and bool(let_in),
+              f"cm {bool(cm)} clicked {clicked} starts {ua_audit_starts()[starts:]}")
+    finally:
+        kill_tree(viewer.pid)
+        end_sessions()
+
+
+def ua_device_token(device_id):
+    """The device token NeoDesk Desktop keeps for its server (a LocalConfig
+    option in a _local.toml of the service's profiles), for the device's
+    own requests; "" when none is found. Never logged: the logs are public."""
+    roots = [Path(os.environ.get("APPDATA", "")), Path(os.environ.get("ProgramData", r"C:\ProgramData")),
+             Path(r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming"),
+             Path(r"C:\Windows\System32\config\systemprofile\AppData\Roaming")]
+    for root in roots:
+        for file in sorted(root.glob("NeoDesk*/config/*_local.toml")) if root.is_dir() else []:
+            try:
+                text = file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            values = dict(re.findall(r"""^\s*['"]?(neodesk-device-token(?:-id)?)['"]?\s*=\s*['"]([^'"]*)['"]""", text, re.M))
+            if values.get("neodesk-device-token") and values.get("neodesk-device-token-id", device_id) == device_id:
+                return values["neodesk-device-token"]
+    return ""
+
+
+def ua_own_password_report(device_id, password):
+    """Round 2 of neodeskapp/neodesk#1017: the device's own password report
+    (POST /api/devices/self/access-policy with password_set, what older
+    clients send) makes an access-policy row with unattended access off, but
+    no administrator saved it: the server says nothing, and the permanent
+    password still lets the Viewer in."""
+    token = ua_device_token(device_id)
+    if not check("v: the harness finds the device's token for its own password report", bool(token)):
+        return
+    status, answer = fetch_json(API + "/api/devices/self/access-policy", method="POST",
+                                body={"device_id": device_id, "device_token": token, "password_set": True})
+    check("v: the device reports that it keeps a permanent password", status in (200, 204), f"HTTP {status} {json.dumps(answer)[:200]}")
+    _, policy = api_json("GET", f"/api/peers/{device_id}/access-policy")
+    info("v: the access policy after the device's own report", json.dumps(policy)[:300])
+    mark = len(ua_log_text())
+    # A few heartbeats (every 15 s): a server that took the row for a rule
+    # would answer "off" within them
+    time.sleep(75)
+    lines = [l for l in ua_log_text()[mark:].splitlines() if "unattended access for this device" in l]
+    check("v: own password report only: the computer takes no decision from it", not lines, lines[-3:])
+    ua_viewer(device_id, password, "own password report only", gets_in=True)
+
+
+def unattended_policy(c, device_id, set_password, folder=None):
+    """v: the server's access policy switches unattended access off, first
+    by the device's access rule, then by the organization's connection mode
+    "Ask always"; each time the permanent password lets nobody in, the
+    person's Accept does (Windows), and switched on again the permanent
+    password works. The computer runs the build under test, with the device
+    audit file on."""
+    password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
+    set_password(password)
+
+    def rule(on):
+        status, answer = api_json("PUT", f"/api/peers/{device_id}/access-policy", {"unattended_enabled": on})
+        check(f"v: the access rule's unattended access {'on' if on else 'off'}", status == 200, f"HTTP {status} {json.dumps(answer)[:200]}")
+
+    try:
+        ua_own_password_report(device_id, password)
+        mark = len(ua_log_text())
+        rule(False)
+        if ua_wait_noted("off", mark):
+            ua_viewer(device_id, password, "access rule off", gets_in=False)
+            if folder:
+                ua_app_accept(folder, device_id, password, "access rule off")
+        mark = len(ua_log_text())
+        rule(True)
+        if ua_wait_noted("on", mark):
+            ua_viewer(device_id, password, "access rule on", gets_in=True)
+
+        status, org = api_json("POST", "/api/org", {"name": "E2E unattended", "slug": f"e2e-unattended-{random.randrange(10**6)}"})
+        org_id = (org or {}).get("id") or (org or {}).get("ID")
+        check("v: an organization for the device", status == 201 and bool(org_id), f"HTTP {status} {json.dumps(org)[:200]}")
+        if not org_id:
+            return
+        status, answer = api_json("POST", f"/api/org/{org_id}/devices", {"device_id": device_id})
+        check("v: the device joins the organization", status in (200, 201), f"HTTP {status} {json.dumps(answer)[:200]}")
+
+        def mode(value):
+            status, answer = api_json("PUT", f"/api/org/{org_id}/policy/connection", {"mode": value})
+            check(f"v: the organization's connection mode {value}", status == 200, f"HTTP {status} {json.dumps(answer)[:200]}")
+
+        mark = len(ua_log_text())
+        mode("ask_always")
+        if ua_wait_noted("off", mark):
+            ua_viewer(device_id, password, "ask always", gets_in=False)
+            if folder:
+                ua_app_accept(folder, device_id, password, "ask always")
+        mark = len(ua_log_text())
+        mode("unattended")
+        if ua_wait_noted("on", mark):
+            ua_viewer(device_id, password, "unattended mode", gets_in=True)
+    finally:
+        info("v: the computer's lines about it", [l for l in ua_log_text().splitlines()
+                                                   if "unattended access" in l or "permanent password" in l.lower()][-12:])
 
 
 # --- key exchange versions (neodeskapp/neodesk#728) ---------------------------
