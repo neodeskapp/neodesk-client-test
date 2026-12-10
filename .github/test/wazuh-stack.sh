@@ -35,7 +35,9 @@ for tool in systemctl systemd-tmpfiles; do
     printf '#!/bin/sh\nexit 0\n' > "$stubs/$tool"
     chmod 0755 "$stubs/$tool"
 done
-if ! PATH="$stubs:$PATH" DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ./wazuh-manager.deb ./wazuh-indexer.deb ./filebeat.deb > /tmp/apt.log 2>&1; then
+# apt runs dpkg with a PATH of its own (DPkg::Path): the stand-ins go first in it
+if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o "DPkg::Path=$stubs:/usr/sbin:/usr/bin:/sbin:/bin" \
+    ./wazuh-manager.deb ./wazuh-indexer.deb ./filebeat.deb > /tmp/apt.log 2>&1; then
     tail -n 40 /tmp/apt.log >&2
     rm -f "$stubs/systemctl" "$stubs/systemd-tmpfiles"
     exit 1
