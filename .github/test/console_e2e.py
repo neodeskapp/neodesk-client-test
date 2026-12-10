@@ -6439,9 +6439,12 @@ def wsl_wazuh_stack_up(address):
     remember_secret(password)
     pw = folder / "indexer-password"
     pw.write_text(password, encoding="utf-8")
+    # The checkout on Windows has CRLF line ends; bash under WSL wants LF
+    script = folder / "wazuh-stack.sh"
+    script.write_text((HERE / "wazuh-stack.sh").read_text(encoding="utf-8").replace("\r\n", "\n"), encoding="utf-8", newline="\n")
     try:
         code, out = wsl(f"install -m 0600 '{wsl_path(pw)}' /root/indexer-password\n"
-                        f"bash '{wsl_path(HERE / 'wazuh-stack.sh')}' '{WAZUH_VERSION}' '{address}' '{wsl_path(folder)}' /root/indexer-password", 3000)
+                        f"bash '{wsl_path(script)}' '{WAZUH_VERSION}' '{address}' '{wsl_path(folder)}' /root/indexer-password", 3000)
     finally:
         pw.unlink(missing_ok=True)
     (OUT / "wazuh-stack-up.log").write_text(mask(out), encoding="utf-8")
