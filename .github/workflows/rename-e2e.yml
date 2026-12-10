@@ -720,8 +720,8 @@ jobs:
           if [ "$(uname -m)" = x86_64 ]; then arch=x86_64; fi
           gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n "neodesk-unsigned-macos-$arch" -D run-desktop-mac
           find run-desktop-mac -type f
-      - name: The Desktop of desktop_run, for the pause check
-        if: matrix.part == 'win-desktop'
+      - name: The Desktop of desktop_run, for the pause check and the device audit file with Wazuh
+        if: matrix.part == 'win-desktop' || matrix.part == 'win-desktop-wazuh'
         shell: bash
         run: |
           set -euo pipefail
@@ -741,10 +741,10 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then os=windows-x86_64; fi
           gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n "neodesk-headless-$os" -D run-headless
           ls run-headless
-      # win-wazuh runs its Wazuh manager under WSL1: Windows runners run no
-      # Linux containers and have no nested virtualization for WSL2
+      # The Windows Wazuh parts run their Wazuh under WSL1: Windows runners
+      # run no Linux containers and have no nested virtualization for WSL2
       - name: WSL1 for the Wazuh manager
-        if: matrix.part == 'win-wazuh'
+        if: matrix.part == 'win-wazuh' || matrix.part == 'win-desktop-wazuh'
         uses: Vampire/setup-wsl@3b46b44374d5d0ae94654c45d114a3ed7a0e07a8 # v5.0.1
         with:
           distribution: Ubuntu-22.04
