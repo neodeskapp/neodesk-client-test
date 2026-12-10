@@ -234,11 +234,12 @@ class Console:
             return status, {"_text": data.decode("utf-8", "replace")[:400]}
 
     def login(self, user="admin", password=ADMIN_PASS):
+        # NeoDesk 4.0.0 names it csrf_token; older servers csrfToken
         _, page = self.json("GET", "/api/auth/login-page")
-        self.csrf = page.get("csrfToken", "")
+        self.csrf = page.get("csrf_token") or page.get("csrfToken", "")
         status, answer = self.json("POST", "/api/auth/login", {"username": user, "password": password})
         _, page = self.json("GET", "/api/auth/login-page")
-        self.csrf = page.get("csrfToken", self.csrf)
+        self.csrf = page.get("csrf_token") or page.get("csrfToken", self.csrf)
         return status == 200 and answer.get("success") is True
 
 
@@ -4091,7 +4092,12 @@ def win_rdp(c):
     the bar, their tray stays connected, and the bar names the server's
     company, not the old one of their own options (#820)."""
     with section("r: the server's branding names a company"):
+        # brandingMode before server 4.0.0, branding_mode since. 4.0.0
+        # refuses the old name with 400; an older server answers an unknown
+        # name without an error, so the old name goes first
         status, answer = c.json("POST", "/api/settings/branding", {"brandingMode": "custom"})
+        if status == 400:
+            status, answer = c.json("POST", "/api/settings/branding", {"branding_mode": "custom"})
         info("r: custom branding mode", f"HTTP {status} {json.dumps(answer)[:200]}")
         status, answer = c.json("POST", "/api/client-branding", {"company_name": RDP_COMPANY})
         check("r: the console saves the client branding's company", status == 200, f"HTTP {status} {json.dumps(answer)[:200]}")
