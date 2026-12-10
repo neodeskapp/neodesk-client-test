@@ -29,12 +29,16 @@ curl -fsSL -o wazuh-indexer.deb "$base/w/wazuh-indexer/wazuh-indexer_${version}-
 curl -fsSL -o filebeat.deb "$base/f/filebeat/filebeat-oss-7.10.2-amd64.deb"
 # WSL1's Ubuntu has a systemctl that can't reach a systemd, and the
 # indexer's maintainer scripts run it under set -e: while the packages
-# install, systemctl and systemd-tmpfiles do nothing
+# install, systemctl says no service is active and does nothing else, and
+# systemd-tmpfiles does nothing
 stubs=/usr/local/sbin
-for tool in systemctl systemd-tmpfiles; do
-    printf '#!/bin/sh\nexit 0\n' > "$stubs/$tool"
-    chmod 0755 "$stubs/$tool"
-done
+cat > "$stubs/systemctl" <<'SH'
+#!/bin/sh
+case "$1" in is-active|is-enabled) exit 3 ;; esac
+exit 0
+SH
+printf '#!/bin/sh\nexit 0\n' > "$stubs/systemd-tmpfiles"
+chmod 0755 "$stubs/systemctl" "$stubs/systemd-tmpfiles"
 # apt runs dpkg with a PATH of its own (DPkg::Path): the stand-ins go first in it
 if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o "DPkg::Path=$stubs:/usr/sbin:/usr/bin:/sbin:/bin" \
     ./wazuh-manager.deb ./wazuh-indexer.deb ./filebeat.deb > /tmp/apt.log 2>&1; then
