@@ -3322,9 +3322,22 @@ def mac_update_generic(c):
 
 # --- embedded ---
 
+# Members of the client builder's status as servers before 4.0.0 name them
+# (v4.0.0-rc.3 and older, which the console job also runs against), and
+# their names since.
+BUILDER_OLD_NAMES = {"installedCommit": "installed_commit", "buildReady": "build_ready",
+                     "signingPublicKey": "signing_public_key", "buildCapabilities": "build_capabilities"}
+
+
 def builder(c):
+    """The client builder's status with the members under their names since
+    4.0.0, also from an older server."""
     status, answer = c.json("GET", "/api/generator/module/status", timeout=180)
-    return (answer.get("data") or {}) if status == 200 else {}
+    state = (answer.get("data") or {}) if status == 200 else {}
+    for old, new in BUILDER_OLD_NAMES.items():
+        if new not in state and old in state:
+            state[new] = state[old]
+    return state
 
 
 def tag_commit(tag):
@@ -3336,11 +3349,11 @@ def wait_builder(c, prefix, commit, seconds=20 * 60):
     """Waits until the client builder has the source of commit in place."""
     def synced():
         state = builder(c)
-        return state.get("installedCommit") == commit and state.get("status") == "ready" and state
+        return state.get("installed_commit") == commit and state.get("status") == "ready" and state
     state = wait_for(synced, seconds, 20)
     last = builder(c)
     check(f"{prefix}: the client builder has the source of {commit[:12]} ({last.get('ref')})", bool(state),
-          {k: last.get(k) for k in ("ref", "installedCommit", "status", "phase", "error", "ready", "buildReady")})
+          {k: last.get(k) for k in ("ref", "installed_commit", "status", "phase", "error", "ready", "build_ready")})
     return bool(state)
 
 
@@ -3454,13 +3467,13 @@ def embedded_first_build(c, prefix, platform):
         return None
     status, answer = c.json("POST", "/api/generator/module/accept-terms", {})
     check(f"{prefix}: the console takes the client's licence terms", status == 200, f"HTTP {status} {answer.get('error')}")
-    state = wait_for(lambda: (s := builder(c)).get("status") == "ready" and s.get("installedCommit") and s, 20 * 60, 20)
+    state = wait_for(lambda: (s := builder(c)).get("status") == "ready" and s.get("installed_commit") and s, 20 * 60, 20)
     last = builder(c)
-    info(f"{prefix}: the client builder after the start", {k: last.get(k) for k in ("repo", "ref", "installedCommit", "status", "phase", "error", "signingPublicKey", "buildReady")})
-    check(f"{prefix}: the builder signs with the seed the job set", last.get("signingPublicKey") == public_key, f"{last.get('signingPublicKey')} vs {public_key}")
+    info(f"{prefix}: the client builder after the start", {k: last.get(k) for k in ("repo", "ref", "installed_commit", "status", "phase", "error", "signing_public_key", "build_ready")})
+    check(f"{prefix}: the builder signs with the seed the job set", last.get("signing_public_key") == public_key, f"{last.get('signing_public_key')} vs {public_key}")
     check(f"{prefix}: the builder syncs the source and builds through GitHub Actions for {platform}",
-          bool(state) and (last.get("buildCapabilities") or {}).get("provider") == "github-actions" and last.get("buildReady"),
-          (last.get("buildCapabilities") or {}).get("targets"))
+          bool(state) and (last.get("build_capabilities") or {}).get("provider") == "github-actions" and last.get("build_ready"),
+          (last.get("build_capabilities") or {}).get("targets"))
     if not state:
         return None
     if not import_release(c, COMPANION_TAG, prefix) or not wait_builder(c, prefix, old_commit):
