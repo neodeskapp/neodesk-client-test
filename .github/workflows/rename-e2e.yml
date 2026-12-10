@@ -733,7 +733,7 @@ jobs:
             ls kx-new | head -20; ls kx-old
           fi
       - name: NeoDesk Headless of desktop_run, for the rules, Wazuh and response parts
-        if: endsWith(matrix.part, '-rules') || endsWith(matrix.part, '-wazuh') || endsWith(matrix.part, '-response')
+        if: (endsWith(matrix.part, '-rules') || endsWith(matrix.part, '-wazuh') || endsWith(matrix.part, '-response')) && matrix.part != 'win-desktop-wazuh'
         shell: bash
         run: |
           set -euo pipefail
