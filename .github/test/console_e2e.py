@@ -6426,13 +6426,18 @@ def linux_wazuh(c, device_id):
 # --- win-desktop-wazuh: the device audit file with the real app on Windows ---
 
 
+OPENSEARCH_VERSION = "2.19.3"
+
+
 def wsl_wazuh_stack_up(address):
-    """A Wazuh manager, indexer and Filebeat under WSL1 on this runner
-    (wazuh-stack.sh), so that NeoDesk imports the alerts the manager raises
-    as it does from a real Wazuh: API and indexer at the runner's address,
-    with a CA made in this run. The indexer's admin password is random,
-    kept in memory and in a file only root reads under WSL, and scanned for
-    in what the job publishes."""
+    """Wazuh for win-desktop-wazuh: the manager and Filebeat under WSL1
+    (wazuh-stack.sh) and the indexer as OpenSearch with its security plugin
+    natively on Windows (Java under WSL1 starved the runner until GitHub
+    lost it). API and indexer answer at the runner's address with a CA made
+    in this run; Filebeat ships the manager's alerts to the indexer, from
+    where NeoDesk imports them. The indexer's admin password is random,
+    kept in memory and in files only for the setup, and scanned for in what
+    the job publishes."""
     folder = WORK / "wazuh-stack"
     folder.mkdir(parents=True, exist_ok=True)
     password = base64.urlsafe_b64encode(os.urandom(18)).decode().rstrip("=") + "Aa1."
@@ -6443,13 +6448,18 @@ def wsl_wazuh_stack_up(address):
     script = folder / "wazuh-stack.sh"
     script.write_text((HERE / "wazuh-stack.sh").read_text(encoding="utf-8").replace("\r\n", "\n"), encoding="utf-8", newline="\n")
     try:
-        code, out = wsl(f"install -m 0600 '{wsl_path(pw)}' /root/indexer-password\n"
-                        f"bash '{wsl_path(script)}' '{WAZUH_VERSION}' '{address}' '{wsl_path(folder)}' /root/indexer-password", 3000)
+        code, out = wsl(f"bash '{wsl_path(script)}' prepare '{WAZUH_VERSION}' '{address}' '{wsl_path(folder)}' '{wsl_path(pw)}'", 1800)
     finally:
         pw.unlink(missing_ok=True)
-    (OUT / "wazuh-stack-up.log").write_text(mask(out), encoding="utf-8")
-    if not check(f"w: Wazuh {WAZUH_VERSION}'s manager, indexer and Filebeat run under WSL1 on this runner",
-                 code == 0 and (folder / "root-ca.pem").exists(), mask(out).strip()[-400:]):
+    (OUT / "wazuh-stack-prepare.log").write_text(mask(out), encoding="utf-8")
+    if not check(f"w: Wazuh {WAZUH_VERSION}'s manager and Filebeat are set up under WSL1", code == 0 and (folder / "root-ca.pem").exists(),
+                 mask(out).strip()[-400:]):
+        return None
+    if not windows_opensearch_up(folder, password, address):
+        return None
+    code, out = wsl(f"bash '{wsl_path(script)}' filebeat", 600)
+    (OUT / "wazuh-stack-filebeat.log").write_text(mask(out), encoding="utf-8")
+    if not check("w: Filebeat ships the manager's alerts to the indexer (Wazuh's template is in)", code == 0, mask(out).strip()[-300:]):
         return None
     env = {"WAZUH_API_URL": f"https://{address}:55000", "WAZUH_API_ADMIN_USER": "wazuh", "WAZUH_API_ADMIN_PASSWORD": "wazuh",
            "WAZUH_INDEXER_URL": f"https://{address}:9200", "WAZUH_INDEXER_ADMIN_USER": "admin", "WAZUH_INDEXER_ADMIN_PASSWORD": password,
@@ -6459,13 +6469,118 @@ def wsl_wazuh_stack_up(address):
     return env if up else None
 
 
+OPENSEARCH = {}
+
+
+def windows_opensearch_up(folder, password, address):
+    """OpenSearch on Windows as Wazuh's indexer: its security plugin alone,
+    the certificates prepare made, the admin of the run, 1 GB of heap."""
+    import ssl
+    import urllib.request
+    zip_path = WORK / "opensearch.zip"
+    url = f"https://artifacts.opensearch.org/releases/bundle/opensearch/{OPENSEARCH_VERSION}/opensearch-{OPENSEARCH_VERSION}-windows-x64.zip"
+    urllib.request.urlretrieve(url, zip_path)
+    code, out = run(["tar", "-xf", str(zip_path), "-C", str(WORK)], 1200)
+    zip_path.unlink(missing_ok=True)
+    home = WORK / f"opensearch-{OPENSEARCH_VERSION}"
+    if not check(f"w: OpenSearch {OPENSEARCH_VERSION} for Windows is unpacked", code == 0 and (home / "bin" / "opensearch.bat").exists(), out[-300:]):
+        return False
+    for plugin in (home / "plugins").iterdir():
+        if plugin.name != "opensearch-security":
+            shutil.rmtree(plugin, ignore_errors=True)
+    conf = home / "config"
+    (conf / "certs").mkdir(exist_ok=True)
+    for f in ("root-ca.pem", "indexer.pem", "indexer-key.pem", "admin.pem", "admin-key.pem"):
+        shutil.copy(folder / f, conf / "certs" / f)
+    data, logs = (home / "data").as_posix(), (home / "logs").as_posix()
+    (conf / "opensearch.yml").write_text(f"""network.host: "0.0.0.0"
+node.name: "wazuh.indexer"
+cluster.name: "wazuh-cluster"
+path.data: "{data}"
+path.logs: "{logs}"
+discovery.type: single-node
+compatibility.override_main_response_version: true
+plugins.security.ssl.http.pemcert_filepath: certs/indexer.pem
+plugins.security.ssl.http.pemkey_filepath: certs/indexer-key.pem
+plugins.security.ssl.http.pemtrustedcas_filepath: certs/root-ca.pem
+plugins.security.ssl.transport.pemcert_filepath: certs/indexer.pem
+plugins.security.ssl.transport.pemkey_filepath: certs/indexer-key.pem
+plugins.security.ssl.transport.pemtrustedcas_filepath: certs/root-ca.pem
+plugins.security.ssl.http.enabled: true
+plugins.security.ssl.transport.enforce_hostname_verification: false
+plugins.security.ssl.transport.resolve_hostname: false
+plugins.security.authcz.admin_dn:
+- "CN=admin,OU=Wazuh,O=Wazuh,L=California,C=US"
+plugins.security.nodes_dn:
+- "CN=wazuh.indexer,OU=Wazuh,O=Wazuh,L=California,C=US"
+plugins.security.restapi.roles_enabled:
+- "all_access"
+- "security_rest_api_access"
+plugins.security.system_indices.enabled: true
+plugins.security.allow_default_init_securityindex: true
+cluster.routing.allocation.disk.threshold_enabled: false
+""", encoding="utf-8")
+    env = {**os.environ, "OPENSEARCH_JAVA_HOME": str(home / "jdk"), "JAVA_HOME": str(home / "jdk"),
+           "OPENSEARCH_JAVA_OPTS": "-Xms1g -Xmx1g"}
+    tools = home / "plugins" / "opensearch-security" / "tools"
+    code, out = run(["cmd", "/c", str(tools / "hash.bat"), "-p", password], 300, env=env)
+    hashed = next((l.strip() for l in reversed(out.splitlines()) if l.strip().startswith("$2")), "")
+    if not check("w: the indexer admin's password is hashed for OpenSearch", bool(hashed), mask(out)[-200:]):
+        return False
+    (conf / "opensearch-security" / "internal_users.yml").write_text(f"""_meta:
+  type: "internalusers"
+  config_version: 2
+
+admin:
+  hash: "{hashed}"
+  reserved: true
+  backend_roles:
+  - "admin"
+  description: "Admin of the e2e run"
+""", encoding="utf-8")
+    log = open(OUT / "opensearch-stdout.log", "w", encoding="utf-8", errors="replace")
+    proc = subprocess.Popen(["cmd", "/c", str(home / "bin" / "opensearch.bat")], cwd=str(home), env=env, stdout=log, stderr=subprocess.STDOUT,
+                            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    OPENSEARCH["proc"], OPENSEARCH["home"] = proc, home
+    ctx = ssl.create_default_context(cafile=str(folder / "root-ca.pem"))
+
+    def answers(auth=None):
+        req = urllib.request.Request("https://127.0.0.1:9200/_cluster/health")
+        if auth:
+            req.add_header("Authorization", "Basic " + base64.b64encode(f"admin:{auth}".encode()).decode())
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=20) as resp:
+                return resp.status
+        except urllib.error.HTTPError as e:
+            return e.code
+        except Exception:  # noqa: BLE001
+            return 0
+    port = wait_for(lambda: answers() in (200, 401, 503), 600, 5)
+    if not check("w: OpenSearch answers on port 9200 over https", bool(port), (OUT / "opensearch-stdout.log").read_text(errors="replace")[-400:]):
+        return False
+    code, out = run(["cmd", "/c", str(tools / "securityadmin.bat"), "-cd", str(conf / "opensearch-security"), "-nhnv", "-icl",
+                     "-cacert", str(conf / "certs" / "root-ca.pem"), "-cert", str(conf / "certs" / "admin.pem"),
+                     "-key", str(conf / "certs" / "admin-key.pem"), "-h", "127.0.0.1", "-p", "9200"], 600, env=env)
+    info("w: securityadmin", f"exit {code} {mask(out).strip()[-200:]}")
+    signed_in = wait_for(lambda: answers(password) == 200, 300, 5)
+    return check("w: the indexer's admin of the run signs in", bool(signed_in), answers(password))
+
+
 def wsl_wazuh_stack_down():
-    for name, path in (("wazuh-manager-ossec.log", "/var/ossec/logs/ossec.log"), ("wazuh-indexer.log", "/var/log/wazuh-indexer/wazuh-cluster.log"),
-                       ("filebeat.log", "/var/log/filebeat/filebeat")):
+    for name, path in (("wazuh-manager-ossec.log", "/var/ossec/logs/ossec.log"), ("filebeat.log", "/var/log/filebeat/filebeat")):
         code, out = wsl(f"tail -n 3000 {path} 2>/dev/null || true", 300)
         (OUT / name).write_text(mask(out), encoding="utf-8")
-    # The daemons are left running: wazuh-control stop hangs under WSL1 on
-    # GitHub's runners; the job's end takes the distribution with it
+    home = OPENSEARCH.get("home")
+    if home:
+        try:
+            text = (home / "logs" / "wazuh-cluster.log").read_text(encoding="utf-8", errors="replace")
+            (OUT / "opensearch.log").write_text(mask(text[-200000:]), encoding="utf-8")
+        except OSError:
+            pass
+    if OPENSEARCH.get("proc"):
+        kill_tree(OPENSEARCH["proc"].pid)
+    # The manager and Filebeat are left running: wazuh-control stop hangs
+    # under WSL1 on GitHub's runners; the job's end takes the distribution
 
 
 def win_desktop_join(c, invite):
