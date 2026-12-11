@@ -789,12 +789,21 @@ jobs:
             export SERVER_NEW="$(cygpath -w "$SERVER_NEW")" SERVER_OLD="$(cygpath -w "$SERVER_OLD")"
           fi
           python .github/test/console_e2e.py
+      # Only this part's builds: the other embedded part runs at the same
+      # time and dispatches builds of the same versions, which this step
+      # cancelled under it. A build run's title starts with its branding.
       - name: Stop the embedded builds that still run
         if: always() && endsWith(matrix.part, 'update-embedded')
         shell: bash
         run: |
-          for id in $(gh run list -R "$GITHUB_REPOSITORY" -w companion-build.yml -e workflow_dispatch -L 20 --json databaseId,status -q '.[] | select(.status != "completed") | .databaseId'); do
-            gh run cancel "$id" -R "$GITHUB_REPOSITORY" || true
+          own="$GITHUB_WORKSPACE/out/embedded-brandings.txt"
+          [ -s "$own" ] || exit 0
+          gh run list -R "$GITHUB_REPOSITORY" -w companion-build.yml -e workflow_dispatch -L 20 \
+            --json databaseId,status,displayTitle -q '.[] | select(.status != "completed") | "\(.databaseId) \(.displayTitle)"' |
+          while read -r id title; do
+            if grep -qFf <(tr -d '\r' < "$own") <<< "$title"; then
+              gh run cancel "$id" -R "$GITHUB_REPOSITORY" || true
+            fi
           done
       # The response parts isolate the device: on Linux in a network
       # namespace of its own, on Windows the runner itself for minutes. The
