@@ -604,10 +604,45 @@ def old_server_phase(old_binary, want_release):
     return made
 
 
+def sync_release(c, timeout=900):
+    """POST /api/companion-releases/sync and wait for the import's end. A
+    server before 4.0.0 answers 201 with the tag and the manifest once the
+    import is done. NeoDesk 4.0.0 answers 202 once the release's tag is
+    checked and downloads the files after the answer, one import at a time
+    (409 import_running while another runs): GET auto-import says importing
+    until it ended and last_result, last_import, last_error after. Either
+    way this returns what the old server answered: 201 with tag and
+    manifest, 409 for a release imported already, else the failure."""
+    status, answer = c.json("POST", "/api/companion-releases/sync", {}, timeout=timeout)
+    if status == 409 and answer.get("code") == "import_running":
+        tag = ""
+    elif status == 202:
+        tag = answer.get("tag", "")
+    else:
+        return status, answer
+    deadline = time.time() + timeout
+    while True:
+        state = auto_import(c)
+        if state and not state.get("importing"):
+            break
+        if time.time() > deadline:
+            return 504, {"error": f"the import still runs after {timeout} s"}
+        time.sleep(3)
+    tag = tag or state.get("last_import", "")
+    result = state.get("last_result")
+    if result == "imported" and state.get("last_import") == tag:
+        _, listed = c.json("GET", "/api/companion-releases")
+        release = next((r for r in listed.get("releases", []) if r.get("tag") == tag), {})
+        return 201, {"success": True, "tag": tag, "manifest": release.get("manifest") or {}}
+    if result == "up_to_date":
+        return 409, {"success": False, "error": f"generic_agent_release_already_imported:{tag}"}
+    return 502, {"success": False, "error": state.get("last_error") or f"the import ended {result}"}
+
+
 def import_old_release(c):
     """c, the old names: the public support-v0.0.12 from GitHub, checked with
     the key the server has built in."""
-    status, answer = c.json("POST", "/api/companion-releases/sync", {}, timeout=900)
+    status, answer = sync_release(c)
     manifest = answer.get("manifest") or {}
     check("c: the console imports the public support-v0.0.12 (old tag, old sku, old file names)",
           status == 201 and answer.get("tag") == OLD_COMPANION_TAG and manifest.get("sku") == "neodesk-support",
@@ -630,7 +665,7 @@ def import_new_release(c):
     status, signing = c.json("GET", "/api/companion-releases/signing-status")
     info("release key with NEODESK_COMPANION_RELEASE_PUBLIC_KEY set", signing)
     seen = 0 if REAL else len(fake_requests())
-    status, answer = c.json("POST", "/api/companion-releases/sync", {}, timeout=900)
+    status, answer = sync_release(c)
     manifest = answer.get("manifest") or {}
     check(f"c: the console imports {COMPANION_TAG} (new tag, sku neodesk-companion, NeoDesk-Companion file names)",
           status == 201 and answer.get("tag") == COMPANION_TAG and manifest.get("sku") == "neodesk-companion",
@@ -648,7 +683,7 @@ def import_new_release(c):
         check("c: both releases are listed, the new one first", tags[:2] == [COMPANION_TAG, OLD_COMPANION_TAG], tags)
     else:
         check("c: the published release is listed", tags[:1] == [COMPANION_TAG], tags)
-    status, again = c.json("POST", "/api/companion-releases/sync", {}, timeout=300)
+    status, again = sync_release(c, timeout=300)
     check("c: a second import of the same release is refused (409)", status == 409, f"HTTP {status} {again.get('error')}")
     status, _ = c.json("GET", "/api/agent-releases")
     check("the old path /api/agent-releases is gone (console and CLI only)", status == 404, f"HTTP {status}")
@@ -3186,7 +3221,7 @@ def version_counts(answer, kind):
 def import_release(c, tag, prefix):
     """POST /api/companion-releases/sync imports tag; the automatic import
     a minute after the start may have taken it first (409)."""
-    status, answer = c.json("POST", "/api/companion-releases/sync", {}, timeout=900)
+    status, answer = sync_release(c)
     taken = status == 201 and answer.get("tag") == tag
     if status == 409:
         taken = listed_releases(c)[:1] == [tag]
@@ -7604,7 +7639,7 @@ def main():
                     check("g: the release folder has its new name", (SRV / "console" / "modules" / "neodesk-companion-releases" / OLD_COMPANION_TAG).is_dir() and not (SRV / "console" / "modules" / "neodesk-support-releases").exists(),
                           sorted(p.name for p in (SRV / "console" / "modules").iterdir()))
                 if PAIRING:
-                    status, answer = c.json("POST", "/api/companion-releases/sync", {}, timeout=900)
+                    status, answer = sync_release(c)
                     check(f"the console imports {COMPANION_TAG}", status == 201 and answer.get("tag") == COMPANION_TAG, f"HTTP {status} {answer.get('error')}")
                     _, portal = c.json("GET", "/api/portal/installers")
                 else:
