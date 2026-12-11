@@ -3700,6 +3700,14 @@ def wait_embedded_build(c, prefix, bundle_id, version, public_key, since, platfo
     failed build."""
     t0 = time.monotonic()
     last = {"note": 0.0}
+    # The branding this part builds: the build runs' titles start with it,
+    # so the job's clean-up stops only this part's builds, not those of
+    # another part running at the same time
+    _, answer = c.json("GET", f"/api/generator/bundles/{bundle_id}")
+    branding = str(((answer.get("data") or {}).get("bundle") or {}).get("branding_hash") or "")[:12]
+    if branding:
+        with open(OUT / "embedded-brandings.txt", "a", encoding="utf-8") as f:
+            f.write(branding + "\n")
 
     def ready():
         if server_log_has("embedded build FAILED", since):
