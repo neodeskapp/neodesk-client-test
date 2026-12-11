@@ -46,6 +46,35 @@ main (test repo only). One part per job:
                    COMPANION_TAG through GitHub Actions in E2E_CLIENT_REPO,
                    installed from its zip, updated to the console's build
                    at COMPANION_NEXT_TAG after the import
+    win-desktop-wazuh
+                   the device audit file with the real app on Windows:
+                   NeoDesk Desktop of desktop_run joins by an invite; Wazuh
+                   on the runner; through NeoDesk's API the connection with
+                   its indexer, the setup, the content pack, the agent
+                   installed on Desktop, the alert import; the connection's
+                   audit file switch turns the file on; a Viewer session
+                   that gets in raises the session rule on the device's own
+                   agent, which NeoDesk imports and lists for the device's
+                   Security tab; with neodesk-servers kept without this
+                   server, a second session raises the unknown-server rule.
+                   Inputs: desktop_run a non-publishing Desktop build of the
+                   client (neodesk-desktop-release.yml with
+                   platforms=windows-x86_64 and release=false),
+                   companion_run a Companion release run of the client,
+                   console_server_ref (main), require_device_audit, and the
+                   matrix entry {"part":"win-desktop-wazuh","mode":"fresh",
+                   "os":"windows-2022"}. The job takes about 20 minutes
+                   after the server build.
+                   Wazuh's manager and Filebeat run under WSL1
+                   (wazuh-stack.sh), the indexer as OpenSearch for Windows
+                   with its security plugin: Wazuh's indexer package is
+                   Java, and Java under WSL1 starved the runner until
+                   GitHub lost it with no log. NeoDesk takes an https
+                   indexer only, and its import is the only way alerts
+                   reach the Security tab.
+                   E2E_MODE=switch-off leaves the connection's switch off:
+                   the checks from the switch on fail, as they must (about
+                   33 minutes, the failing checks wait out their time)
 
 The pairing parts time the approval: from the console's Approve until the
 server takes the device's key (online, takes sessions) and until the app
