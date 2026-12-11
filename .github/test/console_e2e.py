@@ -5097,7 +5097,7 @@ def publication_scan():
     input the scan couldn't read or a find fails the run: the artifacts
     are deleted, the output withheld, and the diagnostic is a fixed
     sentence. The publication stamp is written only when all held."""
-    if not (PART in ("linux-wazuh", "win-wazuh") or PART.endswith("-response")):
+    if not (PART.endswith("-wazuh") or PART.endswith("-response")):
         return
     if PART.endswith("-response"):
         remember_device_key()
@@ -5175,7 +5175,7 @@ def publication_scan():
             shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()
         RESULTS.write_text("", encoding="utf-8")
         (OUT / "secret-scan.txt").write_text("The artifacts were deleted: the key scan failed.\n", encoding="utf-8")
-    what = "Wazuh agent key" if PART in ("linux-wazuh", "win-wazuh") else "device key, token and password"
+    what = "Wazuh agent key" if PART.endswith("-wazuh") else "device key, token and password"
     check(f"s: every {what} of the run was collected and found in nothing the job publishes, the server's folder, the logs, the journal "
           "or the containers' logs", passed)
     release_output(passed)
@@ -5257,8 +5257,10 @@ LINUX_AUDIT_LISTS = "/var/ossec/etc/lists"
 
 
 def wazuh_manager_sh(script, timeout=120):
-    """A shell command in the manager's container, as the manager's admin
-    would run it."""
+    """A shell command on the manager, as the manager's admin would run it:
+    in its container, or under WSL1 on Windows."""
+    if WINDOWS:
+        return wsl(script, timeout)
     name = os.environ.get("WZ_PREFIX", "wz-conn") + "-manager"
     return sh(f"docker exec {name} sh -c {shlex.quote(script)}", timeout)
 
@@ -6421,6 +6423,384 @@ def linux_wazuh(c, device_id):
         wazuh_down()
 
 
+# --- win-desktop-wazuh: the device audit file with the real app on Windows ---
+
+
+OPENSEARCH_VERSION = "2.19.3"
+
+
+def wsl_wazuh_stack_up(address):
+    """Wazuh for win-desktop-wazuh: the manager and Filebeat under WSL1
+    (wazuh-stack.sh) and the indexer as OpenSearch with its security plugin
+    natively on Windows (Java under WSL1 starved the runner until GitHub
+    lost it). API and indexer answer at the runner's address with a CA made
+    in this run; Filebeat ships the manager's alerts to the indexer, from
+    where NeoDesk imports them. The indexer's admin password is random,
+    kept in memory and in files only for the setup, and scanned for in what
+    the job publishes."""
+    folder = WORK / "wazuh-stack"
+    folder.mkdir(parents=True, exist_ok=True)
+    password = base64.urlsafe_b64encode(os.urandom(18)).decode().rstrip("=") + "Aa1."
+    remember_secret(password)
+    pw = folder / "indexer-password"
+    pw.write_text(password, encoding="utf-8")
+    # The checkout on Windows has CRLF line ends; bash under WSL wants LF
+    script = folder / "wazuh-stack.sh"
+    script.write_text((HERE / "wazuh-stack.sh").read_text(encoding="utf-8").replace("\r\n", "\n"), encoding="utf-8", newline="\n")
+    try:
+        code, out = wsl(f"bash '{wsl_path(script)}' prepare '{WAZUH_VERSION}' '{address}' '{wsl_path(folder)}' '{wsl_path(pw)}'", 1800)
+    finally:
+        pw.unlink(missing_ok=True)
+    (OUT / "wazuh-stack-prepare.log").write_text(mask(out), encoding="utf-8")
+    if not check(f"w: Wazuh {WAZUH_VERSION}'s manager and Filebeat are set up under WSL1", code == 0 and (folder / "root-ca.pem").exists(),
+                 mask(out).strip()[-400:]):
+        return None
+    if not windows_opensearch_up(folder, password, address):
+        return None
+    code, out = wsl(f"bash '{wsl_path(script)}' filebeat", 600)
+    (OUT / "wazuh-stack-filebeat.log").write_text(mask(out), encoding="utf-8")
+    if not check("w: Filebeat ships the manager's alerts to the indexer (Wazuh's template is in)", code == 0, mask(out).strip()[-300:]):
+        return None
+    env = {"WAZUH_API_URL": f"https://{address}:55000", "WAZUH_API_ADMIN_USER": "wazuh", "WAZUH_API_ADMIN_PASSWORD": "wazuh",
+           "WAZUH_INDEXER_URL": f"https://{address}:9200", "WAZUH_INDEXER_ADMIN_USER": "admin", "WAZUH_INDEXER_ADMIN_PASSWORD": password,
+           "CA": (folder / "root-ca.pem").read_text(encoding="utf-8")}
+    up = wait_for(lambda: WazuhAdmin(env).call("GET", "/")["data"].get("api_version"), 420, 10)
+    check("w: the manager's API answers at the runner's address with the run's certificate", bool(up), up)
+    return env if up else None
+
+
+OPENSEARCH = {}
+
+
+def windows_opensearch_up(folder, password, address):
+    """OpenSearch on Windows as Wazuh's indexer: its security plugin alone,
+    the certificates prepare made, the admin of the run, 1 GB of heap."""
+    import ssl
+    import urllib.request
+    zip_path = WORK / "opensearch.zip"
+    url = f"https://artifacts.opensearch.org/releases/bundle/opensearch/{OPENSEARCH_VERSION}/opensearch-{OPENSEARCH_VERSION}-windows-x64.zip"
+    urllib.request.urlretrieve(url, zip_path)
+    code, out = run(["tar", "-xf", str(zip_path), "-C", str(WORK)], 1200)
+    zip_path.unlink(missing_ok=True)
+    home = WORK / f"opensearch-{OPENSEARCH_VERSION}"
+    if not check(f"w: OpenSearch {OPENSEARCH_VERSION} for Windows is unpacked", code == 0 and (home / "bin" / "opensearch.bat").exists(), out[-300:]):
+        return False
+    for plugin in (home / "plugins").iterdir():
+        if plugin.name != "opensearch-security":
+            shutil.rmtree(plugin, ignore_errors=True)
+    conf = home / "config"
+    (conf / "certs").mkdir(exist_ok=True)
+    for f in ("root-ca.pem", "indexer.pem", "indexer-key.pem", "admin.pem", "admin-key.pem"):
+        shutil.copy(folder / f, conf / "certs" / f)
+    data, logs = (home / "data").as_posix(), (home / "logs").as_posix()
+    (conf / "opensearch.yml").write_text(f"""network.host: "0.0.0.0"
+node.name: "wazuh.indexer"
+cluster.name: "wazuh-cluster"
+path.data: "{data}"
+path.logs: "{logs}"
+discovery.type: single-node
+compatibility.override_main_response_version: true
+plugins.security.ssl.http.pemcert_filepath: certs/indexer.pem
+plugins.security.ssl.http.pemkey_filepath: certs/indexer-key.pem
+plugins.security.ssl.http.pemtrustedcas_filepath: certs/root-ca.pem
+plugins.security.ssl.transport.pemcert_filepath: certs/indexer.pem
+plugins.security.ssl.transport.pemkey_filepath: certs/indexer-key.pem
+plugins.security.ssl.transport.pemtrustedcas_filepath: certs/root-ca.pem
+plugins.security.ssl.http.enabled: true
+plugins.security.ssl.transport.enforce_hostname_verification: false
+plugins.security.ssl.transport.resolve_hostname: false
+plugins.security.authcz.admin_dn:
+- "CN=admin,OU=Wazuh,O=Wazuh,L=California,C=US"
+plugins.security.nodes_dn:
+- "CN=wazuh.indexer,OU=Wazuh,O=Wazuh,L=California,C=US"
+plugins.security.restapi.roles_enabled:
+- "all_access"
+- "security_rest_api_access"
+plugins.security.system_indices.enabled: true
+plugins.security.allow_default_init_securityindex: true
+cluster.routing.allocation.disk.threshold_enabled: false
+""", encoding="utf-8")
+    env = {**os.environ, "OPENSEARCH_JAVA_HOME": str(home / "jdk"), "JAVA_HOME": str(home / "jdk"),
+           "OPENSEARCH_JAVA_OPTS": "-Xms1g -Xmx1g"}
+    tools = home / "plugins" / "opensearch-security" / "tools"
+    code, out = run(["cmd", "/c", str(tools / "hash.bat"), "-p", password], 300, env=env)
+    hashed = next((l.strip() for l in reversed(out.splitlines()) if l.strip().startswith("$2")), "")
+    # The hash stays out of the output too
+    if not check("w: the indexer admin's password is hashed for OpenSearch", bool(hashed), "" if hashed else mask(out)[-200:]):
+        return False
+    (conf / "opensearch-security" / "internal_users.yml").write_text(f"""_meta:
+  type: "internalusers"
+  config_version: 2
+
+admin:
+  hash: "{hashed}"
+  reserved: true
+  backend_roles:
+  - "admin"
+  description: "Admin of the e2e run"
+""", encoding="utf-8")
+    log = open(OUT / "opensearch-stdout.log", "w", encoding="utf-8", errors="replace")
+    proc = subprocess.Popen(["cmd", "/c", str(home / "bin" / "opensearch.bat")], cwd=str(home), env=env, stdout=log, stderr=subprocess.STDOUT,
+                            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    OPENSEARCH["proc"], OPENSEARCH["home"] = proc, home
+    ctx = ssl.create_default_context(cafile=str(folder / "root-ca.pem"))
+
+    def answers(auth=None):
+        req = urllib.request.Request("https://127.0.0.1:9200/_cluster/health")
+        if auth:
+            req.add_header("Authorization", "Basic " + base64.b64encode(f"admin:{auth}".encode()).decode())
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=20) as resp:
+                return resp.status
+        except urllib.error.HTTPError as e:
+            return e.code
+        except Exception:  # noqa: BLE001
+            return 0
+    port = wait_for(lambda: answers() in (200, 401, 503), 600, 5)
+    if not check("w: OpenSearch answers on port 9200 over https", bool(port), (OUT / "opensearch-stdout.log").read_text(errors="replace")[-400:]):
+        return False
+    code, out = run(["cmd", "/c", str(tools / "securityadmin.bat"), "-cd", str(conf / "opensearch-security"), "-nhnv", "-icl",
+                     "-cacert", str(conf / "certs" / "root-ca.pem"), "-cert", str(conf / "certs" / "admin.pem"),
+                     "-key", str(conf / "certs" / "admin-key.pem"), "-h", "127.0.0.1", "-p", "9200"], 600, env=env)
+    info("w: securityadmin", f"exit {code} {mask(out).strip()[-200:]}")
+    signed_in = wait_for(lambda: answers(password) == 200, 300, 5)
+    return check("w: the indexer's admin of the run signs in", bool(signed_in), answers(password))
+
+
+def wsl_wazuh_stack_down():
+    for name, path in (("wazuh-manager-ossec.log", "/var/ossec/logs/ossec.log"), ("filebeat.log", "/var/log/filebeat/filebeat")):
+        code, out = wsl(f"tail -n 3000 {path} 2>/dev/null || true", 300)
+        (OUT / name).write_text(mask(out), encoding="utf-8")
+    home = OPENSEARCH.get("home")
+    if home:
+        try:
+            text = (home / "logs" / "wazuh-cluster.log").read_text(encoding="utf-8", errors="replace")
+            (OUT / "opensearch.log").write_text(mask(text[-200000:]), encoding="utf-8")
+        except OSError:
+            pass
+    if OPENSEARCH.get("proc"):
+        kill_tree(OPENSEARCH["proc"].pid)
+    # The manager and Filebeat are left running: wazuh-control stop hangs
+    # under WSL1 on GitHub's runners; the job's end takes the distribution
+
+
+def win_desktop_join(c, invite):
+    """j: NeoDesk Desktop of desktop_run (a non-publishing build of the
+    client's main) installs and joins the console by the invite."""
+    setups = sorted(Path(os.environ.get("RUN_DESKTOP", "")).glob("neodesk-*.exe")) if os.environ.get("RUN_DESKTOP") else []
+    if not check("j: the Desktop of desktop_run is there", bool(setups), os.environ.get("RUN_DESKTOP")):
+        return None, None
+    exit_code, out = run([str(setups[0]), "--silent-install"], 420)
+    info("j: its setup file --silent-install", f"{setups[0].name} exit {exit_code} {out[-200:]}")
+    folder = PF / "NeoDesk Desktop"
+    check("j: NeoDesk Desktop installs with its service",
+          bool(wait_for(lambda: service("NeoDesk Desktop") == "Running", 90, 3)) and (folder / "neodesk.exe").exists(),
+          f"service {service('NeoDesk Desktop')}")
+    time.sleep(8)
+    device_id = cli(folder, "--get-id")
+    exit_code, out = run([str(folder / "neodesk.exe"), "--join", invite["link"]], 180)
+    info("j: neodesk.exe --join <invite link>", f"exit {exit_code} {out.strip()[-300:]}")
+    listed = wait_for(lambda: device_listed(c, device_id), 120, 3)
+    check("j: the computer shows up in the console's device list", bool(listed), f"ID {device_id} {short(listed)}")
+    online_now = wait_for(lambda: (peer(device_id) or {}).get("live_online") is True, 120, 3)
+    check("j: the server sees it online", bool(online_now), short(peer(device_id), ("id", "live_online", "version")))
+    return folder, (device_id if listed else None)
+
+
+def win_audit_switch(lines):
+    """The audit_changed lines of lines, as (old, new)."""
+    return [((l["neodesk"].get("change") or {}).get("old"), (l["neodesk"].get("change") or {}).get("new"))
+            for l in lines if audit_type(l) == "client.audit_changed"]
+
+
+def manager_alert(pos, agent_id, rules, seconds=120):
+    """The first alert after byte pos of the manager's alerts.json on the
+    agent with one of the rules, or None."""
+    want = {str(r) for r in rules}
+
+    def found():
+        for line in wazuh_manager_sh(f"tail -c +{pos + 1} /var/ossec/logs/alerts/alerts.json", 60)[1].splitlines():
+            try:
+                a = json.loads(line)
+            except ValueError:
+                continue
+            if (a.get("agent") or {}).get("id") == agent_id and (a.get("rule") or {}).get("id") in want:
+                return a
+        return None
+    return wait_for(found, seconds, 5)
+
+
+def security_tab_alert(c, device_id, conn, rule_id, seconds=420):
+    """The device's imported alert of the rule, as the Security tab reads
+    it (GET /api/devices/{id}/wazuh/alerts), asking for a poll each round."""
+    def found():
+        c.json("POST", f"/api/integrations/wazuh/connections/{conn}/alert-import/poll", {})
+        _, answer = c.json("GET", f"/api/devices/{device_id}/wazuh/alerts")
+        for a in (answer.get("data") or {}).get("alerts") or []:
+            if str(a.get("rule_id")) == str(rule_id):
+                return a
+        return None
+    return wait_for(found, seconds, 20)
+
+
+def win_session(device_id, password, label, mark):
+    """A Viewer session to the computer; the audit lines it wrote after
+    line mark, and the Viewer's report."""
+    report = viewer_session(device_id, password, label)
+    wait_for(lambda: [l for l in audit_lines()[mark:] if audit_type(l) == "client.session.started"], 60, 3)
+    new = audit_lines()[mark:]
+    info(f"{label}: the audit lines after it", [audit_type(l) for l in new])
+    return report, new
+
+
+def win_desktop_wazuh(c, invite):
+    """w: the device audit file with the real app on Windows (neodeskapp/neodesk#988,
+    #990, #994, #1000): NeoDesk Desktop of the client's main joins a server
+    of neodesk's main; a Wazuh manager, indexer and Filebeat under WSL1;
+    the content pack through the console; the Wazuh agent installed by
+    NeoDesk; the device audit file switched on from the connection; a
+    Viewer session that gets in raises the session rule on the device's own
+    agent, which NeoDesk imports and shows on the device's Security tab;
+    with neodesk-servers kept without this server, the next session raises
+    the unknown-server rule. In mode switch-off the connection's switch
+    stays off: the checks after it fail, as they must."""
+    folder, device_id = win_desktop_join(c, invite)
+    if not device_id:
+        return
+    address = runner_address()
+    env = wsl_wazuh_stack_up(address)
+    if not env:
+        return
+    try:
+        status, made = c.json("POST", "/api/integrations/wazuh/connections",
+                              {"name": "E2E Wazuh", "api_url": env["WAZUH_API_URL"], "indexer_url": env["WAZUH_INDEXER_URL"],
+                               "ca_certs": env["CA"], "sync": {"agents": True}, "min_level": 3})
+        made = made.get("data") or made
+        conn = made.get("id") or ""
+        check("w: a connection to the Wazuh in the run with its indexer, the agents sync on", status in (200, 201) and conn,
+              f"HTTP {status} {made.get('code')} {made.get('error')}")
+        status, setup = c.json("POST", f"/api/integrations/wazuh/connections/{conn}/setup",
+                               {"api_user": env["WAZUH_API_ADMIN_USER"], "api_password": env["WAZUH_API_ADMIN_PASSWORD"],
+                                "indexer_user": env["WAZUH_INDEXER_ADMIN_USER"], "indexer_password": env["WAZUH_INDEXER_ADMIN_PASSWORD"]},
+                               timeout=300)
+        if not check("w: NeoDesk's setup makes its own users and roles in the API and the indexer", status == 200 and (setup.get("data") or {}).get("ok"),
+                     f"HTTP {status} {setup.get('code')} {json.dumps(setup.get('data') or {})[:300]}"):
+            return
+        wz = WazuhAdmin(env)
+
+        # The pack through the console; the lists it names are declared as
+        # an admin does, and the second install loads them (a reload, 4.13+)
+        st = pack_install(c, conn, "w: the pack's first install")
+        missing = (st.get("installed") or {}).get("missing_lists") or []
+        if missing:
+            script = ["conf=/var/ossec/etc/ossec.conf"]
+            for n in missing:
+                script.append(f"[ -e {LINUX_AUDIT_LISTS}/{n} ] || install -o wazuh -g wazuh -m 0660 /dev/null {LINUX_AUDIT_LISTS}/{n}")
+                script.append(f"grep -qF '<list>etc/lists/{n}</list>' $conf || "
+                              f"sed -i 's|<rule_dir>etc/rules</rule_dir>|<rule_dir>etc/rules</rule_dir>\\n    <list>etc/lists/{n}</list>|' $conf")
+            code, out = wazuh_manager_sh("\n".join(script), 300)
+            check("w: the admin declares the pack's lists", code == 0, out.strip()[-300:])
+            st = pack_install(c, conn, "w: the pack's second install")
+        run_ = st.get("run") or {}
+        installed = st.get("installed") or {}
+        if not check("w: the whole pack is on the manager", run_.get("result") in ("installed", "unchanged") and not installed.get("partial")
+                     and not installed.get("missing_lists"), f"{run_.get('result')} partial {installed.get('partial')}"):
+            return
+        base = int(st.get("base_rule_id") or installed.get("base_rule_id") or 0)
+
+        # The agent, installed through NeoDesk
+        final, started = wazuh_install(c, device_id, conn, address, "w: the agent through NeoDesk", lambda s: remember_key(wz, s["agent_id"]))
+        agent_id = started.get("agent_id", "")
+        if not check("w: NeoDesk installs the agent on NeoDesk Desktop", bool(agent_id) and final.get("state") in ("installed", "connected"),
+                     f"{final.get('state')} {final.get('code')} {final.get('message')}"):
+            return
+        remember_key(wz, agent_id)
+        connected = synced_state(c, device_id, conn, "connected")
+        check("w: Wazuh's sync shows the agent connected", bool(connected), wazuh_state(c, device_id, conn).get("state"))
+        conf, block = block_of()
+        check("w: NeoDesk's block in the agent's configuration reads the device audit file",
+              f"<location>{AUDIT_FILE}</location>" in block or "device-audit.json</location>" in block, block[-400:])
+
+        # NeoDesk imports the manager's alerts from the indexer, from level 3
+        status, imp = c.json("PATCH", f"/api/integrations/wazuh/connections/{conn}/alert-import",
+                             {"enabled": True, "min_level": 3, "backfill_hours": 1})
+        check("w: the alert import is on from level 3", status == 200, f"HTTP {status} {imp.get('code')} {imp.get('error')}")
+
+        # The device's own setting off: what is on from here comes from the server
+        info("w: neodesk.exe --option nd-audit-file N", cli(folder, "--option", "nd-audit-file", "N"))
+        time.sleep(10)
+        mark = len(audit_lines())
+        if MODE == "switch-off":
+            info("w: mode switch-off: the connection's audit file switch stays off; the checks after it must fail")
+        else:
+            status, answer = c.json("PATCH", f"/api/integrations/wazuh/connections/{conn}", {"audit_file": True})
+            check("w: the connection's switch for the device audit file goes on", status == 200 and (answer.get("data") or {}).get("audit_file") is True,
+                  f"HTTP {status} {answer.get('code')}")
+        on = wait_for(lambda: ("off", "on") in win_audit_switch(audit_lines()[mark:]), 300, 5)
+        check("w: NeoDesk Desktop, whose agent NeoDesk installed, switches the file on from the server", bool(on),
+              win_audit_switch(audit_lines()[mark:]))
+
+        # A Viewer session that gets in
+        password = f"Nd-e2e-{random.randrange(10**6, 10**7)}"
+        info("w: neodesk.exe --password", cli(folder, "--password", password))
+        pos, mark = alerts_size(), len(audit_lines())
+        report, new = win_session(device_id, password, "wazuh-session-1", mark)
+        check("w: the Viewer gets in and shows the computer's screen", bool(report.get("frame")), report.get("notes", [])[-3:])
+        started_lines = [l for l in new if audit_type(l) == "client.session.started"]
+        if check("w: the session's start is in the device audit file", bool(started_lines), [audit_type(l) for l in new]):
+            session = started_lines[0]["neodesk"].get("session") or {}
+            info("w: the session's line", {k: session.get(k) for k in ("route", "rendezvous_server", "relay_server", "kind", "auth")})
+        check("w: no audit line holds the password", password not in audit_text())
+        rule = base + (916 if started_lines and (started_lines[0]["neodesk"].get("session") or {}).get("route") == "direct" else 94)
+        alert = manager_alert(pos, agent_id, [rule])
+        check(f"w: the manager raises rule {rule} on the device's own agent {agent_id}, from the audit file through the device decoder",
+              bool(alert) and (alert.get("decoder") or {}).get("name") == "neodesk-device" and "device-audit.json" in alert.get("location", ""),
+              f"{(alert.get('decoder') or {}).get('name')} {alert.get('location')}" if alert else f"no alert of {rule} on {agent_id}")
+        shown = security_tab_alert(c, device_id, conn, rule)
+        check(f"w: NeoDesk imports it and shows rule {rule} on the device's Security tab", bool(shown),
+              {k: (shown or {}).get(k) for k in ("rule_id", "level", "agent_id", "device_id", "description")})
+
+        # neodesk-servers kept with another server only: the next session
+        # came through an ID server that isn't in it
+        code, out = wazuh_manager_sh(f"printf 'neodesk:maintained\\ndesk.example.com:server\\n' > {LINUX_AUDIT_LISTS}/neodesk-servers && "
+                                     f"rm -f {LINUX_AUDIT_LISTS}/neodesk-servers.cdb")
+        reloaded = False
+        try:
+            reloaded = code == 0 and wz.call("PUT", "/manager/analysisd/reload").get("error") == 0
+        except Exception as e:  # noqa: BLE001
+            info("w: analysisd reload", str(e)[:200])
+        if check("w: the admin keeps neodesk-servers with another ID server only, and analysisd reloads", reloaded, out.strip()[-200:]):
+            time.sleep(15)
+            pos, mark = alerts_size(), len(audit_lines())
+            report, new = win_session(device_id, password, "wazuh-session-2", mark)
+            started_lines = [l for l in new if audit_type(l) == "client.session.started"]
+            if check("w: the second session gets in and its start is in the device audit file", bool(report.get("frame")) and bool(started_lines),
+                     [audit_type(l) for l in new]):
+                session = started_lines[0]["neodesk"].get("session") or {}
+                info("w: the second session's line", {k: session.get(k) for k in ("route", "rendezvous_server", "relay_server")})
+            route = (started_lines[0]["neodesk"].get("session") or {}).get("route") if started_lines else ""
+            rules = [base + 917] if route == "direct" else [base + 908, base + 909]
+            alert = manager_alert(pos, agent_id, rules)
+            got = (alert.get("rule") or {}) if alert else {}
+            check(f"w: the manager raises the unknown-server rule ({'/'.join(map(str, rules))}) on the same agent, with T1219",
+                  bool(alert) and "T1219" in ((got.get("mitre") or {}).get("id") or []),
+                  f"rule {got.get('id')} level {got.get('level')} hosts {json.dumps((alert or {}).get('data', {}).get('neodesk_hosts'))}"
+                  if alert else f"no alert of {rules} on {agent_id}")
+            if alert:
+                shown = security_tab_alert(c, device_id, conn, got.get("id"))
+                check(f"w: NeoDesk shows rule {got.get('id')} on the device's Security tab", bool(shown),
+                      {k: (shown or {}).get(k) for k in ("rule_id", "level", "agent_id", "device_id")})
+
+        answers = json.dumps(wazuh_states(c, device_id)) + json.dumps(c.json("GET", f"/api/devices/{device_id}/wazuh/alerts")[1])
+        check("w: the agent's key and the indexer's password are in no answer of the console", not holds_secret(answers.encode()))
+    finally:
+        try:
+            shutil.copy(AGENT_WIN / "ossec.log", OUT / "wazuh-agent-ossec.log")
+        except OSError:
+            pass
+        wsl_wazuh_stack_down()
+
+
 # --- the run -------------------------------------------------------------
 
 
@@ -7118,7 +7498,7 @@ def main():
     new_binary, old_binary = os.environ["SERVER_NEW"], os.environ.get("SERVER_OLD", "")
     wants_import = PART in ("linux", "win-companion") or PAIRING
     made = {}
-    if PART in ("linux-wazuh", "win-wazuh") or PART.endswith("-response"):
+    if PART.endswith("-wazuh") or PART.endswith("-response"):
         hold_output()
     info("part and mode", f"{PART} {MODE}")
     if PART == "mac-move":
@@ -7174,7 +7554,7 @@ def main():
             # 5.3): the namespace's side of the runner on Linux, the
             # runner's own address on Windows
             extra["PANEL_PUBLIC_HOST"] = ND_NS_HOST if not WINDOWS else runner_address()
-        if PART in ("linux-wazuh", "win-wazuh"):
+        if PART.endswith("-wazuh"):
             # The integrations' key file, which seals the Wazuh passwords and
             # the agent's enrolment key, is made in the keys folder
             extra["KEYS_PATH"] = str(SRV)
@@ -7255,6 +7635,9 @@ def main():
             if device_id:
                 with section("w: the Wazuh agent through the console (neodeskapp/neodesk-client#272)"):
                     linux_wazuh(c, device_id)
+        elif PART == "win-desktop-wazuh":
+            with section("w: the device audit file with NeoDesk Desktop and its Wazuh agent (neodeskapp/neodesk#988, #1000)"):
+                win_desktop_wazuh(c, invite)
         elif PART == "win-wazuh":
             device_id = None
             with section("j: NeoDesk Headless joins the console"):
