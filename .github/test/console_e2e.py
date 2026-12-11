@@ -6525,7 +6525,8 @@ cluster.routing.allocation.disk.threshold_enabled: false
     tools = home / "plugins" / "opensearch-security" / "tools"
     code, out = run(["cmd", "/c", str(tools / "hash.bat"), "-p", password], 300, env=env)
     hashed = next((l.strip() for l in reversed(out.splitlines()) if l.strip().startswith("$2")), "")
-    if not check("w: the indexer admin's password is hashed for OpenSearch", bool(hashed), mask(out)[-200:]):
+    # The hash stays out of the output too
+    if not check("w: the indexer admin's password is hashed for OpenSearch", bool(hashed), "" if hashed else mask(out)[-200:]):
         return False
     (conf / "opensearch-security" / "internal_users.yml").write_text(f"""_meta:
   type: "internalusers"
