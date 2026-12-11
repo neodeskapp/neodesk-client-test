@@ -28,6 +28,10 @@ $startMenu = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\NeoDesk Des
 function Opt($key) { (& $app --option $key 2>$null | Select-Object -Last 1) }
 function Set-Opt($key, $value) { & $app --option $key $value 2>$null | Out-Null }
 function Get-Id { (& $app --get-id 2>$null | Select-Object -Last 1) }
+# The one value every install keeps its version in (neodeskapp/neodesk#1018)
+$versionKey = "HKLM:\SOFTWARE\NeoDesk\$service"
+function Installed-Version { (Get-ItemProperty -Path $versionKey -Name Version -ErrorAction SilentlyContinue).Version }
+function App-Version { (& $app --version 2>$null | Select-Object -Last 1) }
 function Uninstall-Entries {
   foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') {
     Get-ChildItem $root -ErrorAction SilentlyContinue | ForEach-Object { Get-ItemProperty $_.PSPath } |
@@ -71,6 +75,7 @@ function Leftovers($kind) {
   if (Test-Path $startMenu) { $left += 'Start menu folder' }
   if (Get-ChildItem "$env:PUBLIC\Desktop" -Filter 'NeoDesk*' -ErrorAction SilentlyContinue) { $left += 'desktop shortcut' }
   if (@(Uninstall-Entries).Count -gt 0) { $left += "Apps entry: $((Uninstall-Entries) -join ';')" }
+  if (Test-Path $versionKey) { $left += "$versionKey ($(Installed-Version))" }
   if (Test-Path 'HKLM:\SOFTWARE\Classes\neodesk') { $left += 'HKLM\SOFTWARE\Classes\neodesk' }
   # The window registers neodesk:// for the person as well; it overrides the
   # machine's entry of any later install.
@@ -116,6 +121,8 @@ Info 'MSI: server options' "$(Opt 'custom-rendezvous-server') / $(Opt 'key') / $
 $id = Get-Id
 Info 'MSI: ID' $id
 Check 'MSI silent install with SERVER, KEY and API joins the server' { Joined $id }
+$version = App-Version
+Check 'MSI: the version is in HKLM\SOFTWARE\NeoDesk\NeoDesk Desktop' { $version -and (Installed-Version) -eq $version } "$(Installed-Version) / $version"
 # Desktop's MSI with SERVER= installs Desktop with the server as a preset,
 # not a Companion with a fixed server (neodeskapp/neodesk#423)
 Check 'MSI: SERVER= makes no Companion' { -not ((Get-Content (Join-Path $dir 'neodesk-install.txt') -ErrorAction Stop) -match '^\s*(companion|receiver)\s*=\s*Y') }
@@ -176,6 +183,8 @@ Set-Opt 'installer-test-marker' 'kept'
 Start-Sleep 5
 $id = Get-Id
 Check 'exe: joins the server' { Joined $id }
+$version = App-Version
+Check 'exe: the version is in HKLM\SOFTWARE\NeoDesk\NeoDesk Desktop' { $version -and (Installed-Version) -eq $version } "$(Installed-Version) / $version"
 Start-Process $app; Start-Sleep 15
 Info 'exe: processes with the window open' ((Processes) -join ' | ')
 $p = Start-Process $exe.FullName -ArgumentList '--silent-install' -PassThru
@@ -183,6 +192,7 @@ if (-not $p.WaitForExit(240000)) { Info 'exe install over the running app still 
 Start-Sleep 20
 Check 'exe: the service runs after an install over the running app' { (Get-Service $service -ErrorAction Stop).Status -eq 'Running' }
 Check 'exe: same ID after an install over the running app' { (Get-Id) -eq $id }
+Check 'exe: the version is still in HKLM\SOFTWARE\NeoDesk\NeoDesk Desktop after an install over the running app' { $version -and (Installed-Version) -eq $version } "$(Installed-Version) / $version"
 Check 'exe: settings kept by an install over the running app' { (Opt 'installer-test-marker') -eq 'kept' }
 Info 'exe: processes after the install over the running app' ((Processes) -join ' | ')
 Shot 'exe-over-running'
