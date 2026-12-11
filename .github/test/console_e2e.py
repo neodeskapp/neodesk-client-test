@@ -1498,6 +1498,62 @@ def ua_app_accept(folder, device_id, password, label):
         end_sessions()
 
 
+# The computer's line when it ends such sessions (neodeskapp/neodesk#1040)
+UA_ENDING = "The server switched unattended access off: ending"
+# What the caller is told, as the app's box shows it
+UA_ENDED_TEXT = "switched unattended access off"
+
+
+def ua_open_session_ends(folder, device_id, password, rule):
+    """v: a session the permanent password let in, still open when the
+    server switches unattended access off, ends: the computer's log says
+    so, the device audit file writes its end with the reason policy, and
+    the caller's box says why (neodeskapp/neodesk#1040). Switches the
+    access rule on again."""
+    lines = audit_lines()
+    starts, ends = len(ua_audit_starts()), len(audit_of(lines, "client.session.ended"))
+    viewer = subprocess.Popen([str(folder / "neodesk.exe"), "--connect", device_id, "--password", password])
+    try:
+        got_in = wait_for(lambda: "permanent_password" in ua_audit_starts()[starts:], 90, 3)
+        check("v: open session: the app gets in by the permanent password", bool(got_in), ua_audit_starts()[starts:])
+        if not got_in:
+            return
+        time.sleep(5)
+        mark = len(ua_log_text())
+        t0 = time.monotonic()
+        rule(False)
+        ended = wait_for(lambda: UA_ENDING in ua_log_text()[mark:], 300, 3)
+        check("v: open session: the computer ends the session the permanent password let in", bool(ended),
+              [l for l in ua_log_text()[mark:].splitlines() if "unattended access" in l][-4:])
+        if ended:
+            info("v: open session: ended after", f"{time.monotonic() - t0:.0f} s")
+        reasons = wait_for(lambda: [(l["neodesk"].get("event") or {}).get("reason")
+                                    for l in audit_of(audit_lines(), "client.session.ended")[ends:]] or None, 30, 3) or []
+        check("v: open session: the device audit file writes its end with the reason policy", "policy" in reasons, reasons)
+        said = None
+        for _ in range(10):
+            for w in windows():
+                title = w.split(":", 1)[1] if ":" in w else ""
+                if device_id in title:
+                    _, dump = ui("dump", title)
+                    (OUT / "ui-ua-open-session-ended.txt").write_text(dump, encoding="utf-8")
+                    if UA_ENDED_TEXT in dump:
+                        said = title
+            if said:
+                break
+            time.sleep(3)
+        shot("ua-open-session-ended")
+        check("v: open session: the caller's box says unattended access was switched off", bool(said), windows())
+    finally:
+        kill_tree(viewer.pid)
+        for line in processes():
+            if "--connect" in line or "--cm" in line:
+                kill_tree(line.split("/", 1)[0])
+        mark = len(ua_log_text())
+        rule(True)
+        ua_wait_noted("on", mark)
+
+
 def ua_device_token(device_id):
     """The device token NeoDesk Desktop keeps for its server (a LocalConfig
     option in a _local.toml of the service's profiles), for the device's
@@ -1566,6 +1622,8 @@ def unattended_policy(c, device_id, set_password, folder=None):
         rule(True)
         if ua_wait_noted("on", mark):
             ua_viewer(device_id, password, "access rule on", gets_in=True)
+            if folder:
+                ua_open_session_ends(folder, device_id, password, rule)
 
         status, org = api_json("POST", "/api/org", {"name": "E2E unattended", "slug": f"e2e-unattended-{random.randrange(10**6)}"})
         org_id = (org or {}).get("id") or (org or {}).get("ID")
