@@ -28,7 +28,7 @@ on:
         description: "NeoDesk server release the apps join"
         default: v3.6.0
       jobs:
-        description: "Jobs to run: macos windows linux tests updater installer lock lock-mac portable-win"
+        description: "Jobs to run: macos windows linux tests updater installer lock lock-mac portable-win portable-session"
         default: "macos windows linux tests"
       client_ref:
         description: "tests, shots, service, lock-mac, updater: the branch, tag or commit of the source repository whose code to use (empty: main)"
@@ -965,6 +965,46 @@ jobs:
         if: always()
         with:
           name: portable-windows-${{ matrix.mode }}
+          path: out
+
+  # First sessions to a portable Desktop its person started without
+  # elevation (windows-portable-session.ps1): desktop_run's build and the
+  # released old_desktop, each on a fresh runner.
+  portable-session:
+    if: contains(inputs.jobs, 'portable-session')
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [new, old]
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/test
+      - name: Fetch the build
+        shell: bash
+        run: |
+          if [ "${{ matrix.build }}" = new ]; then
+            gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n neodesk-windows-installers-x86_64 -D app
+          else
+            gh release download "${{ inputs.old_desktop }}" -R "$SRC" -D app -p "neodesk-*-windows-x86_64.exe"
+          fi
+          ls -la app
+      - name: First sessions
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem app -Recurse -Filter 'neodesk-*-x86_64.exe' | Select-Object -First 1
+          $env:EXE = $exe.FullName
+          ./.github/test/windows-portable-session.ps1
+        env:
+          LABEL: ${{ matrix.build }}
+          SESSIONS: "2"
+          OUT: ${{ github.workspace }}\out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portable-session-${{ matrix.build }}
           path: out
 
   # NeoDesk Headless in a Windows Server Core container (platform-core.ps1).

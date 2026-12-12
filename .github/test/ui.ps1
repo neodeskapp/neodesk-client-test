@@ -7,7 +7,8 @@
 #   ui.ps1 -Action clickat -Title "NeoDesk Companion" -X 0.5 -Y 582
 #   ui.ps1 -Action keys    -Title "NeoDesk Companion" -Text "{TAB}{ENTER}"
 #   ui.ps1 -Action text    -Title "NeoDesk Companion" -Text "abc"
-# -Title is the window's exact title; -Name the element's name, or a -like
+# -Title is the window's exact title (-Window picks among several with it,
+# 0 for the first); -Name the element's name, or a -like
 # pattern with *; -Index picks among several. clickat takes a place in the
 # window: below 1 a share of its width or height, else pixels from its
 # top left corner. type and text send the characters themselves (Unicode
@@ -22,7 +23,9 @@ param(
   [string]$Role = '',
   [int]$Index = 0,
   [double]$X = 0.5,
-  [double]$Y = 0.5
+  [double]$Y = 0.5,
+  # Which of several windows with this title (they come in z-order)
+  [int]$Window = 0
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -124,7 +127,8 @@ function Send-Text([string]$t) { [System.Windows.Forms.SendKeys]::SendWait($t) }
 
 $tops = @([NdUi]::Windows($Title))
 if ($tops.Count -eq 0) { Write-Output "NOWINDOW`t$Title"; exit 3 }
-$top = $tops[0]
+if ($Window -ge $tops.Count) { Write-Output "NOWINDOW`t$Title`t$Window of $($tops.Count)"; exit 3 }
+$top = $tops[$Window]
 $rect = New-Object NdUi+Rect
 [NdUi]::GetWindowRect($top, [ref]$rect) | Out-Null
 
