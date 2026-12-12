@@ -32,6 +32,13 @@ function Get-Id { (& $app --get-id 2>$null | Select-Object -Last 1) }
 $versionKey = "HKLM:\SOFTWARE\NeoDesk\$service"
 function Installed-Version { (Get-ItemProperty -Path $versionKey -Name Version -ErrorAction SilentlyContinue).Version }
 function App-Version { (& $app --version 2>$null | Select-Object -Last 1) }
+# The service logs a line only when it writes the value itself: when the
+# installer's script wrote it before the service started, there is none
+function Service-Version-Lines {
+  @(Get-ChildItem (Join-Path $env:ProgramData 'NeoDesk Desktop') -Recurse -Filter '*.log' -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -like '*\service\*' } |
+    Select-String -SimpleMatch 'The installed version' -ErrorAction SilentlyContinue | ForEach-Object { $_.Line })
+}
 function Uninstall-Entries {
   foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') {
     Get-ChildItem $root -ErrorAction SilentlyContinue | ForEach-Object { Get-ItemProperty $_.PSPath } |
@@ -123,6 +130,7 @@ Info 'MSI: ID' $id
 Check 'MSI silent install with SERVER, KEY and API joins the server' { Joined $id }
 $version = App-Version
 Check 'MSI: the version is in HKLM\SOFTWARE\NeoDesk\NeoDesk Desktop' { $version -and (Installed-Version) -eq $version } "$(Installed-Version) / $version"
+Info 'MSI: what the service wrote (the MSI has only the service to write the value)' ((Service-Version-Lines) -join ' | ')
 # Desktop's MSI with SERVER= installs Desktop with the server as a preset,
 # not a Companion with a fixed server (neodeskapp/neodesk#423)
 Check 'MSI: SERVER= makes no Companion' { -not ((Get-Content (Join-Path $dir 'neodesk-install.txt') -ErrorAction Stop) -match '^\s*(companion|receiver)\s*=\s*Y') }
@@ -173,6 +181,7 @@ $left = Leftovers 'MSI'
 Check 'MSI uninstall leaves nothing behind' { $left.Count -eq 0 } ($left -join ' || ')
 
 # --- exe ---
+$serviceLinesBefore = (Service-Version-Lines).Count
 $p = Start-Process $exe.FullName -ArgumentList '--silent-install' -PassThru
 if (-not $p.WaitForExit(240000)) { Info 'exe install still running' '' }
 Start-Sleep 20
@@ -185,6 +194,8 @@ $id = Get-Id
 Check 'exe: joins the server' { Joined $id }
 $version = App-Version
 Check 'exe: the version is in HKLM\SOFTWARE\NeoDesk\NeoDesk Desktop' { $version -and (Installed-Version) -eq $version } "$(Installed-Version) / $version"
+$newServiceLines = @(Service-Version-Lines | Select-Object -Skip $serviceLinesBefore)
+Check "exe: the installer's script wrote the version before the service started (the service found it and wrote nothing)" { $newServiceLines.Count -eq 0 } ($newServiceLines -join ' | ')
 Start-Process $app; Start-Sleep 15
 Info 'exe: processes with the window open' ((Processes) -join ' | ')
 $p = Start-Process $exe.FullName -ArgumentList '--silent-install' -PassThru
