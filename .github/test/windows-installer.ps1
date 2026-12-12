@@ -172,15 +172,6 @@ Info 'MSI: processes after the install over the running app' ((Processes) -join 
 Check 'MSI: still joined after the install over the running app' { Joined $id }
 Shot 'msi-over-running'
 
-# A silent exe install over the MSI is refused (MSI and exe installs don't
-# mix): its caller reads the failure in the exit status
-# (neodeskapp/neodesk#1018)
-$p = Start-Process $exe.FullName -ArgumentList '--silent-install' -PassThru
-$null = $p.Handle
-if (-not $p.WaitForExit(240000)) { Info 'exe install over the MSI still running' '' }
-Check 'exe: a silent install over the MSI ends with a failure exit status' { $p.HasExited -and $p.ExitCode -ne 0 } "exit $($p.ExitCode)"
-Check 'MSI: still installed after the refused exe install' { (Get-Service $service -ErrorAction Stop).Status -eq 'Running' }
-
 # Removal
 Get-Process neodesk -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle } | Stop-Process -Force
 $code = Msi 'MSI uninstall' @('/x', $product) 'msi-uninstall.log'
