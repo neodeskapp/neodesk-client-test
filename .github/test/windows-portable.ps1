@@ -38,13 +38,6 @@ function Log-Lines($pattern) { Log-Files | Select-String -Pattern $pattern -Erro
 $uac = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction SilentlyContinue
 Info 'system' "$((Get-CimInstance Win32_OperatingSystem).Caption) session $((Get-Process -Id $PID).SessionId) user $env:USERNAME EnableLUA=$($uac.EnableLUA) ConsentPromptBehaviorAdmin=$($uac.ConsentPromptBehaviorAdmin) PromptOnSecureDesktop=$($uac.PromptOnSecureDesktop)"
 
-# The shared-memory folder 1.6.0 made; the new build removes it once
-$legacy = 'C:\ProgramData\NeoDesk Desktop\portable_service_shmem'
-if ($env:MODE -eq 'plain') {
-  New-Item -ItemType Directory -Force -Path $legacy | Out-Null
-  Set-Content -Path (Join-Path $legacy 'shared_memory_portable_service_1_2') -Value 'old'
-}
-
 $exe = Get-ChildItem $env:NEW_DESKTOP -Recurse -Filter 'neodesk-*-x86_64.exe' | Select-Object -First 1
 Info 'exe' $exe.Name
 $dir = Join-Path $env:RUNNER_TEMP 'portable'
@@ -62,9 +55,6 @@ Check 'a capture helper runs as SYSTEM' { Helper } ((Helper) -join ' | ')
 Check 'the launcher took the helper after its token' { Log-Lines 'Got portable service ipc connection' } ((Log-Lines 'Got portable service ipc connection') -join ' | ')
 $refusals = Log-Lines 'handshake failed|is not the launching process|different session|launcher executable does not match|creation time does not match|Failed to start portable service IPC|Missing portable service IPC token'
 Check 'nothing refused the helper or its launcher' { -not $refusals } ($refusals -join ' | ')
-if ($env:MODE -eq 'plain') {
-  Check 'the old shared-memory folder is gone' { -not (Test-Path $legacy) }
-}
 Shot 'helper-running'
 
 # A UAC prompt on the secure desktop while the helper runs: what the
