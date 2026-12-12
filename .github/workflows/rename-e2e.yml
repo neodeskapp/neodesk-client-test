@@ -30,6 +30,9 @@ on:
       jobs:
         description: "Jobs to run: macos windows linux tests updater installer lock lock-mac portable-win"
         default: "macos windows linux tests"
+      firewall_headless_run:
+        description: "installer: Headless artifact run for the firewall cases. When set, exercise firewall rules for all three apps using the supplied installer builds."
+        default: ""
       client_ref:
         description: "tests, shots, service, lock-mac, updater: the branch, tag or commit of the source repository whose code to use (empty: main)"
         default: ""
@@ -377,6 +380,7 @@ jobs:
         with:
           sparse-checkout: .github/test
       - name: Fetch the build and the server
+        if: inputs.firewall_headless_run == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -384,12 +388,37 @@ jobs:
           gh release download "${{ inputs.server_ref }}" -R neodeskapp/neodesk -D server -p "neodesk-server-windows-amd64.exe"
           find new-desktop server -type f | sort
       - name: Installer test
+        if: inputs.firewall_headless_run == ''
         shell: pwsh
         env:
           NEW_DESKTOP: ${{ github.workspace }}\new-desktop
           SERVER_EXE: ${{ github.workspace }}\server\neodesk-server-windows-amd64.exe
           OUT: ${{ github.workspace }}\out
         run: ./.github/test/windows-installer.ps1
+      - name: Fetch installer artifacts for the firewall test
+        if: inputs.firewall_headless_run != ''
+        shell: bash
+        env:
+          DESKTOP_RUN: ${{ inputs.desktop_run }}
+          COMPANION_RUN: ${{ inputs.companion_run }}
+          HEADLESS_RUN: ${{ inputs.firewall_headless_run }}
+        run: |
+          set -euo pipefail
+          gh run download "$DESKTOP_RUN" -R "$SRC" -n neodesk-windows-installers-x86_64 -D new-desktop
+          gh run download "$COMPANION_RUN" -R "$SRC" -n companion-neodesk-windows-installers-x86_64 -D new-companion
+          gh run download "$HEADLESS_RUN" -R "$SRC" -n neodesk-headless-windows-x86_64 -D dl
+      - name: Installer firewall test
+        if: inputs.firewall_headless_run != ''
+        shell: pwsh
+        env:
+          NEW_DESKTOP: ${{ github.workspace }}\new-desktop
+          NEW_COMPANION: ${{ github.workspace }}\new-companion
+          NEW_HEADLESS: ${{ github.workspace }}\new-headless
+          OUT: ${{ github.workspace }}\out
+        run: |
+          $zip = Get-ChildItem dl -Filter '*.zip' -File | Select-Object -First 1
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $env:NEW_HEADLESS
+          ./.github/test/windows-installer-firewall.ps1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
