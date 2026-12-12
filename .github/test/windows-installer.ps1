@@ -200,8 +200,16 @@ $newServiceLines = @(Service-Version-Lines | Select-Object -Skip $serviceLinesBe
 Check "exe: the installer's script wrote the version before the service started (the service found it and wrote nothing)" { $newServiceLines.Count -eq 0 } ($newServiceLines -join ' | ')
 Start-Process $app; Start-Sleep 15
 Info 'exe: processes with the window open' ((Processes) -join ' | ')
-$p = Start-Process $exe.FullName -ArgumentList '--silent-install' -PassThru
+# The setup file under the app's own name: the install ends the app's
+# processes by that name and spares the launcher that waits for it, so the
+# roll-out tool still gets the exit status (#1018)
+$named = Join-Path $env:RUNNER_TEMP 'launcher\neodesk.exe'
+New-Item -ItemType Directory (Split-Path $named) -Force | Out-Null
+Copy-Item $exe.FullName $named -Force
+$p = Start-Process $named -ArgumentList '--silent-install' -PassThru
+$null = $p.Handle
 if (-not $p.WaitForExit(240000)) { Info 'exe install over the running app still running' '' }
+Check 'exe: a setup file named neodesk.exe ends an install over the running app with exit status 0' { $p.HasExited -and $p.ExitCode -eq 0 } "exit $($p.ExitCode)"
 Start-Sleep 20
 Check 'exe: the service runs after an install over the running app' { (Get-Service $service -ErrorAction Stop).Status -eq 'Running' }
 Check 'exe: same ID after an install over the running app' { (Get-Id) -eq $id }
