@@ -28,7 +28,7 @@ on:
         description: "NeoDesk server release the apps join"
         default: v3.6.0
       jobs:
-        description: "Jobs to run: macos windows linux tests updater installer lock lock-mac"
+        description: "Jobs to run: macos windows linux tests updater installer lock lock-mac portable-win"
         default: "macos windows linux tests"
       client_ref:
         description: "tests, shots, service, lock-mac, updater: the branch, tag or commit of the source repository whose code to use (empty: main)"
@@ -934,6 +934,37 @@ jobs:
         if: always()
         with:
           name: platform-windows-${{ matrix.arch }}
+          path: out
+
+  # The capture helper of a Desktop that is not installed (windows-portable.ps1):
+  # started elevated, as a downloaded exe, and through a UAC prompt on the
+  # secure desktop. quick runs it as a packed quick support file does.
+  portable-windows:
+    if: contains(inputs.jobs, 'portable-win')
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [plain, quick]
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/test
+      - name: Fetch the build
+        shell: bash
+        run: gh run download "${{ inputs.desktop_run }}" -R "$SRC" -n neodesk-windows-installers-x86_64 -D new
+      - name: Portable capture helper
+        shell: pwsh
+        env:
+          NEW_DESKTOP: ${{ github.workspace }}\new
+          MODE: ${{ matrix.mode }}
+          OUT: ${{ github.workspace }}\out
+        run: ./.github/test/windows-portable.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portable-windows-${{ matrix.mode }}
           path: out
 
   # NeoDesk Headless in a Windows Server Core container (platform-core.ps1).
