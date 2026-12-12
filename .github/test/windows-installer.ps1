@@ -121,7 +121,11 @@ Info 'MSI / exe' "$($msi.Name) / $($exe.Name)"
 # --- MSI: silent install with the server's values ---
 $code = Msi 'MSI silent install' @('/i', "`"$($msi.FullName)`"", 'SERVER=127.0.0.1:21116', "KEY=$key", 'API=http://127.0.0.1:21114', 'GROUP="Installer test"') 'msi-silent.log'
 Check 'MSI silent install succeeds' { $code -eq 0 }
+# The build under test is a dev build, older than the latest release: the
+# service would update itself to that release shortly after it starts
+Set-Opt 'allow-auto-update' 'N'
 Start-Sleep 20
+Info 'MSI: auto update' (Opt 'allow-auto-update')
 Check 'MSI: the service runs' { (Get-Service $service -ErrorAction Stop).Status -eq 'Running' }
 Info 'MSI: install-time file' ((Get-Content (Join-Path $dir 'neodesk-install.txt') -ErrorAction SilentlyContinue) -join ' | ')
 Info 'MSI: server options' "$(Opt 'custom-rendezvous-server') / $(Opt 'key') / $(Opt 'api-server')"
@@ -182,9 +186,16 @@ Check 'MSI uninstall leaves nothing behind' { $left.Count -eq 0 } ($left -join '
 
 # --- exe ---
 $serviceLinesBefore = (Service-Version-Lines).Count
-$p = Start-Process $exe.FullName -ArgumentList '--silent-install' -PassThru
+# With --elevate, as roll-out scripts pass it: on a computer without the
+# app it used to relaunch the portable app elevated, end with 0 at once
+# and install nothing (#1018)
+$p = Start-Process $exe.FullName -ArgumentList '--elevate', '--silent-install' -PassThru
+$null = $p.Handle
 if (-not $p.WaitForExit(240000)) { Info 'exe install still running' '' }
+Check 'exe: the silent install (--elevate --silent-install) ends with exit status 0' { $p.HasExited -and $p.ExitCode -eq 0 } "exit $($p.ExitCode)"
+Set-Opt 'allow-auto-update' 'N'
 Start-Sleep 20
+Info 'exe: auto update' (Opt 'allow-auto-update')
 Check 'exe: the service runs' { (Get-Service $service -ErrorAction Stop).Status -eq 'Running' }
 Set-Opt 'custom-rendezvous-server' '127.0.0.1'
 Set-Opt 'key' $key
@@ -198,8 +209,16 @@ $newServiceLines = @(Service-Version-Lines | Select-Object -Skip $serviceLinesBe
 Check "exe: the installer's script wrote the version before the service started (the service found it and wrote nothing)" { $newServiceLines.Count -eq 0 } ($newServiceLines -join ' | ')
 Start-Process $app; Start-Sleep 15
 Info 'exe: processes with the window open' ((Processes) -join ' | ')
-$p = Start-Process $exe.FullName -ArgumentList '--silent-install' -PassThru
+# The setup file under the app's own name: the install ends the app's
+# processes by that name and spares the launcher that waits for it, so the
+# roll-out tool still gets the exit status (#1018)
+$named = Join-Path $env:RUNNER_TEMP 'launcher\neodesk.exe'
+New-Item -ItemType Directory (Split-Path $named) -Force | Out-Null
+Copy-Item $exe.FullName $named -Force
+$p = Start-Process $named -ArgumentList '--silent-install' -PassThru
+$null = $p.Handle
 if (-not $p.WaitForExit(240000)) { Info 'exe install over the running app still running' '' }
+Check 'exe: a setup file named neodesk.exe ends an install over the running app with exit status 0' { $p.HasExited -and $p.ExitCode -eq 0 } "exit $($p.ExitCode)"
 Start-Sleep 20
 Check 'exe: the service runs after an install over the running app' { (Get-Service $service -ErrorAction Stop).Status -eq 'Running' }
 Check 'exe: same ID after an install over the running app' { (Get-Id) -eq $id }
