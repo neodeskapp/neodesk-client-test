@@ -73,7 +73,12 @@ Shot 'helper-running'
 $policy = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 Set-ItemProperty $policy -Name ConsentPromptBehaviorAdmin -Value 2 -ErrorAction SilentlyContinue
 Set-ItemProperty $policy -Name PromptOnSecureDesktop -Value 1 -ErrorAction SilentlyContinue
-& runas.exe /trustlevel:0x20000 "powershell.exe -NoProfile -Command Start-Process cmd.exe -Verb RunAs" | Out-Null
+# A task of this account without its administrator rights (RL LIMITED) in
+# this session asks for elevation, as a person's program does
+$ask = Join-Path $env:RUNNER_TEMP 'ask-elevation.cmd'
+Set-Content -Path $ask -Value 'powershell.exe -NoProfile -Command "Start-Process cmd.exe -Verb RunAs"' -Encoding ascii
+& schtasks.exe /Create /F /TN nd-ask-elevation /TR "`"$ask`"" /SC ONCE /ST 23:59 /RL LIMITED /IT /RU $env:USERNAME | Out-Null
+& schtasks.exe /Run /TN nd-ask-elevation | Out-Null
 Start-Sleep 12
 $consent = Get-Process consent -ErrorAction SilentlyContinue
 Info 'the UAC prompt (consent.exe)' (($consent | ForEach-Object { "$($_.Id)/s$($_.SessionId)" }) -join ' ')
@@ -83,6 +88,7 @@ Check 'the helper still runs while the prompt is up' { Helper } ((Helper) -join 
 $captureErrors = Log-Lines 'Failed to capture|capture error|DXGI|desktop switch|switch desktop|secure desktop|Winlogon'
 Info 'capture and desktop lines of the logs' (($captureErrors | Select-Object -Last 15) -join ' | ')
 $consent | Stop-Process -Force -ErrorAction SilentlyContinue
+& schtasks.exe /Delete /F /TN nd-ask-elevation | Out-Null
 Start-Sleep 5
 
 Info 'errors in the logs' (((Log-Lines 'panicked|\[ERROR\]') | Select-Object -First 20) -join ' | ')
