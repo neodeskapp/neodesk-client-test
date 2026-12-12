@@ -186,10 +186,13 @@ Check 'MSI uninstall leaves nothing behind' { $left.Count -eq 0 } ($left -join '
 
 # --- exe ---
 $serviceLinesBefore = (Service-Version-Lines).Count
-$p = Start-Process $exe.FullName -ArgumentList '--silent-install' -PassThru
+# With --elevate, as roll-out scripts pass it: on a computer without the
+# app it used to relaunch the portable app elevated, end with 0 at once
+# and install nothing (#1018)
+$p = Start-Process $exe.FullName -ArgumentList '--elevate', '--silent-install' -PassThru
 $null = $p.Handle
 if (-not $p.WaitForExit(240000)) { Info 'exe install still running' '' }
-Check 'exe: the silent install ends with exit status 0' { $p.HasExited -and $p.ExitCode -eq 0 } "exit $($p.ExitCode)"
+Check 'exe: the silent install (--elevate --silent-install) ends with exit status 0' { $p.HasExited -and $p.ExitCode -eq 0 } "exit $($p.ExitCode)"
 Set-Opt 'allow-auto-update' 'N'
 Start-Sleep 20
 Info 'exe: auto update' (Opt 'allow-auto-update')
