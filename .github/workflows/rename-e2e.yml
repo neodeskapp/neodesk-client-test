@@ -407,8 +407,6 @@ jobs:
           gh run download "$DESKTOP_RUN" -R "$SRC" -n neodesk-windows-installers-x86_64 -D new-desktop
           gh run download "$COMPANION_RUN" -R "$SRC" -n companion-neodesk-windows-installers-x86_64 -D new-companion
           gh run download "$HEADLESS_RUN" -R "$SRC" -n neodesk-headless-windows-x86_64 -D dl
-          mkdir new-headless
-          unzip -q dl/*.zip -d new-headless
       - name: Installer firewall test
         if: inputs.firewall_headless_run != ''
         shell: pwsh
@@ -417,7 +415,10 @@ jobs:
           NEW_COMPANION: ${{ github.workspace }}\new-companion
           NEW_HEADLESS: ${{ github.workspace }}\new-headless
           OUT: ${{ github.workspace }}\out
-        run: ./.github/test/windows-installer-firewall.ps1
+        run: |
+          $zip = Get-ChildItem dl -Filter '*.zip' -File | Select-Object -First 1
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $env:NEW_HEADLESS
+          ./.github/test/windows-installer-firewall.ps1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
