@@ -30,13 +30,23 @@ function Assert-Running([string]$Product) {
 
 function Assert-Removed([string]$Product) {
     $until = (Get-Date).AddSeconds(30)
-    while (Get-Service -Name $Product -ErrorAction SilentlyContinue) {
-        if ((Get-Date) -ge $until) { throw "$Product service was not removed" }
+    $registry = "HKLM:\SOFTWARE\NeoDesk\$Product"
+    $exe = Join-Path $env:ProgramFiles "$Product\neodesk.exe"
+    while ((Get-Service -Name $Product -ErrorAction SilentlyContinue) -or
+           (Test-Path $registry) -or (Test-Path $exe)) {
+        if ((Get-Date) -ge $until) { throw "$Product still has a service, registry key or installed program" }
         Start-Sleep -Milliseconds 500
     }
-    if (Test-Path "HKLM:\SOFTWARE\NeoDesk\$Product") {
-        throw "$Product install registry key was not removed"
+}
+
+function Remove-ExeInstall([string]$Installed, [string]$Product) {
+    # The uninstaller stops the installed exe, including its own caller,
+    # before the cleanup script finishes.
+    $process = Start-Process -FilePath $Installed -ArgumentList '--uninstall' -PassThru
+    if (-not $process.WaitForExit(240000)) {
+        throw "$Product uninstall did not stop the program within four minutes"
     }
+    Assert-Removed $Product
 }
 
 function Product-Code([string]$Product) {
@@ -110,14 +120,13 @@ foreach ($item in @(@('NeoDesk Desktop', $env:NEW_DESKTOP), @('NeoDesk Companion
     Invoke-Checked $exe @('--silent-install')
     Assert-Running $product
     Assert-Rules $product 0 'exe-reinstall'
-    Invoke-Checked $installed @('--uninstall')
-    Assert-Removed $product
+    Remove-ExeInstall $installed $product
+    Assert-Rules $product 0 'exe-removed-opt-out'
 
     Invoke-Checked $exe @('--silent-install')
     Assert-Running $product
     Assert-Rules $product 2 'exe-default'
-    Invoke-Checked $installed @('--uninstall')
-    Assert-Removed $product
+    Remove-ExeInstall $installed $product
     Assert-Rules $product 0 'exe-removed'
 }
 
